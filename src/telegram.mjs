@@ -256,6 +256,11 @@ export function formatAcpPermissionHtml({ workspaceLabel, toolCall = {}, resolut
         `🔓 <b>${escapeHtml(resolution.optionName || 'Allowed all workspace edits (this session)')}</b> at ${timeStr}\n` +
         '<i>Future in-workspace edits in this session will auto-approve. Commands, deletions, sensitive &amp; external files still prompt. Run /mode default to re-lock.</i>'
       );
+    } else if (resolution.sessionZoneAGrant) {
+      lines.push(
+        `⚡ <b>${escapeHtml(resolution.optionName || 'Allowed Zone A commands (this session)')}</b> at ${timeStr}\n` +
+        '<i>Future non-destructive Zone A/B commands in this session will auto-approve. Zone C (sudo, rm -rf, force/main push, sensitive files) still prompts. Run /mode default or /autonomy prompt to re-lock.</i>'
+      );
     } else {
       const icon = iconForPermissionKind(resolution.optionKind, resolution.optionId);
       lines.push(`${icon} <b>${escapeHtml(resolution.optionName || resolution.optionId || 'Resolved')}</b> at ${timeStr}`);
@@ -265,7 +270,11 @@ export function formatAcpPermissionHtml({ workspaceLabel, toolCall = {}, resolut
   return lines.join('\n');
 }
 
-export function buildAcpPermissionKeyboard(requestId, options = [], { allowSessionEdits = false } = {}) {
+export function buildAcpPermissionKeyboard(
+  requestId,
+  options = [],
+  { allowSessionEdits = false, allowSessionZoneA = false } = {}
+) {
   const list = Array.isArray(options) ? options : [];
   if (list.length === 0) return null;
 
@@ -295,6 +304,15 @@ export function buildAcpPermissionKeyboard(requestId, options = [], { allowSessi
       {
         text: '🔓 Allow All Edits (This Session)',
         callback_data: `ap:${requestId}:session_edits`,
+      },
+    ]);
+  }
+
+  if (allowSessionZoneA) {
+    rows.push([
+      {
+        text: '⚡ Allow Zone A Commands (This Session)',
+        callback_data: `ap:${requestId}:session_zone_a`,
       },
     ]);
   }

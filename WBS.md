@@ -27,9 +27,9 @@
 
 ## 1. Executive Status Board
 
-- **Active Target:** `v2.2.0` ACP-First Telegram-Only Engine + Once-Per-Session File Edit Approval (`REQ-ACP-001..009`) — **Verified (`49/49` tests passing)**
+- **Active Target:** `v2.3.0` ACP-First Telegram-Only Engine + 3-Zone Autonomy Policy & `auto` Mode (`REQ-ACP-001..010`) — **Verified (`51/51` tests passing)**
 - **Next Up (Queued):** Story `#18` — Voice-note transcription & extended slash commands in Telegram (`5 SP`), or new ACP enhancements
-- **Last Completed:** `v2.2.0` once-per-session workspace file-edit approval (`REQ-ACP-009`: in-card `🔓 Allow All Edits (This Session)` button, fail-closed `evaluateSessionEditEligibility` guardrails, session persistence & `/mode default` revocation)
+- **Last Completed:** `v2.3.0` Story `#20` (`3 SP`) — 3-Zone Autonomy command/read policy (`REQ-ACP-010`), `'auto'` ACP mode support, Telegram `/autonomy` switcher, and in-card `⚡ Allow Zone A Commands (This Session)` grant with strict Zone C guardrails
 - **GitHub Project Board:** [TgSync Delivery Board (#8)](https://github.com/users/meksico/projects/8)
 - **Canonical Specification:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md)
 
@@ -68,3 +68,4 @@
 | [`#16`](https://github.com/meksico/TgSync/issues/16) | **[FEAT] Two-Way Prompt Injection from Telegram Topics** (Parent: `#15`) | Feature | P1 - High | Σ 10 | IN PROGRESS | — | v1.1.0 |
 | [`#17`](https://github.com/meksico/TgSync/issues/17) | Local Telegram daemon routing topic replies to Antigravity ConversationService (`REQ-TWOWAY-001`) | Story | P1 - High | 5 | DONE | — | v1.1.0 |
 | [`#18`](https://github.com/meksico/TgSync/issues/18) | Voice-note transcription & slash commands (`/status`, `/cancel`, `/new`) in Telegram (`REQ-TWOWAY-002`) | Story | P2 - Medium | 5 | BACKLOG | — | v1.1.0 |
+| [`#20`](https://github.com/meksico/TgSync/issues/20) | 3-Zone Autonomy Policy, `/autonomy` Control & `auto` Mode Support (`REQ-ACP-010`) | Story | P1 - High | 3 | DONE | — | v2.3.0 |

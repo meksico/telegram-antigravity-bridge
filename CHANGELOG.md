@@ -6,6 +6,16 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Optional voice-note transcription (`#18`) inside ACP sessions.
 
+## [2.3.0] — 2026-12-15
+
+### Added
+- **3-Zone Autonomy Command Policy, `/autonomy` Control & `auto` Mode Support (`REQ-ACP-010`, `#20`):**
+  - Added `'auto'` to `VALID_ACP_MODES` (`src/config.mjs`, `.env.example`, `/mode`) so `agy acp` sessions can select `auto` execution mode when available.
+  - Added fail-closed `evaluateThreeZoneCommandEligibility` and `evaluateThreeZoneReadEligibility` evaluators (`src/policy.mjs`) classifying Zone A/B dev commands (including chained `&&`/`|` commands) and non-sensitive reads while strictly prompting on **Zone C** actions (`sudo`, `rm -rf`/`rm -f`, `git push --force`/`-f`, direct `git push` to `main`/`master`, `gh repo delete`, file deletions, outside-workspace writes, TgSync secrets, and sensitive files including `.env`, keys, `.git/config`, `hooks.json`, and `antigravity-cli/settings.json`).
+  - Added configurable `acp.autonomyPolicy` (`prompt` default | `three-zone` via `TGSYNC_ACP_AUTONOMY_POLICY` or `config.local.json`), live Telegram `/autonomy` switcher persisted per topic in `.state/acp_sessions.json`, and an inline **`⚡ Allow Zone A Commands (This Session)`** button (`ap:<reqId>:session_zone_a`) on eligible Zone A command cards.
+  - Surfaced active `Autonomy` policy and `⚡ Zone A unlocked` status in `/status`, with clean revocation of temporary session grants on `/mode default`, `/mode plan`, `/autonomy prompt`, `/new`, and `/project`.
+  - Added full unit & integration test coverage in `test/acp-daemon.test.mjs`.
+
 ## [2.2.0] — 2026-12-05
 
 ### Added

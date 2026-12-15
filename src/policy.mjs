@@ -502,10 +502,55 @@ const DEFAULT_SENSITIVE_FILE_PATTERNS = [
   '(?:^|/)hooks\\.json$',
   '(?:^|/)\\.ssh(?:/|$)',
   '(?:^|/)\\.aws(?:/|$)',
+  '(?:^|/)\\.gemini/antigravity-cli/(?:settings\\.json|antigravity-oauth-token)$',
+  '(?:^|/)\\.gemini/config/config\\.json$',
+];
+
+const DEFAULT_ZONE_C_COMMAND_PATTERNS = [
+  {
+    pattern: '\\brm\\s+(-[a-zA-Z]*[rf][a-zA-Z]*|--recursive|--force)\\b',
+    label: 'Recursive or forced file deletion (rm -rf / rm -f)',
+  },
+  {
+    pattern: '(?:^|[;&|(\\n]\\s*)sudo\\b',
+    label: 'Privileged command execution (sudo)',
+  },
+  {
+    pattern:
+      '\\bgit\\s+(?:(?:-C\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+)\\s+)*(?:reset\\s+--hard|clean\\s+-[a-zA-Z]*f|push\\b[^;&|\\n]*(?:\\s|^)(?:--force(?:-with-lease)?|-f)\\b|branch\\s+-D|checkout\\s+--\\s+\\.|restore\\s+\\.)',
+    label: 'Destructive Git operation',
+  },
+  {
+    pattern:
+      '\\bgit\\s+(?:(?:-C\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+)\\s+)*push\\b[^;&|\\n]*(?:\\s|:)(?:main|master)(?:\\s|$|[;&|])',
+    label: 'Direct Git push to main/master (Zone C)',
+  },
+  {
+    pattern: '\\bgh\\s+repo\\s+delete\\b',
+    label: 'GitHub repository deletion (Zone C)',
+  },
+  {
+    pattern: '\\b(?:curl|wget)\\b[^|\\n]*\\|\\s*(?:ba|z)?sh\\b',
+    label: 'Piping remote content directly to shell',
+  },
+  {
+    pattern:
+      '\\b(?:chmod\\s+(?:-R|777)|chown\\b|mkfs\\b|dd\\s+if=|launchctl\\b|security\\s+find-(?:generic|internet)-password|killall\\b|pkill\\s+-9)',
+    label: 'System / permission / keychain modification',
+  },
+  {
+    pattern: '\\b(?:npm\\s+publish|terraform\\s+destroy|kubectl\\s+delete|docker\\s+system\\s+prune)\\b',
+    label: 'External publish or infrastructure deletion',
+  },
+  {
+    pattern: '\\b(?:DROP\\s+(?:TABLE|DATABASE)|TRUNCATE\\s+TABLE)\\b',
+    label: 'Destructive database statement',
+  },
 ];
 
 const WRITE_FILE_TOOLS_LOWER = new Set(Array.from(WRITE_FILE_TOOLS, (t) => t.toLowerCase()));
 const DELETE_FILE_TOOLS_LOWER = new Set(Array.from(DELETE_FILE_TOOLS, (t) => t.toLowerCase()));
+const READ_FILE_TOOLS_LOWER = new Set(Array.from(READ_FILE_TOOLS, (t) => t.toLowerCase()));
 
 export function extractToolTargetPaths(toolCall = {}) {
   const args = toolCall?.args ?? toolCall?.rawInput ?? {};
@@ -608,4 +653,163 @@ export function evaluateSessionEditEligibility(toolCall = {}, { workspaceCwd = '
   }
 
   return { eligible: true, reason: 'eligible', targetPaths };
+}
+
+function extractCommandPathCandidates(commandLine) {
+  const candidates = new Set(extractCommandReferencedPaths(commandLine));
+  // Also inspect individual shell tokens to catch relative sensitive file references like ".env" or ".git/config"
+  const rawTokens = String(commandLine ?? '').split(/[\s"'`;|&()<>]+/).filter(Boolean);
+  for (const tok of rawTokens) {
+    if (tok.startsWith('-') && !tok.includes('/')) continue;
+    const eqIdx = tok.indexOf('=');
+    const val = eqIdx > 0 ? tok.slice(eqIdx + 1) : tok;
+    if (!val) continue;
+    if (
+      val.startsWith('.') ||
+      val.startsWith('~') ||
+      val.startsWith('/') ||
+      val.includes('/') ||
+      /\.(?:env|pem|key|p12|pfx|keystore|json)$/i.test(val)
+    ) {
+      candidates.add(val);
+    }
+  }
+  return Array.from(candidates);
+}
+
+/**
+ * Evaluates whether an ACP `session/request_permission` command execution call
+ * is eligible for 3-Zone Autonomy auto-approval (`REQ-ACP-010`).
+ *
+ * Strictly fail-closed: only command tools with an explicit command string that
+ * trigger ZERO Zone C guardrails (destructive/privileged commands, force push,
+ * direct push to main/master, repo deletion, TgSync secrets, or sensitive files)
+ * are eligible. Compound dev commands (`&&`, `||`, `|`) are evaluated as a whole.
+ */
+export function evaluateThreeZoneCommandEligibility(
+  toolCall = {},
+  { workspaceCwd = '', config = {} } = {}
+) {
+  const kind = String(toolCall?.kind ?? '').trim().toLowerCase();
+  const name = String(toolCall?.name ?? '').trim();
+  const nameLower = name.toLowerCase();
+  const isCommandTool =
+    kind === 'execute' ||
+    COMMAND_TOOLS.has(name) ||
+    /^(run_command|bash|shell|execute_command|run_terminal_cmd)$/i.test(nameLower);
+
+  if (!isCommandTool) {
+    return { eligible: false, reason: 'not_command_tool', commandLine: '' };
+  }
+
+  const args = toolCall?.args ?? toolCall?.rawInput ?? {};
+  const commandLine = String(
+    args?.CommandLine ?? args?.command ?? args?.cmd ?? args?.code ?? ''
+  ).trim();
+  if (!commandLine) {
+    return { eligible: false, reason: 'missing_command', commandLine: '' };
+  }
+
+  const combinedRiskyPatterns = [
+    ...DEFAULT_ZONE_C_COMMAND_PATTERNS,
+    ...(Array.isArray(config?.riskyCommandPatterns) ? config.riskyCommandPatterns : []),
+  ];
+  for (const rule of combinedRiskyPatterns) {
+    if (!rule?.pattern) continue;
+    try {
+      const re = new RegExp(rule.pattern);
+      if (re.test(commandLine)) {
+        return {
+          eligible: false,
+          reason: 'zone_c_risky_command',
+          label: rule.label || 'Zone C risky command',
+          commandLine,
+        };
+      }
+    } catch {
+      // Ignore invalid user regex
+    }
+  }
+
+  const sensitivePatterns = Array.from(
+    new Set([
+      ...DEFAULT_SENSITIVE_FILE_PATTERNS,
+      ...(Array.isArray(config?.sensitiveFilePatterns) ? config.sensitiveFilePatterns : []),
+    ])
+  );
+
+  const baseDir = workspaceCwd || process.cwd();
+  const candidates = extractCommandPathCandidates(commandLine);
+  for (const ref of candidates) {
+    const resolved = resolveCanonical(ref, baseDir);
+    if (isProtectedTgSyncSecret(resolved, config?.rootDir)) {
+      return { eligible: false, reason: 'tgsync_secret', commandLine };
+    }
+    if (
+      matchesSensitiveFile(ref, sensitivePatterns) ||
+      matchesSensitiveFile(resolved, sensitivePatterns)
+    ) {
+      return { eligible: false, reason: 'sensitive_file', commandLine };
+    }
+  }
+
+  return { eligible: true, reason: 'zone_a_safe', commandLine };
+}
+
+/**
+ * Evaluates whether an ACP `session/request_permission` read/search tool call
+ * is eligible for 3-Zone Autonomy auto-approval (`REQ-ACP-010`).
+ *
+ * Strictly fail-closed against TgSync secrets and `sensitiveFilePatterns`.
+ */
+export function evaluateThreeZoneReadEligibility(
+  toolCall = {},
+  { workspaceCwd = '', config = {} } = {}
+) {
+  const kind = String(toolCall?.kind ?? '').trim().toLowerCase();
+  const name = String(toolCall?.name ?? '').trim();
+  const nameLower = name.toLowerCase();
+  const isReadTool =
+    kind === 'read' ||
+    kind === 'search' ||
+    READ_FILE_TOOLS_LOWER.has(nameLower) ||
+    /^(read_file|view_file|list_dir|find_by_name|grep_search)$/i.test(nameLower);
+
+  if (!isReadTool) {
+    return { eligible: false, reason: 'not_read_tool', targetPaths: [] };
+  }
+
+  const args = toolCall?.args ?? toolCall?.rawInput ?? {};
+  const targetPaths = extractToolTargetPaths(toolCall);
+  for (const extraKey of ['DirectoryPath', 'SearchPath', 'directoryPath', 'searchPath']) {
+    const val = String(args?.[extraKey] ?? '').trim();
+    if (val && !targetPaths.includes(val)) targetPaths.push(val);
+  }
+
+  if (targetPaths.length === 0) {
+    return { eligible: false, reason: 'missing_path', targetPaths: [] };
+  }
+
+  const sensitivePatterns = Array.from(
+    new Set([
+      ...DEFAULT_SENSITIVE_FILE_PATTERNS,
+      ...(Array.isArray(config?.sensitiveFilePatterns) ? config.sensitiveFilePatterns : []),
+    ])
+  );
+  const baseDir = workspaceCwd || process.cwd();
+
+  for (const targetPath of targetPaths) {
+    const resolved = resolveCanonical(targetPath, baseDir);
+    if (isProtectedTgSyncSecret(resolved, config?.rootDir)) {
+      return { eligible: false, reason: 'tgsync_secret', targetPaths };
+    }
+    if (
+      matchesSensitiveFile(targetPath, sensitivePatterns) ||
+      matchesSensitiveFile(resolved, sensitivePatterns)
+    ) {
+      return { eligible: false, reason: 'sensitive_file', targetPaths };
+    }
+  }
+
+  return { eligible: true, reason: 'zone_a_read', targetPaths };
 }

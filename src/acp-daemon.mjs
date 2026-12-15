@@ -18,7 +18,11 @@ import {
   formatLimitsCompactSummary,
   formatLimitsTelegramHtml,
 } from './limits.mjs';
-import { evaluateSessionEditEligibility } from './policy.mjs';
+import {
+  evaluateSessionEditEligibility,
+  evaluateThreeZoneCommandEligibility,
+  evaluateThreeZoneReadEligibility,
+} from './policy.mjs';
 import { loadTopicsState } from './routing.mjs';
 import { makeTopicKey, removeDaemonPid, writeDaemonPid } from './runtime.mjs';
 import {
@@ -47,7 +51,8 @@ const BOT_COMMANDS = [
   { command: 'new', description: 'Start a fresh session in the current workspace' },
   { command: 'cancel', description: 'Cancel the currently running turn' },
   { command: 'model', description: 'Switch AI model for this chat/topic' },
-  { command: 'mode', description: 'Switch permission mode (default / accept-edits / plan)' },
+  { command: 'mode', description: 'Switch permission mode (default / accept-edits / auto / plan)' },
+  { command: 'autonomy', description: 'Switch 3-Zone Autonomy policy (prompt / three-zone)' },
   { command: 'effort', description: 'Switch thinking effort level' },
   { command: 'verbose', description: 'Set tool activity display (compact / quiet / verbose)' },
   { command: 'help', description: 'Show Telegram-only workflow commands' },
@@ -219,6 +224,7 @@ export function createAcpTelegramController({
   const activeTurns = new Map(); // topicKey -> turn state
   const pendingPermissions = new Map(); // reqId -> permission record
   const sessionEditGrants = new Set(); // sessionIds with one-time workspace edit approval
+  const sessionZoneAGrants = new Set(); // sessionIds with one-time Zone A command approval
   const pendingQuestions = new Map(); // questionId -> question wizard record
   const topicActiveQuestion = new Map(); // topicKey -> questionId
   const menuCache = new Map(); // menuId -> { createdAt, chatId, messageThreadId, items }
@@ -249,6 +255,31 @@ export function createAcpTelegramController({
       sessionEditGrants.delete(sessionId);
     }
     upsertTopicBinding(chatId, messageThreadId, { editGrantSessionId: '' }, stateDir);
+  }
+
+  function getAutonomyPolicy(binding = null) {
+    const candidate = String(binding?.autonomyPolicy || config.acp?.autonomyPolicy || 'prompt')
+      .trim()
+      .toLowerCase();
+    return candidate === 'three-zone' ? 'three-zone' : 'prompt';
+  }
+
+  function isSessionZoneAGrantActive(sessionId, binding = null) {
+    if (!sessionId) return false;
+    return sessionZoneAGrants.has(sessionId) || binding?.zoneAGrantSessionId === sessionId;
+  }
+
+  function grantSessionZoneA(sessionId, chatId, messageThreadId) {
+    if (!sessionId) return;
+    sessionZoneAGrants.add(sessionId);
+    upsertTopicBinding(chatId, messageThreadId, { zoneAGrantSessionId: sessionId }, stateDir);
+  }
+
+  function revokeSessionZoneA(sessionId, chatId, messageThreadId) {
+    if (sessionId) {
+      sessionZoneAGrants.delete(sessionId);
+    }
+    upsertTopicBinding(chatId, messageThreadId, { zoneAGrantSessionId: '' }, stateDir);
   }
 
   function pruneOldMenus() {
@@ -343,6 +374,9 @@ export function createAcpTelegramController({
       if (existing.editGrantSessionId && existing.editGrantSessionId === existing.sessionId) {
         sessionEditGrants.add(existing.sessionId);
       }
+      if (existing.zoneAGrantSessionId && existing.zoneAGrantSessionId === existing.sessionId) {
+        sessionZoneAGrants.add(existing.sessionId);
+      }
       if (liveSessions.has(existing.sessionId)) {
         sessionToTopic.set(existing.sessionId, topicKey);
         return { sessionId: existing.sessionId, cwd, projectName, binding: existing, created: false };
@@ -380,9 +414,10 @@ export function createAcpTelegramController({
       }
     }
 
-    // Create a fresh ACP session (always starts with workspace edit grant locked)
+    // Create a fresh ACP session (always starts with temporary session grants locked)
     if (existing?.sessionId) {
       sessionEditGrants.delete(existing.sessionId);
+      sessionZoneAGrants.delete(existing.sessionId);
     }
     const created = await acpClient.newSession({ cwd });
     const sessionId = String(created?.sessionId ?? '');
@@ -400,6 +435,7 @@ export function createAcpTelegramController({
         cwd,
         projectName,
         editGrantSessionId: '',
+        zoneAGrantSessionId: '',
         title: '',
         usage: null,
       },
@@ -749,11 +785,26 @@ export function createAcpTelegramController({
     const workspaceCwd = binding?.cwd || resolveInitialCwd(chatId, messageThreadId);
     const workspaceLabel = binding?.projectName || path.basename(workspaceCwd || '') || 'Workspace';
 
+    const autonomyPolicy = getAutonomyPolicy(binding);
     const editEligibility = evaluateSessionEditEligibility(toolCall, { workspaceCwd, config });
+    const zoneACmdEligibility = evaluateThreeZoneCommandEligibility(toolCall, {
+      workspaceCwd,
+      config,
+    });
+    const zoneAReadEligibility = evaluateThreeZoneReadEligibility(toolCall, {
+      workspaceCwd,
+      config,
+    });
     const allowOption = findAllowOption(options);
 
-    if (editEligibility.eligible && allowOption && isSessionEditGrantActive(sessionId, binding)) {
-      sessionEditGrants.add(sessionId);
+    if (
+      editEligibility.eligible &&
+      allowOption &&
+      (autonomyPolicy === 'three-zone' || isSessionEditGrantActive(sessionId, binding))
+    ) {
+      if (isSessionEditGrantActive(sessionId, binding)) {
+        sessionEditGrants.add(sessionId);
+      }
       acpClient.respondPermission(rpcMsg.id, { optionId: allowOption.optionId });
       const turn = activeTurns.get(topicKey);
       if (turn) {
@@ -762,7 +813,29 @@ export function createAcpTelegramController({
       return;
     }
 
+    if (
+      zoneACmdEligibility.eligible &&
+      allowOption &&
+      (autonomyPolicy === 'three-zone' || isSessionZoneAGrantActive(sessionId, binding))
+    ) {
+      if (isSessionZoneAGrantActive(sessionId, binding)) {
+        sessionZoneAGrants.add(sessionId);
+      }
+      acpClient.respondPermission(rpcMsg.id, { optionId: allowOption.optionId });
+      const turn = activeTurns.get(topicKey);
+      if (turn) {
+        turn.autoApprovedCommands = (turn.autoApprovedCommands || 0) + 1;
+      }
+      return;
+    }
+
+    if (zoneAReadEligibility.eligible && allowOption && autonomyPolicy === 'three-zone') {
+      acpClient.respondPermission(rpcMsg.id, { optionId: allowOption.optionId });
+      return;
+    }
+
     const allowSessionEdits = Boolean(editEligibility.eligible && allowOption);
+    const allowSessionZoneA = Boolean(zoneACmdEligibility.eligible && allowOption);
     const reqId = crypto.randomBytes(5).toString('hex');
     const record = {
       reqId,
@@ -775,14 +848,19 @@ export function createAcpTelegramController({
       toolCall,
       options,
       allowSessionEdits,
+      allowSessionZoneA,
       editEligibility,
+      zoneACmdEligibility,
       messageId: null,
       createdAt: Date.now(),
     };
     pendingPermissions.set(reqId, record);
 
     const html = formatAcpPermissionHtml({ workspaceLabel, toolCall, resolution: null });
-    const replyMarkup = buildAcpPermissionKeyboard(reqId, options, { allowSessionEdits });
+    const replyMarkup = buildAcpPermissionKeyboard(reqId, options, {
+      allowSessionEdits,
+      allowSessionZoneA,
+    });
 
     try {
       const sent = await tgClient.sendMessage({
@@ -1005,16 +1083,23 @@ export function createAcpTelegramController({
 
   async function resolvePermissionAction(
     reqId,
-    { optionIndex = null, feedback = '', cancelled = false, grantSessionEditsFlag = false } = {}
+    {
+      optionIndex = null,
+      feedback = '',
+      cancelled = false,
+      grantSessionEditsFlag = false,
+      grantSessionZoneAFlag = false,
+    } = {}
   ) {
     const rec = pendingPermissions.get(reqId);
     if (!rec) return null;
     pendingPermissions.delete(reqId);
 
     const isSessionGrant = Boolean(!cancelled && grantSessionEditsFlag && rec.allowSessionEdits);
+    const isZoneAGrant = Boolean(!cancelled && grantSessionZoneAFlag && rec.allowSessionZoneA);
     let chosen = null;
     if (!cancelled) {
-      if (isSessionGrant) {
+      if (isSessionGrant || isZoneAGrant) {
         chosen = findAllowOption(rec.options);
       } else if (optionIndex != null && rec.options[optionIndex]) {
         chosen = rec.options[optionIndex];
@@ -1033,6 +1118,9 @@ export function createAcpTelegramController({
       if (isSessionGrant) {
         grantSessionEdits(rec.sessionId, rec.chatId, rec.messageThreadId);
       }
+      if (isZoneAGrant) {
+        grantSessionZoneA(rec.sessionId, rec.chatId, rec.messageThreadId);
+      }
     }
 
     if (feedback) {
@@ -1047,10 +1135,13 @@ export function createAcpTelegramController({
       optionId: chosen?.optionId ?? '',
       optionName: isSessionGrant
         ? 'Allowed all workspace edits (this session)'
-        : (chosen?.name ?? ''),
-      optionKind: isSessionGrant ? 'allow_always' : (chosen?.kind ?? ''),
+        : isZoneAGrant
+          ? 'Allowed Zone A commands (this session)'
+          : (chosen?.name ?? ''),
+      optionKind: isSessionGrant || isZoneAGrant ? 'allow_always' : (chosen?.kind ?? ''),
       feedback: feedback || '',
       sessionEditGrant: Boolean(isSessionGrant && chosen),
+      sessionZoneAGrant: Boolean(isZoneAGrant && chosen),
     };
 
     if (rec.messageId) {
@@ -1070,6 +1161,18 @@ export function createAcpTelegramController({
     if (isSessionGrant && chosen) {
       const queuedSameSession = Array.from(pendingPermissions.values()).filter(
         (other) => other.sessionId === rec.sessionId && other.allowSessionEdits
+      );
+      for (const other of queuedSameSession) {
+        const otherAllow = findAllowOption(other.options);
+        if (!otherAllow) continue;
+        const otherIdx = other.options.indexOf(otherAllow);
+        await resolvePermissionAction(other.reqId, { optionIndex: otherIdx });
+      }
+    }
+
+    if (isZoneAGrant && chosen) {
+      const queuedSameSession = Array.from(pendingPermissions.values()).filter(
+        (other) => other.sessionId === rec.sessionId && other.allowSessionZoneA
       );
       for (const other of queuedSameSession) {
         const otherAllow = findAllowOption(other.options);
@@ -1106,7 +1209,8 @@ export function createAcpTelegramController({
           '',
           '<b>Controls:</b>',
           '• /model — switch AI model',
-          '• /mode — switch permission mode (<code>default</code> / <code>accept-edits</code> / <code>plan</code>)',
+          '• /mode — switch permission mode (<code>default</code> / <code>accept-edits</code> / <code>auto</code> / <code>plan</code>)',
+          '• /autonomy — toggle 3-Zone Autonomy policy (<code>prompt</code> / <code>three-zone</code>)',
           '• /effort — switch thinking effort level',
           '• /verbose — set tool updates (<code>compact</code> / <code>quiet</code> / <code>verbose</code>)',
           '',
@@ -1143,6 +1247,12 @@ export function createAcpTelegramController({
         }
 
         const editsUnlocked = isSessionEditGrantActive(binding?.sessionId, binding);
+        const zoneAUnlocked = isSessionZoneAGrantActive(binding?.sessionId, binding);
+        const autonomyPolicy = getAutonomyPolicy(binding);
+        const grantBadges = [];
+        if (editsUnlocked) grantBadges.push('🔓 <i>edits unlocked this session</i>');
+        if (zoneAUnlocked) grantBadges.push('⚡ <i>Zone A commands unlocked</i>');
+        const grantSuffix = grantBadges.length > 0 ? ` (${grantBadges.join(', ')})` : '';
         const lines = [
           `📊 <b>TgSync Status</b> <code>v${escapeHtml(APP_VERSION)}</code>`,
           '',
@@ -1152,7 +1262,7 @@ export function createAcpTelegramController({
           `<b>Session:</b> <code>#${escapeHtml(shortId(binding?.sessionId))}</code>${binding?.title ? ` — ${escapeHtml(binding.title)}` : ''}`,
           `<b>State:</b> ${turn ? `⏳ Running (${Math.floor((Date.now() - turn.startedAt) / 1000)}s)` : '🟢 Idle'}${topicPerms.length > 0 ? ` · 🛡 ${topicPerms.length} pending approval` : ''}`,
           `<b>Model:</b> <code>${escapeHtml(binding?.model || config.acp?.defaultModel || 'server default')}</code> · <b>Effort:</b> <code>${escapeHtml(binding?.thoughtLevel || 'default')}</code>`,
-          `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${editsUnlocked ? ' (🔓 <i>edits unlocked this session</i>)' : ''} · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
+          `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${grantSuffix} · <b>Autonomy:</b> <code>${escapeHtml(autonomyPolicy)}</code> · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
           `<b>Context:</b> <code>${escapeHtml(usageStr)}</code>`,
           `<b>Quotas:</b> <code>${escapeHtml(quotaSummary)}</code>`,
         ];
@@ -1421,13 +1531,16 @@ export function createAcpTelegramController({
             }
             let revokeNote = '';
             if (configId === 'mode' && (match.value === 'default' || match.value === 'plan')) {
-              const hadGrant = isSessionEditGrantActive(
-                info.sessionId,
-                getTopicBinding(chatId, messageThreadId, stateDir)
-              );
+              const currentBinding = getTopicBinding(chatId, messageThreadId, stateDir);
+              const hadEditGrant = isSessionEditGrantActive(info.sessionId, currentBinding);
+              const hadZoneAGrant = isSessionZoneAGrantActive(info.sessionId, currentBinding);
               revokeSessionEdits(info.sessionId, chatId, messageThreadId);
-              if (hadGrant) {
-                revokeNote = ' (🔒 session file-edit grant revoked)';
+              revokeSessionZoneA(info.sessionId, chatId, messageThreadId);
+              const revoked = [];
+              if (hadEditGrant) revoked.push('session file-edit grant revoked');
+              if (hadZoneAGrant) revoked.push('session Zone A grant revoked');
+              if (revoked.length > 0) {
+                revokeNote = ` (🔒 ${revoked.join('; ')})`;
               }
             }
             await tgClient.sendMessage({
@@ -1473,6 +1586,58 @@ export function createAcpTelegramController({
           });
         }
         return { handled: true, command: cmd.command };
+      }
+
+      case 'autonomy': {
+        const binding = getTopicBinding(chatId, messageThreadId, stateDir);
+        const current = getAutonomyPolicy(binding);
+        const choices = [
+          {
+            value: 'three-zone',
+            label: '⚡ Three-Zone (Auto Zone A/B; ask Zone C)',
+          },
+          {
+            value: 'prompt',
+            label: '🛡 Prompt (Ask before commands & edits)',
+          },
+        ];
+
+        const arg = cmd.args.toLowerCase();
+        if (arg === 'three-zone' || arg === 'prompt') {
+          upsertTopicBinding(chatId, messageThreadId, { autonomyPolicy: arg }, stateDir);
+          let extra = '';
+          if (arg === 'prompt' && binding?.sessionId) {
+            const hadZoneA = isSessionZoneAGrantActive(binding.sessionId, binding);
+            revokeSessionZoneA(binding.sessionId, chatId, messageThreadId);
+            if (hadZoneA) extra = ' (🔒 session Zone A grant revoked)';
+          }
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `✅ <b>3-Zone Autonomy Policy</b> set to <code>${escapeHtml(arg)}</code>${extra}.`,
+            disableNotification: true,
+          });
+          return { handled: true, command: 'autonomy' };
+        }
+
+        const rows = choices.map((c) => [
+          {
+            text: `${c.value === current ? '✅ ' : ''}${c.label}`,
+            callback_data: `ac:auto:${c.value}`,
+          },
+        ]);
+
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html:
+            `⚡ <b>3-Zone Autonomy Policy</b>\n` +
+            `<i>Current:</i> <code>${escapeHtml(current)}</code>\n` +
+            `<i>In <code>three-zone</code>, Zone A/B dev commands, workspace edits &amp; safe reads auto-approve while Zone C (sudo, rm -rf, force/main push, sensitive files, deletions) still prompts.</i>`,
+          replyMarkup: { inline_keyboard: rows },
+          disableNotification: true,
+        });
+        return { handled: true, command: 'autonomy' };
       }
 
       case 'verbose': {
@@ -1563,6 +1728,22 @@ export function createAcpTelegramController({
           text: '🔓 Allowed all workspace edits (this session)',
         }).catch(() => {});
         return { handled: true, kind: 'permission_session_edits', resolution: res };
+      }
+      if (idxStr === 'session_zone_a') {
+        if (!rec.allowSessionZoneA) {
+          await tgClient.answerCallbackQuery({
+            callbackQueryId: cq.id,
+            text: '⚠️ Zone A session grant is not allowed for this Zone C action',
+            showAlert: true,
+          }).catch(() => {});
+          return { handled: true, reason: 'not_eligible' };
+        }
+        const res = await resolvePermissionAction(reqId, { grantSessionZoneAFlag: true });
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '⚡ Allowed Zone A commands (this session)',
+        }).catch(() => {});
+        return { handled: true, kind: 'permission_session_zone_a', resolution: res };
       }
       const optIdx = Number.parseInt(idxStr, 10);
       const res = await resolvePermissionAction(reqId, { optionIndex: optIdx });
@@ -1698,6 +1879,30 @@ export function createAcpTelegramController({
         return { handled: true, kind: 'limits_refresh' };
       }
 
+      if (subkind === 'auto') {
+        const val = parts[2];
+        if (val === 'prompt' || val === 'three-zone') {
+          const prev = getTopicBinding(chatId, messageThreadId, stateDir);
+          upsertTopicBinding(chatId, messageThreadId, { autonomyPolicy: val }, stateDir);
+          let extra = '';
+          if (val === 'prompt' && prev?.sessionId) {
+            const hadZoneA = isSessionZoneAGrantActive(prev.sessionId, prev);
+            revokeSessionZoneA(prev.sessionId, chatId, messageThreadId);
+            if (hadZoneA) extra = ' (🔒 session Zone A grant revoked)';
+          }
+          await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: `Autonomy: ${val}` }).catch(() => {});
+          if (messageId) {
+            await tgClient.editMessageText({
+              chatId,
+              messageId,
+              html: `✅ <b>3-Zone Autonomy Policy</b> set to <code>${escapeHtml(val)}</code>${extra}.`,
+              replyMarkup: { inline_keyboard: [] },
+            }).catch(() => {});
+          }
+        }
+        return { handled: true, kind: 'autonomy' };
+      }
+
       if (subkind === 'verb') {
         const val = parts[2];
         if (['compact', 'quiet', 'verbose'].includes(val)) {
@@ -1765,11 +1970,16 @@ export function createAcpTelegramController({
           const prevBinding = getTopicBinding(chatId, messageThreadId, stateDir);
           const keepGrant =
             prevBinding?.editGrantSessionId && prevBinding.editGrantSessionId === sess.sessionId;
+          const keepZoneAGrant =
+            prevBinding?.zoneAGrantSessionId && prevBinding.zoneAGrantSessionId === sess.sessionId;
           const res = await acpClient.resumeSession({ sessionId: sess.sessionId, cwd });
           liveSessions.add(sess.sessionId);
           sessionToTopic.set(sess.sessionId, topicKey);
           if (keepGrant) {
             sessionEditGrants.add(sess.sessionId);
+          }
+          if (keepZoneAGrant) {
+            sessionZoneAGrants.add(sess.sessionId);
           }
           upsertTopicBinding(
             chatId,
@@ -1779,6 +1989,7 @@ export function createAcpTelegramController({
               cwd,
               projectName: path.basename(cwd) || cwd,
               editGrantSessionId: keepGrant ? sess.sessionId : '',
+              zoneAGrantSessionId: keepZoneAGrant ? sess.sessionId : '',
               title: sess.title || '',
             },
             stateDir
@@ -1824,13 +2035,16 @@ export function createAcpTelegramController({
           }
           let revokeNote = '';
           if (menu.configId === 'mode' && (opt.value === 'default' || opt.value === 'plan')) {
-            const hadGrant = isSessionEditGrantActive(
-              menu.sessionId,
-              getTopicBinding(chatId, messageThreadId, stateDir)
-            );
+            const currentBinding = getTopicBinding(chatId, messageThreadId, stateDir);
+            const hadEditGrant = isSessionEditGrantActive(menu.sessionId, currentBinding);
+            const hadZoneAGrant = isSessionZoneAGrantActive(menu.sessionId, currentBinding);
             revokeSessionEdits(menu.sessionId, chatId, messageThreadId);
-            if (hadGrant) {
-              revokeNote = ' (🔒 session file-edit grant revoked)';
+            revokeSessionZoneA(menu.sessionId, chatId, messageThreadId);
+            const revoked = [];
+            if (hadEditGrant) revoked.push('session file-edit grant revoked');
+            if (hadZoneAGrant) revoked.push('session Zone A grant revoked');
+            if (revoked.length > 0) {
+              revokeNote = ` (🔒 ${revoked.join('; ')})`;
             }
           }
           if (messageId) {
@@ -1980,6 +2194,7 @@ export function createAcpTelegramController({
       activeTurns,
       pendingPermissions,
       sessionEditGrants,
+      sessionZoneAGrants,
       pendingQuestions,
       topicActiveQuestion,
       liveSessions,
