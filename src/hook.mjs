@@ -2,7 +2,7 @@
 import path from 'node:path';
 import { loadConfig, loadGrants } from './config.mjs';
 import { evaluateToolCall } from './policy.mjs';
-import { createTelegramClient, formatSessionStartHtml } from './telegram.mjs';
+import { createTelegramClientFromConfig, formatSessionStartHtml } from './telegram.mjs';
 import { requestTelegramConfirmation } from './broker.mjs';
 import { resolveTelegramTarget, sendMessageWithTopicRecovery } from './routing.mjs';
 import { recordAntigravityRuntime } from './runtime.mjs';
@@ -164,7 +164,7 @@ async function main() {
     config.botToken &&
     (config.chatId || Object.keys(config.routing?.projects ?? {}).length > 0)
   );
-  const tgClient = hasTelegram ? createTelegramClient(config.botToken) : null;
+  const tgClient = hasTelegram ? createTelegramClientFromConfig(config) : null;
 
   let target = {
     chatId: config.chatId,

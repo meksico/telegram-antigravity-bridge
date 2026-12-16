@@ -6,6 +6,17 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.8.0] — 2026-12-16
+
+### Added
+- **Local Telegram Bot API Server Support (`REQ-ACP-015`, `#30`):**
+  - Added `telegram` configuration block (`src/config.mjs`, `config.default.json`, `.env.example`) supporting `TELEGRAM_API_BASE`, `TELEGRAM_API_LOCAL_MODE`, `TELEGRAM_API_LOCAL_FILE_ROOTS`, `TGSYNC_DOWNLOAD_TIMEOUT_MS`, and `TGSYNC_UPLOAD_TIMEOUT_MS` with fail-closed endpoint validation (`validateTelegramApiBase` allowing `https://api.telegram.org`, loopback `http://`/`https://`, and non-loopback `https://` only — rejecting cleartext non-loopback `http://` and non-HTTP(S) schemes).
+  - Preserved strict `20 MiB` inbound / `50 MiB` outbound defaults and ceilings on cloud `https://api.telegram.org`, while automatically unlocking up to `2000 MiB` outbound and `4000 MiB` inbound ceilings (with `2000 MiB` video/document/outbound and `500 MiB` voice defaults and 5-minute transfer timeouts) on custom/local Bot API servers.
+  - Extended `src/telegram.mjs` (`createTelegramClient`, `createTelegramClientFromConfig`) with `logOut()`, `close()`, streaming `downloadFileToPath` (supporting `--local` direct disk copy with fail-closed secret/root checks and HTTP Web-stream downloads with live byte-cap abort), zero-copy `file://` URI uploads in `--local` mode (with automatic multipart fallback), and Node.js 20+ `fs.openAsBlob` streaming multipart uploads without full-file RAM buffering.
+  - Added streaming video/document/voice staging (`prepareVideoStagingTarget`, `prepareDocumentStagingTarget`, `classifyDocumentTypeFromFile` 4 KB sampler, `audioFilePath` local STT support) wired into `src/acp-daemon.mjs`, `src/daemon.mjs`, `src/hook.mjs`, and `bin/tgsync.mjs`.
+  - Added `src/local-bot-api.mjs` and CLI `node bin/tgsync.mjs local-api [status|logout|generate-compose|generate-service]` generating loopback-only (`127.0.0.1:8081`) templates with zero hardcoded secrets, plus Telegram `/status` and CLI `npm run status` API mode visibility.
+  - Added comprehensive unit & integration tests (`test/local-bot-api.test.mjs`) (`83/83` tests passing).
+
 ## [2.7.0] — 2026-12-16
 
 ### Added

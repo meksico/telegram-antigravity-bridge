@@ -152,12 +152,16 @@ export function validateTelegramVideo(videoMeta, videoConfig = {}) {
       ? Number(videoConfig.maxBytes)
       : DEFAULT_VIDEO_MAX_BYTES;
   if (videoMeta.fileSize > 0 && videoMeta.fileSize > maxBytes) {
+    const hint =
+      maxBytes <= DEFAULT_VIDEO_MAX_BYTES
+        ? 'Telegram Bot API limits bot downloads to 20 MB — try compressing/trimming the video or configure a Local Telegram Bot API Server (TELEGRAM_API_BASE).'
+        : 'Try trimming/compressing the video or raising TGSYNC_VIDEO_MAX_BYTES.';
     return {
       ok: false,
       reason: 'video_too_large',
       userMessage:
         `Video file is too large (${formatBytesCompact(videoMeta.fileSize)}; max ${formatBytesCompact(maxBytes)}). ` +
-        'Telegram Bot API limits bot downloads to 20 MB — try compressing or trimming the video.',
+        hint,
     };
   }
 
@@ -197,6 +201,49 @@ function resolveCanonicalSafe(targetPath) {
 }
 
 /**
+ * Prepares an ephemeral private temp directory (`0o700`) and sanitized target file path so
+ * `tgClient.downloadFileToPath` can stream or local-copy large videos without RAM buffering
+ * (`REQ-ACP-015`).
+ */
+export function prepareVideoStagingTarget({
+  mimeType = 'video/mp4',
+  fileName = '',
+  kind = 'video',
+  tempRoot = os.tmpdir(),
+} = {}) {
+  const dirPath = fs.mkdtempSync(path.join(tempRoot, 'tgsync-media-'));
+  fs.chmodSync(dirPath, 0o700);
+  const safeName = sanitizeVideoFilename(fileName, mimeType, kind);
+  const filePath = path.join(dirPath, safeName);
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  };
+
+  const finalize = (knownBytes = null) => {
+    const stat = fs.statSync(filePath);
+    fs.chmodSync(filePath, 0o600);
+    const canonicalPath = resolveCanonicalSafe(filePath);
+    return {
+      dirPath,
+      filePath,
+      canonicalPath,
+      bytes: Number.isFinite(Number(knownBytes)) && Number(knownBytes) > 0 ? Number(knownBytes) : stat.size,
+      cleanup,
+    };
+  };
+
+  return { dirPath, filePath, safeName, finalize, cleanup };
+}
+
+/**
  * Stages a downloaded video buffer into an ephemeral private directory inside tempRoot (/tmp)
  * with 0o700/0o600 permissions and returns a deterministic cleanup handle.
  */
@@ -207,39 +254,13 @@ export function stageTelegramVideoFile({
   kind = 'video',
   tempRoot = os.tmpdir(),
 } = {}) {
-  const dirPath = fs.mkdtempSync(path.join(tempRoot, 'tgsync-media-'));
+  const target = prepareVideoStagingTarget({ mimeType, fileName, kind, tempRoot });
   try {
-    fs.chmodSync(dirPath, 0o700);
-    const safeName = sanitizeVideoFilename(fileName, mimeType, kind);
-    const filePath = path.join(dirPath, safeName);
     const buf = Buffer.isBuffer(videoBuffer) ? videoBuffer : Buffer.from(videoBuffer);
-    fs.writeFileSync(filePath, buf, { mode: 0o600 });
-    const canonicalPath = resolveCanonicalSafe(filePath);
-
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      try {
-        fs.rmSync(dirPath, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup
-      }
-    };
-
-    return {
-      dirPath,
-      filePath,
-      canonicalPath,
-      bytes: buf.length,
-      cleanup,
-    };
+    fs.writeFileSync(target.filePath, buf, { mode: 0o600 });
+    return target.finalize(buf.length);
   } catch (err) {
-    try {
-      fs.rmSync(dirPath, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup error
-    }
+    target.cleanup();
     throw err;
   }
 }

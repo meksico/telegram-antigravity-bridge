@@ -1,4 +1,4 @@
-# TgSync Architecture (`v2.7.0`)
+# TgSync Architecture (`v2.8.0`)
 
 ## 1. Architectural Principles
 
@@ -14,7 +14,7 @@
 
 | Layer | File(s) | Responsibility |
 | :--- | :--- | :--- |
-| **CLI & Service Ops** | [bin/tgsync.mjs](bin/tgsync.mjs), [src/service.mjs](src/service.mjs) | `setup`, `daemon`, `status` (full runtime diagnostics), `limits [--json]`, `send-file <path>`, `install-service`, `uninstall-service`, `topics`, legacy hook uninstall |
+| **CLI & Service Ops** | [bin/tgsync.mjs](bin/tgsync.mjs), [src/service.mjs](src/service.mjs), [src/local-bot-api.mjs](src/local-bot-api.mjs) | `setup`, `daemon`, `status` (full runtime diagnostics), `limits [--json]`, `send-file <path>`, `local-api [status\|logout\|generate-compose\|generate-service]`, `install-service`, `uninstall-service`, `topics`, legacy hook uninstall |
 | **ACP Host Orchestrator** | [src/acp-daemon.mjs](src/acp-daemon.mjs) | Telegram long-poll loop, auth guard, slash command router (`/status`, `/limits`, `/voice`, etc.), per-topic turn orchestration, `session/request_permission` inline cards, `ask_question` interactive option pickers, compact live status editor, inbound photo/voice/video/document ingestion & outbound media delivery |
 | **Outbound Media Delivery** | [src/outbound.mjs](src/outbound.mjs) | Structured `[tgsync:send-file ...]` / fenced directive extraction, automatic Telegram media method selection (`sendVideo`/`sendPhoto`/`sendAudio`/`sendDocument` + dimension fallback), fail-closed security/symlink/outside-workspace/size/per-turn-count guardrails |
 | **Hybrid Voice & STT Adapter** | [src/voice.mjs](src/voice.mjs) | Telegram `voice`/`audio` extraction & guardrails, hybrid `auto`/`acp`/`stt` mode resolver, native ACP audio prompt builder (`promptCapabilities.audio`), and zero-retention local Whisper/STT CLI runner (argument-tokenized without shell interpolation) |
@@ -24,7 +24,7 @@
 | **ACP Protocol Adapter** | [src/acp-client.mjs](src/acp-client.mjs) | Spawns/supervises `agy acp`, JSON-RPC 2.0 stdio framing, request/response correlation, `session/*` RPCs, permission responses, crash recovery |
 | **Session & Workspace Store** | [src/session-store.mjs](src/session-store.mjs) | Atomic persistence of per-chat/topic active `sessionId`, `cwd`, model/mode/effort/verbosity prefs (`.state/acp_sessions.json`), and workspace discovery |
 | **Config & Secrets** | [src/config.mjs](src/config.mjs), [config.default.json](config.default.json) | `.env` + `config.default.json` + `config.local.json` merging, `acp` settings (`defaultMode`, `verbosity`, `projectsRoot`, `agyBin`) |
-| **Markdown & Telegram Transport** | [src/markdown.mjs](src/markdown.mjs), [src/telegram.mjs](src/telegram.mjs) | Balanced code-fence HTML chunking (`<= 4096` chars), Telegram Bot API (`sendMessage`, `editMessageText` w/ inline keyboards, `deleteMessage`, `answerCallbackQuery`, `sendChatAction`, `setMyCommands`, `getFile` / download, multipart `sendDocument`/`sendPhoto`/`sendVideo`/`sendAudio`), `429` retry, plain-text fallback |
+| **Markdown & Telegram Transport** | [src/markdown.mjs](src/markdown.mjs), [src/telegram.mjs](src/telegram.mjs) | Balanced code-fence HTML chunking (`<= 4096` chars), Telegram Bot API (`sendMessage`, `editMessageText` w/ inline keyboards, `deleteMessage`, `answerCallbackQuery`, `sendChatAction`, `setMyCommands`, `getFile`, `logOut`, `close`, streaming `downloadFileToPath` with `--local` copy & byte-cap abort, `fs.openAsBlob` multipart + `--local` `file://` uploads `sendDocument`/`sendPhoto`/`sendVideo`/`sendAudio`), `429` retry, plain-text fallback |
 | **Legacy Hook Bridge (Optional/Deprecated)** | [src/hook.mjs](src/hook.mjs), [src/policy.mjs](src/policy.mjs), [src/broker.mjs](src/broker.mjs), [src/transcript.mjs](src/transcript.mjs), [src/installer.mjs](src/installer.mjs) | Retained with `TGSYNC_ACP_MANAGED=1` bypass guard and `antigravity-cli` path fix; disabled by default in `v2.0.0` |
 
 ---

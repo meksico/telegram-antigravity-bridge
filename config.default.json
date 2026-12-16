@@ -2,6 +2,13 @@
   "timeoutSeconds": 280,
   "hookTimeoutSeconds": 300,
   "onTimeout": "ide",
+  "telegram": {
+    "apiBase": "https://api.telegram.org",
+    "localMode": false,
+    "localFileRoots": [],
+    "downloadTimeoutMs": 20000,
+    "uploadTimeoutMs": 60000
+  },
   "acp": {
     "enabled": true,
     "agyBin": "agy",

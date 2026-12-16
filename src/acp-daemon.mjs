@@ -34,7 +34,7 @@ import {
 import {
   buildAcpPermissionKeyboard,
   buildAcpQuestionKeyboard,
-  createTelegramClient,
+  createTelegramClientFromConfig,
   escapeHtml,
   formatAcpPermissionHtml,
   formatAcpQuestionHtml,
@@ -43,12 +43,15 @@ import {
   formatToolUpdateHtml,
   formatVoiceTranscriptHtml,
 } from './telegram.mjs';
+import { formatTelegramApiSummary } from './local-bot-api.mjs';
 import {
   DEFAULT_BLOCKED_DOCUMENT_EXTENSIONS,
   DEFAULT_DOCUMENT_MAX_BYTES,
   buildDocumentPromptBlocks,
   classifyDocumentType,
+  classifyDocumentTypeFromFile,
   extractTelegramDocument,
+  prepareDocumentStagingTarget,
   stageTelegramDocumentFile,
   validateTelegramDocument,
 } from './document.mjs';
@@ -62,12 +65,14 @@ import {
   buildVideoPromptBlocks,
   extractTelegramVideo,
   isStagedMediaReadPermission,
+  prepareVideoStagingTarget,
   stageTelegramVideoFile,
   validateTelegramVideo,
 } from './video.mjs';
 import {
   buildAcpAudioPromptBlocks,
   detectLocalWhisperBinary,
+  extensionForAudioMimeType,
   extractTelegramAudio,
   formatBytesCompact,
   formatDurationCompact,
@@ -1466,6 +1471,7 @@ export function createAcpTelegramController({
           `📊 <b>TgSync Status</b> <code>v${escapeHtml(APP_VERSION)}</code>`,
           '',
           `<b>ACP Engine:</b> ${diag.alive ? `✅ Running (PID ${diag.pid})` : '⏸ Idle (starts on demand)'}${diag.serverInfo?.version ? ` · <code>agy acp ${escapeHtml(diag.serverInfo.version)}</code>` : ''}`,
+          `<b>Telegram API:</b> <code>${escapeHtml(formatTelegramApiSummary(config))}</code>`,
           `<b>Runtime:</b> <code>Node ${escapeHtml(process.version)}</code> · <code>${escapeHtml(process.platform)}</code>`,
           `<b>Workspace:</b> <code>${escapeHtml(projectName)}</code> (<code>${escapeHtml(cwd)}</code>)`,
           `<b>Session:</b> <code>#${escapeHtml(shortId(binding?.sessionId))}</code>${binding?.title ? ` — ${escapeHtml(binding.title)}` : ''}`,
@@ -2412,7 +2418,10 @@ export function createAcpTelegramController({
         return { handled: true, reason: resolved.reason };
       }
 
-      if (!tgClient.getFile || !tgClient.downloadFileBuffer) {
+      const canDownloadVoice = Boolean(
+        tgClient.getFile && (tgClient.downloadFileToPath || tgClient.downloadFileBuffer)
+      );
+      if (!canDownloadVoice) {
         await tgClient.sendMessage({
           chatId,
           messageThreadId,
@@ -2465,7 +2474,21 @@ export function createAcpTelegramController({
         await tgClient.deleteMessage({ chatId, messageId: msgId }).catch(() => {});
       };
 
-      let audioBuffer;
+      let audioBuffer = null;
+      let streamedAudioDir = '';
+      let streamedAudioPath = '';
+      const cleanupStreamedAudio = () => {
+        if (!streamedAudioDir) return;
+        const dir = streamedAudioDir;
+        streamedAudioDir = '';
+        streamedAudioPath = '';
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup
+        }
+      };
+
       try {
         if (resolved.mode === 'stt') {
           await sendPrepStatus('🎙️ <b>Downloading &amp; transcribing voice note…</b>');
@@ -2474,9 +2497,35 @@ export function createAcpTelegramController({
         if (!fileMeta?.file_path) {
           throw new Error('Telegram did not return a downloadable file_path');
         }
-        audioBuffer = await tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
+
+        if (resolved.mode === 'stt' && typeof tgClient.downloadFileToPath === 'function') {
+          streamedAudioDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-voice-dl-'));
+          fs.chmodSync(streamedAudioDir, 0o700);
+          const ext = extensionForAudioMimeType(audioMeta.mimeType, audioMeta.fileName);
+          streamedAudioPath = path.join(streamedAudioDir, `voice${ext}`);
+          await tgClient.downloadFileToPath({
+            filePath: fileMeta.file_path,
+            destPath: streamedAudioPath,
+            maxBytes: voiceCfg.maxBytes,
+          });
+        } else {
+          audioBuffer = await tgClient.downloadFileBuffer({
+            filePath: fileMeta.file_path,
+            maxBytes: voiceCfg.maxBytes,
+          });
+        }
       } catch (err) {
+        cleanupStreamedAudio();
         await clearPrepStatus();
+        if (err?.code === 'FILE_TOO_LARGE') {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `⚠️ <b>Audio file is too large:</b> ${escapeHtml(err.message)}`,
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: true, reason: 'voice_too_large' };
+        }
         await tgClient.sendMessage({
           chatId,
           messageThreadId,
@@ -2487,7 +2536,8 @@ export function createAcpTelegramController({
       }
 
       // Post-download size guardrail in case Telegram omitted file_size
-      if (audioBuffer.length > voiceCfg.maxBytes) {
+      if (audioBuffer && audioBuffer.length > voiceCfg.maxBytes) {
+        cleanupStreamedAudio();
         await clearPrepStatus();
         await tgClient.sendMessage({
           chatId,
@@ -2499,6 +2549,7 @@ export function createAcpTelegramController({
       }
 
       if (resolved.mode === 'acp') {
+        cleanupStreamedAudio();
         const promptBlocks = buildAcpAudioPromptBlocks({
           audioBuffer,
           mimeType: audioMeta.mimeType,
@@ -2515,6 +2566,7 @@ export function createAcpTelegramController({
       try {
         sttResult = await transcribeVoice({
           audioBuffer,
+          audioFilePath: streamedAudioPath,
           mimeType: audioMeta.mimeType,
           fileName: audioMeta.fileName,
           voiceConfig: voiceCfg,
@@ -2529,6 +2581,8 @@ export function createAcpTelegramController({
           disableNotification: true,
         }).catch(() => {});
         return { handled: false, reason: 'voice_stt_error' };
+      } finally {
+        cleanupStreamedAudio();
       }
 
       await clearPrepStatus();
@@ -2585,7 +2639,7 @@ export function createAcpTelegramController({
         return { started: false, reason: 'busy' };
       }
 
-      if (!tgClient.getFile || !tgClient.downloadFileBuffer) {
+      if (!tgClient.getFile || (!tgClient.downloadFileToPath && !tgClient.downloadFileBuffer)) {
         await tgClient.sendMessage({
           chatId,
           messageThreadId,
@@ -2616,54 +2670,95 @@ export function createAcpTelegramController({
         await tgClient.deleteMessage({ chatId, messageId: msgId }).catch(() => {});
       };
 
-      let videoBuffer;
-      try {
-        const fileMeta = await tgClient.getFile({ fileId: videoMeta.fileId });
-        if (!fileMeta?.file_path) {
-          throw new Error('Telegram did not return a downloadable file_path');
-        }
-        videoBuffer = await tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
-      } catch (err) {
-        await clearPrepStatus();
-        await tgClient.sendMessage({
-          chatId,
-          messageThreadId,
-          html: `⚠️ <b>Could not download video from Telegram:</b> <code>${escapeHtml(err?.message || err)}</code>`,
-          disableNotification: true,
-        }).catch(() => {});
-        return { handled: false, reason: 'video_download_error' };
-      }
-
-      if (videoBuffer.length > videoCfg.maxBytes) {
-        await clearPrepStatus();
-        await tgClient.sendMessage({
-          chatId,
-          messageThreadId,
-          html:
-            `⚠️ <b>Video file is too large:</b> ${escapeHtml(formatBytesCompact(videoBuffer.length))} ` +
-            `(max ${escapeHtml(formatBytesCompact(videoCfg.maxBytes))}).`,
-          disableNotification: true,
-        }).catch(() => {});
-        return { handled: true, reason: 'video_too_large' };
-      }
-
       let staged;
-      try {
-        staged = stageTelegramVideoFile({
-          videoBuffer,
-          mimeType: videoMeta.mimeType,
-          fileName: videoMeta.fileName,
-          kind: videoMeta.kind,
-        });
-      } catch (err) {
-        await clearPrepStatus();
-        await tgClient.sendMessage({
-          chatId,
-          messageThreadId,
-          html: `❌ <b>Failed staging video file:</b> <code>${escapeHtml(err?.message || err)}</code>`,
-          disableNotification: true,
-        }).catch(() => {});
-        return { handled: false, reason: 'video_stage_error' };
+      if (typeof tgClient.downloadFileToPath === 'function') {
+        let target = null;
+        try {
+          const fileMeta = await tgClient.getFile({ fileId: videoMeta.fileId });
+          if (!fileMeta?.file_path) {
+            throw new Error('Telegram did not return a downloadable file_path');
+          }
+          target = prepareVideoStagingTarget({
+            mimeType: videoMeta.mimeType,
+            fileName: videoMeta.fileName,
+            kind: videoMeta.kind,
+          });
+          const dl = await tgClient.downloadFileToPath({
+            filePath: fileMeta.file_path,
+            destPath: target.filePath,
+            maxBytes: videoCfg.maxBytes,
+          });
+          staged = target.finalize(dl.bytes);
+        } catch (err) {
+          target?.cleanup();
+          await clearPrepStatus();
+          if (err?.code === 'FILE_TOO_LARGE') {
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html:
+                `⚠️ <b>Video file is too large:</b> ${escapeHtml(err.message)}`,
+              disableNotification: true,
+            }).catch(() => {});
+            return { handled: true, reason: 'video_too_large' };
+          }
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `⚠️ <b>Could not download video from Telegram:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: false, reason: 'video_download_error' };
+        }
+      } else {
+        let videoBuffer;
+        try {
+          const fileMeta = await tgClient.getFile({ fileId: videoMeta.fileId });
+          if (!fileMeta?.file_path) {
+            throw new Error('Telegram did not return a downloadable file_path');
+          }
+          videoBuffer = await tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
+        } catch (err) {
+          await clearPrepStatus();
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `⚠️ <b>Could not download video from Telegram:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: false, reason: 'video_download_error' };
+        }
+
+        if (videoBuffer.length > videoCfg.maxBytes) {
+          await clearPrepStatus();
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html:
+              `⚠️ <b>Video file is too large:</b> ${escapeHtml(formatBytesCompact(videoBuffer.length))} ` +
+              `(max ${escapeHtml(formatBytesCompact(videoCfg.maxBytes))}).`,
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: true, reason: 'video_too_large' };
+        }
+
+        try {
+          staged = stageTelegramVideoFile({
+            videoBuffer,
+            mimeType: videoMeta.mimeType,
+            fileName: videoMeta.fileName,
+            kind: videoMeta.kind,
+          });
+        } catch (err) {
+          await clearPrepStatus();
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `❌ <b>Failed staging video file:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: false, reason: 'video_stage_error' };
+        }
       }
 
       await clearPrepStatus();
@@ -2708,7 +2803,7 @@ export function createAcpTelegramController({
         return { started: false, reason: 'busy' };
       }
 
-      if (!tgClient.getFile || !tgClient.downloadFileBuffer) {
+      if (!tgClient.getFile || (!tgClient.downloadFileToPath && !tgClient.downloadFileBuffer)) {
         await tgClient.sendMessage({
           chatId,
           messageThreadId,
@@ -2740,61 +2835,107 @@ export function createAcpTelegramController({
         await tgClient.deleteMessage({ chatId, messageId: msgId }).catch(() => {});
       };
 
-      let documentBuffer;
-      try {
-        const fileMeta = await tgClient.getFile({ fileId: docMeta.fileId });
-        if (!fileMeta?.file_path) {
-          throw new Error('Telegram did not return a downloadable file_path');
-        }
-        documentBuffer = await tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
-      } catch (err) {
-        await clearPrepStatus();
-        await tgClient.sendMessage({
-          chatId,
-          messageThreadId,
-          html: `⚠️ <b>Could not download document from Telegram:</b> <code>${escapeHtml(err?.message || err)}</code>`,
-          disableNotification: true,
-        }).catch(() => {});
-        return { handled: false, reason: 'document_download_error' };
-      }
-
-      if (documentBuffer.length > docCfg.maxBytes) {
-        await clearPrepStatus();
-        await tgClient.sendMessage({
-          chatId,
-          messageThreadId,
-          html:
-            `⚠️ <b>Document is too large:</b> ${escapeHtml(formatBytesCompact(documentBuffer.length))} ` +
-            `(max ${escapeHtml(formatBytesCompact(docCfg.maxBytes))}).`,
-          disableNotification: true,
-        }).catch(() => {});
-        return { handled: true, reason: 'document_too_large' };
-      }
-
       let staged;
-      try {
-        staged = stageTelegramDocumentFile({
-          documentBuffer,
+      let classification;
+      if (typeof tgClient.downloadFileToPath === 'function') {
+        let target = null;
+        try {
+          const fileMeta = await tgClient.getFile({ fileId: docMeta.fileId });
+          if (!fileMeta?.file_path) {
+            throw new Error('Telegram did not return a downloadable file_path');
+          }
+          target = prepareDocumentStagingTarget({
+            mimeType: docMeta.mimeType,
+            fileName: docMeta.fileName,
+          });
+          const dl = await tgClient.downloadFileToPath({
+            filePath: fileMeta.file_path,
+            destPath: target.filePath,
+            maxBytes: docCfg.maxBytes,
+          });
+          staged = target.finalize(dl.bytes);
+          classification = classifyDocumentTypeFromFile({
+            filePath: staged.canonicalPath,
+            mimeType: docMeta.mimeType,
+            fileName: docMeta.fileName,
+          });
+        } catch (err) {
+          target?.cleanup();
+          await clearPrepStatus();
+          if (err?.code === 'FILE_TOO_LARGE') {
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `⚠️ <b>Document is too large:</b> ${escapeHtml(err.message)}`,
+              disableNotification: true,
+            }).catch(() => {});
+            return { handled: true, reason: 'document_too_large' };
+          }
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `⚠️ <b>Could not download document from Telegram:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: false, reason: 'document_download_error' };
+        }
+      } else {
+        let documentBuffer;
+        try {
+          const fileMeta = await tgClient.getFile({ fileId: docMeta.fileId });
+          if (!fileMeta?.file_path) {
+            throw new Error('Telegram did not return a downloadable file_path');
+          }
+          documentBuffer = await tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
+        } catch (err) {
+          await clearPrepStatus();
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `⚠️ <b>Could not download document from Telegram:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: false, reason: 'document_download_error' };
+        }
+
+        if (documentBuffer.length > docCfg.maxBytes) {
+          await clearPrepStatus();
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html:
+              `⚠️ <b>Document is too large:</b> ${escapeHtml(formatBytesCompact(documentBuffer.length))} ` +
+              `(max ${escapeHtml(formatBytesCompact(docCfg.maxBytes))}).`,
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: true, reason: 'document_too_large' };
+        }
+
+        try {
+          staged = stageTelegramDocumentFile({
+            documentBuffer,
+            mimeType: docMeta.mimeType,
+            fileName: docMeta.fileName,
+          });
+        } catch (err) {
+          await clearPrepStatus();
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `❌ <b>Failed staging document file:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: false, reason: 'document_stage_error' };
+        }
+
+        classification = classifyDocumentType({
           mimeType: docMeta.mimeType,
           fileName: docMeta.fileName,
+          buffer: documentBuffer,
         });
-      } catch (err) {
-        await clearPrepStatus();
-        await tgClient.sendMessage({
-          chatId,
-          messageThreadId,
-          html: `❌ <b>Failed staging document file:</b> <code>${escapeHtml(err?.message || err)}</code>`,
-          disableNotification: true,
-        }).catch(() => {});
-        return { handled: false, reason: 'document_stage_error' };
       }
 
       await clearPrepStatus();
-      const classification = classifyDocumentType({
-        mimeType: docMeta.mimeType,
-        fileName: docMeta.fileName,
-        buffer: documentBuffer,
-      });
       const promptBlocks = buildDocumentPromptBlocks({
         stagedPath: staged.canonicalPath,
         docMeta,
@@ -2939,7 +3080,7 @@ export async function runAcpDaemon(
     throw new Error('TELEGRAM_BOT_TOKEN is missing. Run `npm run setup` first.');
   }
 
-  const tgClient = providedTgClient ?? createTelegramClient(config.botToken);
+  const tgClient = providedTgClient ?? createTelegramClientFromConfig(config);
   const acpClient =
     providedAcpClient ??
     new AcpClient({

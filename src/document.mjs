@@ -401,6 +401,37 @@ export function classifyDocumentType({ mimeType = '', fileName = '', buffer = nu
 }
 
 /**
+ * Classifies a staged document on disk without reading the whole file into RAM (`REQ-ACP-015`).
+ * Samples at most 4096 bytes for the UTF-8 text heuristic when MIME/extension are opaque.
+ */
+export function classifyDocumentTypeFromFile({ filePath = '', mimeType = '', fileName = '' } = {}) {
+  const initial = classifyDocumentType({ mimeType, fileName });
+  if (initial.category !== 'binary' || !filePath) {
+    return initial;
+  }
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const sample = Buffer.allocUnsafe(4096);
+    const bytesRead = fs.readSync(fd, sample, 0, 4096, 0);
+    if (bytesRead > 0) {
+      return classifyDocumentType({ mimeType, fileName, buffer: sample.subarray(0, bytesRead) });
+    }
+  } catch {
+    // Fall back to initial classification
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+  return initial;
+}
+
+/**
  * Extracts normalized Telegram document metadata from a Telegram Message object.
  * Video documents (handled by src/video.mjs) are ignored so video.mjs retains priority.
  */
@@ -453,12 +484,16 @@ export function validateTelegramDocument(docMeta, docConfig = {}) {
       ? Number(docConfig.maxBytes)
       : DEFAULT_DOCUMENT_MAX_BYTES;
   if (docMeta.fileSize > 0 && docMeta.fileSize > maxBytes) {
+    const hint =
+      maxBytes <= DEFAULT_DOCUMENT_MAX_BYTES
+        ? 'Telegram Bot API limits bot downloads to 20 MB (configure TELEGRAM_API_BASE with a Local Bot API Server for files up to 2 GiB).'
+        : 'Raise TGSYNC_DOCUMENT_MAX_BYTES to allow larger documents.';
     return {
       ok: false,
       reason: 'document_too_large',
       userMessage:
         `Document is too large (${formatBytesCompact(docMeta.fileSize)}; max ${formatBytesCompact(maxBytes)}). ` +
-        'Telegram Bot API limits bot downloads to 20 MB.',
+        hint,
     };
   }
 
@@ -530,6 +565,49 @@ function resolveCanonicalSafe(targetPath) {
 }
 
 /**
+ * Prepares an ephemeral private temp directory (`0o700`) and sanitized target file path so
+ * `tgClient.downloadFileToPath` can stream or local-copy large documents without RAM buffering
+ * (`REQ-ACP-015`).
+ */
+export function prepareDocumentStagingTarget({
+  mimeType = 'application/octet-stream',
+  fileName = '',
+  tempRoot = os.tmpdir(),
+} = {}) {
+  const dirPath = fs.mkdtempSync(path.join(tempRoot, 'tgsync-media-'));
+  fs.chmodSync(dirPath, 0o700);
+  const safeName = sanitizeDocumentFilename(fileName, mimeType);
+  const filePath = path.join(dirPath, safeName);
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  };
+
+  const finalize = (knownBytes = null) => {
+    const stat = fs.statSync(filePath);
+    fs.chmodSync(filePath, 0o600);
+    const canonicalPath = resolveCanonicalSafe(filePath);
+    return {
+      dirPath,
+      filePath,
+      canonicalPath,
+      safeName,
+      bytes: Number.isFinite(Number(knownBytes)) && Number(knownBytes) > 0 ? Number(knownBytes) : stat.size,
+      cleanup,
+    };
+  };
+
+  return { dirPath, filePath, safeName, finalize, cleanup };
+}
+
+/**
  * Stages a downloaded document buffer into an ephemeral private directory inside tempRoot (/tmp)
  * with 0o700/0o600 permissions and returns a deterministic cleanup handle.
  */
@@ -539,40 +617,13 @@ export function stageTelegramDocumentFile({
   fileName = '',
   tempRoot = os.tmpdir(),
 } = {}) {
-  const dirPath = fs.mkdtempSync(path.join(tempRoot, 'tgsync-media-'));
+  const target = prepareDocumentStagingTarget({ mimeType, fileName, tempRoot });
   try {
-    fs.chmodSync(dirPath, 0o700);
-    const safeName = sanitizeDocumentFilename(fileName, mimeType);
-    const filePath = path.join(dirPath, safeName);
     const buf = Buffer.isBuffer(documentBuffer) ? documentBuffer : Buffer.from(documentBuffer);
-    fs.writeFileSync(filePath, buf, { mode: 0o600 });
-    const canonicalPath = resolveCanonicalSafe(filePath);
-
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      try {
-        fs.rmSync(dirPath, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup
-      }
-    };
-
-    return {
-      dirPath,
-      filePath,
-      canonicalPath,
-      safeName,
-      bytes: buf.length,
-      cleanup,
-    };
+    fs.writeFileSync(target.filePath, buf, { mode: 0o600 });
+    return target.finalize(buf.length);
   } catch (err) {
-    try {
-      fs.rmSync(dirPath, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup error
-    }
+    target.cleanup();
     throw err;
   }
 }
