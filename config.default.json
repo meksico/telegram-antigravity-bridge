@@ -31,6 +31,37 @@
     "maxBytes": 20971520,
     "maxDurationSeconds": 300
   },
+  "document": {
+    "enabled": true,
+    "maxBytes": 20971520,
+    "allowedExtensions": [],
+    "blockedExtensions": [
+      ".exe",
+      ".dll",
+      ".bat",
+      ".cmd",
+      ".com",
+      ".msi",
+      ".msp",
+      ".scr",
+      ".pif",
+      ".vbs",
+      ".vbe",
+      ".jse",
+      ".wsf",
+      ".wsh",
+      ".hta",
+      ".cpl",
+      ".dmg",
+      ".pkg",
+      ".deb",
+      ".rpm",
+      ".appimage",
+      ".apk",
+      ".jar",
+      ".lnk"
+    ]
+  },
   "daemon": {
     "engine": "acp",
     "defaultModel": "flash",

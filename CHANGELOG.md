@@ -6,6 +6,17 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.6.0] — 2026-12-16
+
+### Added
+- **Inbound PDF & Arbitrary Document Ingestion (`REQ-ACP-013`, `#25`):**
+  - Added `src/document.mjs` handling Telegram `msg.document` attachments not already handled by `video.mjs` / `voice.mjs` — including PDFs (`application/pdf`), uncompressed image documents (`image/*`), text/source code/config/logs/CSV/JSON/YAML/Markdown, and binary/Office/archive files alongside optional `caption`.
+  - Implemented MIME/extension normalization and multimodal (`pdf`, `image`, `audio`) vs. `text` (including UTF-8 buffer heuristic & `Dockerfile`/`Makefile` detection) vs. `binary` classification.
+  - Added configurable guardrails (`src/config.mjs`, `config.default.json`, `.env.example`): `TGSYNC_DOCUMENT_ENABLED`, `TGSYNC_DOCUMENT_MAX_BYTES` (default 20 MiB Telegram Bot API cap), fail-closed executable extension/MIME blocklist (`TGSYNC_DOCUMENT_BLOCKED_EXTENSIONS`), and optional strict extension allowlist (`TGSYNC_DOCUMENT_ALLOWED_EXTENSIONS`).
+  - Stages downloaded documents into ephemeral private `/tmp/tgsync-media-*` directories (`0o700`/`0o600`), auto-approves read-only `read_file` strictly for the exact canonical staged path in the active turn (preserving all Zone C and non-staged path guardrails), and automatically deletes staged temp directories on turn finish, cancellation, error, or daemon shutdown (`src/acp-daemon.mjs`).
+  - Surfaced active document settings in Telegram `/status`, `/help`, and CLI `npm run status` (`bin/tgsync.mjs`).
+  - Added unit tests (`test/document.test.mjs`) and end-to-end controller integration tests (`test/acp-daemon.test.mjs`) (`70/70` tests passing).
+
 ## [2.5.0] — 2026-12-16
 
 ### Added
