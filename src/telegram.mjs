@@ -1,7 +1,12 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { escapeHtml, formatRichTelegramChunks } from './markdown.mjs';
 
 export { escapeHtml };
+
+export const TELEGRAM_MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // Telegram Bot API 50 MiB upload cap
+export const TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024; // Telegram Bot API 10 MiB sendPhoto cap
+export const TELEGRAM_MAX_CAPTION_CHARS = 1024;
 
 function truncateText(str, maxChars) {
   const text = String(str ?? '');
@@ -474,6 +479,165 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
     return payload.result;
   }
 
+  function resolveUploadBuffer({ filePath, buffer, fileName, maxBytes = TELEGRAM_MAX_UPLOAD_BYTES }) {
+    let fileBuffer;
+    if (buffer != null) {
+      fileBuffer = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+    } else if (filePath) {
+      fileBuffer = fs.readFileSync(filePath);
+    } else {
+      throw new Error('Missing filePath or buffer for Telegram upload');
+    }
+
+    if (fileBuffer.length === 0) {
+      const err = new Error('Cannot upload empty file (0 bytes) to Telegram');
+      err.code = 'EMPTY_FILE';
+      throw err;
+    }
+
+    const effectiveMax = Math.min(TELEGRAM_MAX_UPLOAD_BYTES, Number(maxBytes) || TELEGRAM_MAX_UPLOAD_BYTES);
+    if (fileBuffer.length > effectiveMax) {
+      const mbActual = (fileBuffer.length / (1024 * 1024)).toFixed(1);
+      const mbLimit = (effectiveMax / (1024 * 1024)).toFixed(1);
+      const err = new Error(
+        `File exceeds Telegram upload limit (${mbActual} MiB > ${mbLimit} MiB)`
+      );
+      err.code = 'FILE_TOO_LARGE';
+      throw err;
+    }
+
+    const resolvedName = String(fileName || (filePath ? path.basename(filePath) : 'file')).trim() || 'file';
+    return { fileBuffer, fileName: resolvedName };
+  }
+
+  async function callMultipartApi(
+    method,
+    {
+      fileField,
+      fileBuffer,
+      fileName,
+      mimeType = 'application/octet-stream',
+      fields = {},
+      timeoutMs = 60_000,
+    },
+    attempt = 0
+  ) {
+    const url = `${apiBase}/bot${botToken}/${method}`;
+    const form = new FormData();
+    for (const [key, val] of Object.entries(fields)) {
+      if (val !== undefined && val !== null) {
+        form.append(key, String(val));
+      }
+    }
+    const blob = new Blob([fileBuffer], { type: mimeType || 'application/octet-stream' });
+    form.append(fileField, blob, fileName || 'file');
+
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    let payload;
+    try {
+      payload = await res.json();
+    } catch {
+      throw new Error(`Telegram ${method} returned non-JSON response (HTTP ${res.status})`);
+    }
+
+    if ((res.status === 429 || payload?.error_code === 429) && attempt < 2) {
+      const retryAfterSec = Math.min(Number(payload?.parameters?.retry_after ?? 1), 5);
+      await sleep(Math.max(0.2, retryAfterSec) * 1000);
+      return callMultipartApi(
+        method,
+        { fileField, fileBuffer, fileName, mimeType, fields, timeoutMs },
+        attempt + 1
+      );
+    }
+
+    if (!res.ok || !payload?.ok) {
+      const err = new Error(payload?.description || `Telegram ${method} failed (HTTP ${res.status})`);
+      err.statusCode = res.status;
+      err.errorCode = payload?.error_code;
+      throw err;
+    }
+
+    return payload.result;
+  }
+
+  async function sendMultipartMedia(
+    method,
+    fileField,
+    {
+      chatId,
+      messageThreadId = null,
+      filePath = '',
+      buffer = null,
+      fileName = '',
+      mimeType = 'application/octet-stream',
+      caption = '',
+      parseMode = 'HTML',
+      disableNotification = false,
+      extraFields = {},
+      timeoutMs = 60_000,
+      maxBytes = TELEGRAM_MAX_UPLOAD_BYTES,
+    } = {}
+  ) {
+    const { fileBuffer, fileName: resolvedFileName } = resolveUploadBuffer({
+      filePath,
+      buffer,
+      fileName,
+      maxBytes,
+    });
+    const captionText = String(caption ?? '').trim();
+    const baseFields = {
+      chat_id: String(chatId),
+      ...(messageThreadId != null ? { message_thread_id: String(Number(messageThreadId)) } : {}),
+      ...(disableNotification ? { disable_notification: 'true' } : {}),
+      ...extraFields,
+    };
+    const fields = {
+      ...baseFields,
+      ...(captionText
+        ? {
+            caption: truncateText(captionText, TELEGRAM_MAX_CAPTION_CHARS),
+            ...(parseMode ? { parse_mode: parseMode } : {}),
+          }
+        : {}),
+    };
+
+    try {
+      return await callMultipartApi(method, {
+        fileField,
+        fileBuffer,
+        fileName: resolvedFileName,
+        mimeType,
+        fields,
+        timeoutMs,
+      });
+    } catch (err) {
+      if (
+        captionText &&
+        parseMode &&
+        err?.statusCode === 400 &&
+        /can't parse entities/i.test(err.message)
+      ) {
+        return callMultipartApi(method, {
+          fileField,
+          fileBuffer,
+          fileName: resolvedFileName,
+          mimeType,
+          fields: {
+            ...baseFields,
+            caption: truncateText(stripHtmlTags(captionText), TELEGRAM_MAX_CAPTION_CHARS),
+          },
+          timeoutMs,
+        });
+      }
+      throw err;
+    }
+  }
+
   return {
     getMe() {
       return callApi('getMe', {}, 8_000);
@@ -566,6 +730,126 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
 
     setMyCommands({ commands }) {
       return callApi('setMyCommands', { commands }, 8_000);
+    },
+
+    sendDocument({
+      chatId,
+      messageThreadId = null,
+      filePath = '',
+      buffer = null,
+      fileName = '',
+      mimeType = 'application/octet-stream',
+      caption = '',
+      parseMode = 'HTML',
+      disableNotification = false,
+      timeoutMs = 60_000,
+      maxBytes = TELEGRAM_MAX_UPLOAD_BYTES,
+    }) {
+      return sendMultipartMedia('sendDocument', 'document', {
+        chatId,
+        messageThreadId,
+        filePath,
+        buffer,
+        fileName,
+        mimeType,
+        caption,
+        parseMode,
+        disableNotification,
+        timeoutMs,
+        maxBytes,
+      });
+    },
+
+    sendPhoto({
+      chatId,
+      messageThreadId = null,
+      filePath = '',
+      buffer = null,
+      fileName = '',
+      mimeType = 'image/jpeg',
+      caption = '',
+      parseMode = 'HTML',
+      disableNotification = false,
+      timeoutMs = 60_000,
+      maxBytes = TELEGRAM_MAX_PHOTO_BYTES,
+    }) {
+      return sendMultipartMedia('sendPhoto', 'photo', {
+        chatId,
+        messageThreadId,
+        filePath,
+        buffer,
+        fileName,
+        mimeType,
+        caption,
+        parseMode,
+        disableNotification,
+        timeoutMs,
+        maxBytes,
+      });
+    },
+
+    sendVideo({
+      chatId,
+      messageThreadId = null,
+      filePath = '',
+      buffer = null,
+      fileName = '',
+      mimeType = 'video/mp4',
+      caption = '',
+      parseMode = 'HTML',
+      supportsStreaming = true,
+      disableNotification = false,
+      timeoutMs = 120_000,
+      maxBytes = TELEGRAM_MAX_UPLOAD_BYTES,
+    }) {
+      return sendMultipartMedia('sendVideo', 'video', {
+        chatId,
+        messageThreadId,
+        filePath,
+        buffer,
+        fileName,
+        mimeType,
+        caption,
+        parseMode,
+        disableNotification,
+        extraFields: supportsStreaming ? { supports_streaming: 'true' } : {},
+        timeoutMs,
+        maxBytes,
+      });
+    },
+
+    sendAudio({
+      chatId,
+      messageThreadId = null,
+      filePath = '',
+      buffer = null,
+      fileName = '',
+      mimeType = 'audio/mpeg',
+      caption = '',
+      parseMode = 'HTML',
+      title = '',
+      performer = '',
+      disableNotification = false,
+      timeoutMs = 90_000,
+      maxBytes = TELEGRAM_MAX_UPLOAD_BYTES,
+    }) {
+      const extraFields = {};
+      if (title) extraFields.title = String(title);
+      if (performer) extraFields.performer = String(performer);
+      return sendMultipartMedia('sendAudio', 'audio', {
+        chatId,
+        messageThreadId,
+        filePath,
+        buffer,
+        fileName,
+        mimeType,
+        caption,
+        parseMode,
+        disableNotification,
+        extraFields,
+        timeoutMs,
+        maxBytes,
+      });
     },
 
     getFile({ fileId }) {

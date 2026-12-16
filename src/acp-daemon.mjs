@@ -53,6 +53,12 @@ import {
   validateTelegramDocument,
 } from './document.mjs';
 import {
+  DEFAULT_OUTBOUND_MAX_BYTES,
+  DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
+  deliverOutboundFiles,
+  extractOutboundDirectives,
+} from './outbound.mjs';
+import {
   buildVideoPromptBlocks,
   extractTelegramVideo,
   isStagedMediaReadPermission,
@@ -322,6 +328,15 @@ export function createAcpTelegramController({
       allowedExtensions: [],
       blockedExtensions: [...DEFAULT_BLOCKED_DOCUMENT_EXTENSIONS],
       ...(config.document ?? {}),
+    };
+  }
+
+  function getOutboundConfig() {
+    return {
+      enabled: true,
+      maxBytes: DEFAULT_OUTBOUND_MAX_BYTES,
+      maxFilesPerTurn: DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
+      ...(config.outbound ?? {}),
     };
   }
 
@@ -1089,6 +1104,7 @@ export function createAcpTelegramController({
       chatId: String(chatId),
       messageThreadId,
       sessionId: sessionInfo.sessionId,
+      cwd: sessionInfo.cwd,
       projectName: sessionInfo.projectName,
       verbosity,
       startedAt: Date.now(),
@@ -1147,10 +1163,14 @@ export function createAcpTelegramController({
           ? stripDuplicateAskQuestionText(rawAssistantText, turn.askedQuestions)
           : rawAssistantText.trim();
 
-        if (finalText) {
+        const outboundCfg = getOutboundConfig();
+        const { cleanedText: renderedText, directives: outboundDirectives } =
+          extractOutboundDirectives(finalText);
+
+        if (renderedText) {
           const chunks = formatAgentMessageChunks({
             workspaceLabel: turn.projectName,
-            text: finalText,
+            text: renderedText,
           });
           for (const html of chunks) {
             await tgClient.sendMessage({
@@ -1160,7 +1180,21 @@ export function createAcpTelegramController({
               disableNotification: false,
             });
           }
-        } else if (turn.askedQuestions.length === 0 && !turn.cancelled) {
+        }
+
+        if (outboundDirectives.length > 0 && !turn.cancelled) {
+          await deliverOutboundFiles({
+            directives: outboundDirectives,
+            tgClient,
+            chatId: turn.chatId,
+            messageThreadId: turn.messageThreadId,
+            workspaceCwd: turn.cwd,
+            workspaceLabel: turn.projectName,
+            config,
+            outboundConfig: outboundCfg,
+            disableNotification: false,
+          });
+        } else if (!renderedText && turn.askedQuestions.length === 0 && !turn.cancelled) {
           const stopReason = result?.stopReason || 'end_turn';
           const failNote =
             turn.failedTools.length > 0
@@ -1350,6 +1384,7 @@ export function createAcpTelegramController({
           `🤖 <b>TgSync v${escapeHtml(APP_VERSION)} — Telegram-Only Antigravity Host</b>`,
           '',
           'Just type any message, send a photo/video/PDF/document, or record a voice/video note to work in your active Antigravity session.',
+          'Antigravity can also send generated files, images, audio, and videos directly back to this chat/topic.',
           'All permissions, next-action options, plans, and replies happen right here.',
           '',
           '<b>Session &amp; Workspace Commands:</b>',
@@ -1423,6 +1458,10 @@ export function createAcpTelegramController({
         const docSummary = !docCfg.enabled
           ? 'disabled'
           : `enabled · max ${formatBytesCompact(docCfg.maxBytes)}${docAllowSuffix}`;
+        const outboundCfg = getOutboundConfig();
+        const outboundSummary = !outboundCfg.enabled
+          ? 'disabled'
+          : `enabled · max ${formatBytesCompact(outboundCfg.maxBytes)} · ${outboundCfg.maxFilesPerTurn}/turn`;
         const lines = [
           `📊 <b>TgSync Status</b> <code>v${escapeHtml(APP_VERSION)}</code>`,
           '',
@@ -1434,7 +1473,7 @@ export function createAcpTelegramController({
           `<b>Model:</b> <code>${escapeHtml(binding?.model || config.acp?.defaultModel || 'server default')}</code> · <b>Effort:</b> <code>${escapeHtml(binding?.thoughtLevel || 'default')}</code>`,
           `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${grantSuffix} · <b>Autonomy:</b> <code>${escapeHtml(autonomyPolicy)}</code> · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
           `<b>Voice:</b> <code>${escapeHtml(voiceSummary)}</code> · <b>Video:</b> <code>${escapeHtml(videoSummary)}</code>`,
-          `<b>Docs:</b> <code>${escapeHtml(docSummary)}</code>`,
+          `<b>Docs:</b> <code>${escapeHtml(docSummary)}</code> · <b>Outbound:</b> <code>${escapeHtml(outboundSummary)}</code>`,
           `<b>Context:</b> <code>${escapeHtml(usageStr)}</code>`,
           `<b>Quotas:</b> <code>${escapeHtml(quotaSummary)}</code>`,
         ];

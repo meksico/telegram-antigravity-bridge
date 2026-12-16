@@ -1,6 +1,6 @@
 {
   "name": "tgsync",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "description": "ACP-first Telegram-only workspace and interactive permission/options host for Google Antigravity (agy)",
   "type": "module",
   "private": true,
@@ -15,6 +15,7 @@
     "daemon": "node ./bin/tgsync.mjs daemon",
     "status": "node ./bin/tgsync.mjs status",
     "limits": "node ./bin/tgsync.mjs limits",
+    "send-file": "node ./bin/tgsync.mjs send-file",
     "install-service": "node ./bin/tgsync.mjs install-service",
     "uninstall-service": "node ./bin/tgsync.mjs uninstall-service",
     "topics": "node ./bin/tgsync.mjs topics",

@@ -51,7 +51,7 @@ const SAFE_SYSTEM_BIN_PREFIXES = [
   '/dev/stderr',
 ];
 
-function resolveCanonical(p, baseDir = process.cwd()) {
+export function resolveCanonical(p, baseDir = process.cwd()) {
   if (!p || typeof p !== 'string') return '';
   const expanded = p.startsWith('~/') || p === '~'
     ? path.join(os.homedir(), p.slice(1))
@@ -129,7 +129,7 @@ export function normalizePayload(raw) {
   };
 }
 
-function getAllowedRoots(norm) {
+export function getAllowedRoots(norm) {
   const roots = [
     ...norm.workspacePaths,
     '/tmp',
@@ -143,7 +143,7 @@ function getAllowedRoots(norm) {
   return roots.filter(Boolean);
 }
 
-function isProtectedTgSyncSecret(targetPath, rootDir = ROOT_DIR) {
+export function isProtectedTgSyncSecret(targetPath, rootDir = ROOT_DIR) {
   const resolved = resolveCanonical(targetPath);
   const tgEnv = resolveCanonical(path.join(rootDir, '.env'));
   const tgState = resolveCanonical(path.join(rootDir, '.state'));
@@ -155,7 +155,7 @@ function isProtectedTgSyncSecret(targetPath, rootDir = ROOT_DIR) {
   );
 }
 
-function matchesSensitiveFile(targetPath, patterns) {
+export function matchesSensitiveFile(targetPath, patterns) {
   const normalized = targetPath.replace(/\\/g, '/');
   for (const pat of patterns) {
     try {
@@ -493,7 +493,7 @@ export function evaluateToolCall(rawPayload, config, grants = { sessions: {}, pe
   return { action: 'pass', decision: 'allow', reasons: [] };
 }
 
-const DEFAULT_SENSITIVE_FILE_PATTERNS = [
+export const DEFAULT_SENSITIVE_FILE_PATTERNS = [
   '(?:^|/)\\.env(?:\\.(?!example$|sample$|template$)[^/]+)?$',
   '\\.(?:pem|key|p12|pfx|keystore)$',
   '(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\\.pub)?$',
@@ -502,8 +502,9 @@ const DEFAULT_SENSITIVE_FILE_PATTERNS = [
   '(?:^|/)hooks\\.json$',
   '(?:^|/)\\.ssh(?:/|$)',
   '(?:^|/)\\.aws(?:/|$)',
-  '(?:^|/)\\.gemini/antigravity-cli/(?:settings\\.json|antigravity-oauth-token)$',
+  '(?:^|/)\\.gemini/antigravity(?:-cli)?/(?:settings\\.json|antigravity-oauth-token)$',
   '(?:^|/)\\.gemini/config/config\\.json$',
+  '(?:^|/)[^/]*oauth[_-]?token[^/]*$',
 ];
 
 const DEFAULT_ZONE_C_COMMAND_PATTERNS = [
