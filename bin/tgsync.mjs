@@ -54,6 +54,7 @@ import {
   uninstallSystemdService,
 } from '../src/service.mjs';
 import { createTelegramClient } from '../src/telegram.mjs';
+import { detectLocalWhisperBinary } from '../src/voice.mjs';
 
 function printHelp() {
   console.log(`
@@ -62,7 +63,7 @@ TgSync v${APP_VERSION} — ACP-First Telegram Host for Google Antigravity
 Usage:
   node bin/tgsync.mjs <command> [options]
 
-Primary Commands (v2.1 ACP-First, Zero-SSH):
+Primary Commands (v2.4 ACP-First, Zero-SSH):
   setup                         Interactive wizard (Bot Token, Chat ID, disable legacy hooks)
   daemon [--legacy]             Start the ACP-First Telegram host (default) or legacy daemon
   status                        Show runtime diagnostics, ACP/agy health, sessions, service & bot status
@@ -497,8 +498,18 @@ async function runStatus() {
   console.log(`Allowed Users  : ${cfg.allowedUserIds.length > 0 ? cfg.allowedUserIds.join(', ') : '(open in DM; required for groups)'}`);
 
   console.log(
-    `\nACP Engine     : mode=${cfg.acp?.defaultMode ?? 'default'}, verbosity=${cfg.acp?.verbosity ?? 'compact'}, ` +
+    `\nACP Engine     : mode=${cfg.acp?.defaultMode ?? 'default'}, autonomy=${cfg.acp?.autonomyPolicy ?? 'prompt'}, verbosity=${cfg.acp?.verbosity ?? 'compact'}, ` +
     `projectsRoot=${cfg.acp?.projectsRoot ?? path.dirname(ROOT_DIR)}`
+  );
+  const detectedWhisper = cfg.voice?.sttCommand ? '' : detectLocalWhisperBinary();
+  const sttInfo = cfg.voice?.sttCommand
+    ? `sttCommand=${cfg.voice.sttCommand.split(/\s+/)[0]}`
+    : detectedWhisper
+      ? `detected=${detectedWhisper}`
+      : 'stt=none (native ACP audio)';
+  console.log(
+    `Voice Notes    : enabled=${cfg.voice?.enabled !== false}, provider=${cfg.voice?.provider ?? 'auto'}, ` +
+    `echoTranscript=${cfg.voice?.echoTranscript !== false}, ${sttInfo}`
   );
   console.log(
     `Daemon Process : ${

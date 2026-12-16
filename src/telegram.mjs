@@ -417,6 +417,26 @@ export function formatAcpWorkingHtml({
   return lines.join('\n');
 }
 
+export function formatVoiceTranscriptHtml({
+  workspaceLabel = '',
+  transcript = '',
+  duration = 0,
+  engine = '',
+} = {}) {
+  const tag = formatWorkspaceTag(workspaceLabel);
+  const metaParts = [];
+  if (duration > 0) {
+    const total = Math.round(duration);
+    metaParts.push(total >= 60 ? `${Math.floor(total / 60)}m ${total % 60}s` : `${total}s`);
+  }
+  if (engine) {
+    metaParts.push(engine);
+  }
+  const metaSuffix = metaParts.length > 0 ? ` <i>(${escapeHtml(metaParts.join(' · '))})</i>` : '';
+  const body = truncateText(String(transcript ?? '').trim(), 3400);
+  return `🎙️ <b>Transcript</b>${tag}${metaSuffix}\n<i>${escapeHtml(body)}</i>`;
+}
+
 export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, apiBase = 'https://api.telegram.org' } = {}) {
   if (!botToken) {
     throw new Error('TELEGRAM_BOT_TOKEN is missing');

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.3.0';
+export const APP_VERSION = '2.4.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -67,6 +67,7 @@ const VALID_ACP_MODES = new Set(['default', 'accept-edits', 'auto', 'plan']);
 const VALID_ACP_AUTONOMY_POLICIES = new Set(['prompt', 'three-zone']);
 const VALID_ACP_VERBOSITY = new Set(['compact', 'quiet', 'verbose']);
 const VALID_DAEMON_ENGINES = new Set(['acp', 'legacy']);
+const VALID_VOICE_PROVIDERS = new Set(['auto', 'acp', 'stt', 'whisper']);
 
 export function loadConfig(overrides = {}) {
   const fileEnv = parseEnvFile(overrides.envFile ?? ENV_FILE);
@@ -262,6 +263,70 @@ export function loadConfig(overrides = {}) {
     ? Math.min(10_000, Math.max(250, parsedThrottle))
     : 1800;
 
+  const voice = {
+    enabled: true,
+    provider: 'auto',
+    echoTranscript: true,
+    language: '',
+    maxBytes: 20 * 1024 * 1024,
+    maxDurationSeconds: 600,
+    sttCommand: '',
+    sttTimeoutSeconds: 120,
+    ...(defaultCfg.voice ?? {}),
+    ...(localCfg.voice ?? {}),
+    ...(overrides.voice ?? {}),
+  };
+
+  const envVoiceEnabled = getEnv('TGSYNC_VOICE_ENABLED').trim().toLowerCase();
+  if (envVoiceEnabled === 'false' || envVoiceEnabled === '0') voice.enabled = false;
+  else if (envVoiceEnabled === 'true' || envVoiceEnabled === '1') voice.enabled = true;
+  else voice.enabled = voice.enabled !== false;
+
+  const envVoiceProvider = getEnv('TGSYNC_VOICE_PROVIDER').trim().toLowerCase();
+  const rawVoiceProvider = envVoiceProvider || String(voice.provider ?? 'auto').trim().toLowerCase();
+  if (VALID_VOICE_PROVIDERS.has(rawVoiceProvider)) {
+    voice.provider = rawVoiceProvider === 'whisper' ? 'stt' : rawVoiceProvider;
+  } else {
+    voice.provider = 'auto';
+  }
+
+  const envVoiceEcho = getEnv('TGSYNC_VOICE_ECHO_TRANSCRIPT').trim().toLowerCase();
+  if (envVoiceEcho === 'false' || envVoiceEcho === '0') voice.echoTranscript = false;
+  else if (envVoiceEcho === 'true' || envVoiceEcho === '1') voice.echoTranscript = true;
+  else voice.echoTranscript = voice.echoTranscript !== false;
+
+  const envVoiceLang = getEnv('TGSYNC_VOICE_LANGUAGE').trim();
+  if (envVoiceLang) voice.language = envVoiceLang;
+  else voice.language = String(voice.language ?? '').trim();
+
+  const envVoiceSttCmd = getEnv('TGSYNC_VOICE_STT_COMMAND').trim();
+  if (envVoiceSttCmd) voice.sttCommand = envVoiceSttCmd;
+  else voice.sttCommand = String(voice.sttCommand ?? '').trim();
+
+  const parsedVoiceMaxBytes = Number.parseInt(
+    getEnv('TGSYNC_VOICE_MAX_BYTES') || String(voice.maxBytes ?? 20 * 1024 * 1024),
+    10
+  );
+  voice.maxBytes = Number.isInteger(parsedVoiceMaxBytes) && parsedVoiceMaxBytes > 0
+    ? Math.min(20 * 1024 * 1024, parsedVoiceMaxBytes)
+    : 20 * 1024 * 1024;
+
+  const parsedVoiceMaxDuration = Number.parseInt(
+    getEnv('TGSYNC_VOICE_MAX_DURATION_SECONDS') || String(voice.maxDurationSeconds ?? 600),
+    10
+  );
+  voice.maxDurationSeconds = Number.isInteger(parsedVoiceMaxDuration) && parsedVoiceMaxDuration > 0
+    ? Math.min(3600, parsedVoiceMaxDuration)
+    : 600;
+
+  const parsedVoiceSttTimeout = Number.parseInt(
+    getEnv('TGSYNC_VOICE_STT_TIMEOUT_SECONDS') || String(voice.sttTimeoutSeconds ?? 120),
+    10
+  );
+  voice.sttTimeoutSeconds = Number.isInteger(parsedVoiceSttTimeout) && parsedVoiceSttTimeout > 0
+    ? Math.min(600, parsedVoiceSttTimeout)
+    : 120;
+
   return {
     version: APP_VERSION,
     rootDir: overrides.rootDir ?? ROOT_DIR,
@@ -273,6 +338,7 @@ export function loadConfig(overrides = {}) {
     hookTimeoutSeconds,
     onTimeout,
     acp,
+    voice,
     daemon,
     routing,
     stream,

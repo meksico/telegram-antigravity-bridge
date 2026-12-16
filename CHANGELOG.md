@@ -4,7 +4,18 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 ## [Unreleased]
 
-- Optional voice-note transcription (`#18`) inside ACP sessions.
+- Future ACP enhancements and mobile workflow ergonomics.
+
+## [2.4.0] — 2026-12-16
+
+### Added
+- **Hybrid Telegram Voice Notes & Local STT Adapter (`REQ-ACP-011`, `#18`):**
+  - Added `src/voice.mjs` supporting Telegram `voice` (`.ogg`/Opus) and `audio` attachments (with optional `caption`), MIME normalization, strict sender auth, configurable size (`voice.maxBytes`, default 20 MiB) & duration (`voice.maxDurationSeconds`, default 600s) guardrails, and zero persistent audio retention on disk.
+  - Implemented hybrid execution mode (`voice.provider`: `auto` default | `acp` | `stt`/`whisper`):
+    - **Native ACP Multimodal Audio (`acp` / default `auto`):** Zero external dependencies via `agy acp` (`promptCapabilities.audio: true`) with configurable `voice.echoTranscript` (default `true`) instructing the agent to prefix replies with a concise verbatim transcript in the speaker's language.
+    - **Optional Local STT / Whisper CLI (`stt` / `TGSYNC_VOICE_STT_COMMAND`):** Safely tokenizes arguments without shell interpolation, supports `{input}`, `{output_dir}`, `{lang}` placeholders plus both stdout and `.txt` Whisper outputs, immediately posts a `🎙️ Transcript` echo to Telegram, and routes the text through the full pipeline (all models, `ask_question` answers, and permission-card feedback replies).
+  - Added per-topic Telegram `/voice` command & inline keyboard controls (provider switcher + transcript-echo toggle persisted in `.state/acp_sessions.json`), registered `/voice` in `setMyCommands`, and surfaced live voice status in Telegram `/status`, `/help`, and CLI `npm run status`.
+  - Added unit tests (`test/voice.test.mjs`) and end-to-end controller integration tests (`test/acp-daemon.test.mjs`) (`59/59` tests passing).
 
 ## [2.3.0] — 2026-12-15
 

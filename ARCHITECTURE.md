@@ -1,4 +1,4 @@
-# TgSync Architecture (`v2.3.0`)
+# TgSync Architecture (`v2.4.0`)
 
 ## 1. Architectural Principles
 
@@ -15,7 +15,8 @@
 | Layer | File(s) | Responsibility |
 | :--- | :--- | :--- |
 | **CLI & Service Ops** | [bin/tgsync.mjs](bin/tgsync.mjs), [src/service.mjs](src/service.mjs) | `setup`, `daemon`, `status` (full runtime diagnostics), `limits [--json]`, `install-service`, `uninstall-service`, `topics`, legacy hook uninstall |
-| **ACP Host Orchestrator** | [src/acp-daemon.mjs](src/acp-daemon.mjs) | Telegram long-poll loop, auth guard, slash command router (`/status`, `/limits`, etc.), per-topic turn orchestration, `session/request_permission` inline cards, `ask_question` interactive option pickers, compact live status editor, image prompt ingestion |
+| **ACP Host Orchestrator** | [src/acp-daemon.mjs](src/acp-daemon.mjs) | Telegram long-poll loop, auth guard, slash command router (`/status`, `/limits`, `/voice`, etc.), per-topic turn orchestration, `session/request_permission` inline cards, `ask_question` interactive option pickers, compact live status editor, image & voice/audio ingestion |
+| **Hybrid Voice & STT Adapter** | [src/voice.mjs](src/voice.mjs) | Telegram `voice`/`audio` extraction & guardrails, hybrid `auto`/`acp`/`stt` mode resolver, native ACP audio prompt builder (`promptCapabilities.audio`), and zero-retention local Whisper/STT CLI runner (argument-tokenized without shell interpolation) |
 | **Quota & Limits Adapter** | [src/limits.mjs](src/limits.mjs) | Ephemeral PTY probe via official `agy --settings statusLine` JSON hook (zero modification of user `settings.json`, single-flight dedupe, short-lived cache, grouped Telegram HTML & CLI formatters) |
 | **ACP Protocol Adapter** | [src/acp-client.mjs](src/acp-client.mjs) | Spawns/supervises `agy acp`, JSON-RPC 2.0 stdio framing, request/response correlation, `session/*` RPCs, permission responses, crash recovery |
 | **Session & Workspace Store** | [src/session-store.mjs](src/session-store.mjs) | Atomic persistence of per-chat/topic active `sessionId`, `cwd`, model/mode/effort/verbosity prefs (`.state/acp_sessions.json`), and workspace discovery |
@@ -29,12 +30,15 @@
 
 ```text
 Telegram User (Mobile / Desktop — No Laptop / No SSH)
-   │  text / photo / slash command / inline button tap / card reply
+   │  text / photo / voice / slash command / inline button tap / card reply
    ▼
 [src/acp-daemon.mjs]  (poller.lock + offset.json + daemon.pid)
-   ├── Slash commands (/status, /limits, /project, /sessions, /new, /cancel, /model, /mode, /effort, /verbose)
+   ├── Slash commands (/status, /limits, /project, /sessions, /new, /cancel, /model, /mode, /autonomy, /effort, /verbose, /voice)
    │      ├─► [src/session-store.mjs] (.state/acp_sessions.json) + ACP session/* RPCs
    │      └─► [src/limits.mjs] ──ephemeral --settings statusLine──► [agy] (live 5h/weekly quotas)
+   ├── Voice / Audio Notes ([src/voice.mjs] — auto / acp / stt)
+   │      ├─► Native ACP audio (`promptCapabilities.audio`) with optional verbatim transcript echo
+   │      └─► Local Whisper/STT CLI ──► immediate Telegram `🎙️ Transcript` echo ──► text/permission/question pipeline
    ├── Prompt / Photo / Option Answer
    │      └─► [src/acp-client.mjs] ──stdin JSON-RPC──► [agy acp (TGSYNC_ACP_MANAGED=1)]
    │                                                          │

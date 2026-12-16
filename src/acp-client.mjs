@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { APP_VERSION } from './config.mjs';
 
 const MAX_STDERR_LINES = 40;
 
@@ -14,7 +15,7 @@ export class AcpClient extends EventEmitter {
     sandbox = false,
     env = process.env,
     spawnImpl = spawn,
-    clientInfo = { name: 'tgsync', version: '2.0.0' },
+    clientInfo = { name: 'tgsync', version: APP_VERSION },
   } = {}) {
     super();
     this.agyBin = agyBin;

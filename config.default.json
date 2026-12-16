@@ -16,6 +16,16 @@
     "statusThrottleMs": 1800,
     "pollTimeoutSeconds": 10
   },
+  "voice": {
+    "enabled": true,
+    "provider": "auto",
+    "echoTranscript": true,
+    "language": "",
+    "maxBytes": 20971520,
+    "maxDurationSeconds": 600,
+    "sttCommand": "",
+    "sttTimeoutSeconds": 120
+  },
   "daemon": {
     "engine": "acp",
     "defaultModel": "flash",
