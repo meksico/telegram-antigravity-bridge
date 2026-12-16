@@ -4,32 +4,32 @@
 ## 0. Project Executive Summary Card
 
 > **Project:** `TgSync` · **Archetype:** `cli-tooling` · **Status:** `ACTIVE` · **Milestone:** `v1.0.0`  
-> **Navigation:** [Global Portfolio (`PORTFOLIO.md`)](https://github.com/meksico/agentic-library/blob/main/PORTFOLIO.md) · [SRS Baseline](./SRS.md) · [Telemetry Ledger](./.wbs/telemetry.jsonl) · **Last Synced:** `2026-12-16 19:21 UTC`
+> **Navigation:** [Global Portfolio (`PORTFOLIO.md`)](https://github.com/meksico/agentic-library/blob/main/PORTFOLIO.md) · [SRS Baseline](./SRS.md) · [Telemetry Ledger](./.wbs/telemetry.jsonl) · **Last Synced:** `2026-12-16 19:31 UTC`
 
 | Delivery & Velocity | Value | PM / PO Health Score | Value | Band |
 | :--- | :--- | :--- | :---: | :---: |
-| **Progress (`SP`)** | `████████▌░` `83.3%` (`50 / 60 SP` · `12/14` stories) | **Value Delivery Ratio (`VDR`)** | `79.0%` | `GREEN` |
-| **Active Speed** | `0.9 min/SP` (`69.14 SP/hr`) | **Governance Overhead Tax (`OHT`)** | `14.5%` | `GREEN` |
-| **Unit Economics** | Pure `~$0.21/SP` · Loaded TCO `~$0.21/SP` | **Rework Ratio (`RWR`)** | `6.5%` | `GREEN` |
-| **Total Spend (TCO)** | `7.25M` tok (`156k/7.02M/82k`) · `~$3.19` · Cache `97.8%` | **Cost Perf. Index (`CPI`)** | `1.00` | `GREEN` |
-| **Remaining Forecast** | ~0.1h · ~$2.13 | **Calibration Source** | `Local (3 stories)` | `RED` |
+| **Progress (`SP`)** | `█████████░` `91.7%` (`55 / 60 SP` · `13/14` stories) | **Value Delivery Ratio (`VDR`)** | `78.0%` | `GREEN` |
+| **Active Speed** | `0.8 min/SP` (`71.15 SP/hr`) | **Governance Overhead Tax (`OHT`)** | `15.3%` | `GREEN` |
+| **Unit Economics** | Pure `~$0.20/SP` · Loaded TCO `~$0.20/SP` | **Rework Ratio (`RWR`)** | `6.7%` | `GREEN` |
+| **Total Spend (TCO)** | `8.73M` tok (`233k/8.39M/111k`) · `~$4.00` · Cache `97.3%` | **Cost Perf. Index (`CPI`)** | `1.00` | `GREEN` |
+| **Remaining Forecast** | ~0.1h · ~$1.00 | **Calibration Source** | `Local (4 stories)` | `RED` |
 
 | Cost Decomposition Bucket | Absolute Tokens | API-Eq. USD | Share (`%`) | Distribution | Band |
 | :--- | :---: | :---: | :---: | :--- | :---: |
-| **1. Planning & Discovery** *(SRS, arch, reading, plans)* | `3.16M` | `~$1.21` | `37.9%` | `████░░░░░░` | `RED` |
-| **2. Delivery & Coding** *(production code, UI, first-pass tests)* | `2.47M` | `~$1.31` | `41.1%` | `████░░░░░░` | `GREEN` |
-| **3. Verification & Rework** *(QA runs, test-fix loops, bugs)* | `505k` | `~$0.21` | `6.5%` | `▌░░░░░░░░░` | `GREEN` |
-| **4. Governance & Ops** *(global rules, WBS/GitHub sync, git)* | `1.12M` | `~$0.46` | `14.5%` | `█▌░░░░░░░░` | `GREEN` |
-| **Total Project TCO (`Direct + Overhead`)** | **`7.25M`** | **`~$3.19`** | `100.0%` | `██████████` | **`RED`** |
+| **1. Planning & Discovery** *(SRS, arch, reading, plans)* | `3.79M` | `~$1.49` | `37.1%` | `███▌░░░░░░` | `RED` |
+| **2. Delivery & Coding** *(production code, UI, first-pass tests)* | `2.83M` | `~$1.64` | `40.9%` | `████░░░░░░` | `GREEN` |
+| **3. Verification & Rework** *(QA runs, test-fix loops, bugs)* | `660k` | `~$0.27` | `6.7%` | `▌░░░░░░░░░` | `GREEN` |
+| **4. Governance & Ops** *(global rules, WBS/GitHub sync, git)* | `1.44M` | `~$0.61` | `15.3%` | `█▌░░░░░░░░` | `GREEN` |
+| **Total Project TCO (`Direct + Overhead`)** | **`8.73M`** | **`~$4.00`** | `100.0%` | `██████████` | **`RED`** |
 <!-- WBS-SUMMARY-CARD:END -->
 
 ---
 
 ## 1. Executive Status Board
 
-- **Active Target:** `v2.5.0` ACP-First Telegram-Only Engine + Hybrid Voice & Video File Processing (`REQ-ACP-001..012`) — **Verified (`64/64` tests passing)**
-- **Next Up (Queued):** Story `#25` (`5 SP`) — Inbound PDF & arbitrary document ingestion (`REQ-ACP-013`), and Story `#26` (`5 SP`) — Outbound files, images & video delivery from Antigravity back to Telegram (`REQ-ACP-014`)
-- **Last Completed:** `v2.5.0` Story `#23` (`5 SP`) — Telegram video, `video_note` (round video), `animation`, and video `document` ingestion (`REQ-ACP-012`) with ephemeral `/tmp/tgsync-media-*` staging, exact-path `read_file` auto-approval, 20 MiB/duration guardrails, and automatic post-turn cleanup
+- **Active Target:** `v2.6.0` ACP-First Telegram-Only Engine + Voice, Video & Inbound Document Processing (`REQ-ACP-001..013`) — **Verified (`70/70` tests passing)**
+- **Next Up (Queued):** Story `#26` (`5 SP`) — Outbound files, images & video delivery from Antigravity back to Telegram (`REQ-ACP-014`)
+- **Last Completed:** `v2.6.0` Story `#25` (`5 SP`) — Inbound PDF & arbitrary document ingestion (`REQ-ACP-013`) supporting PDFs, uncompressed images, text/code/logs/CSV/JSON/YAML/MD & binary docs with 20 MiB cap, fail-closed executable blocklist & optional allowlist, ephemeral `/tmp/tgsync-media-*` private staging, exact-path `read_file` auto-approval, and automatic cleanup
 - **GitHub Project Board:** [TgSync Delivery Board (#8)](https://github.com/users/meksico/projects/8)
 - **Canonical Specification:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md)
 
@@ -41,8 +41,8 @@
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | [`#1`](https://github.com/meksico/TgSync/issues/1) Interactive Telegram Confirmation Bridge | `REQ-CONF-001..005`, `REQ-SEC-001..003` | `v1.0.0` | `Σ 16` | `16` | `DONE` |
 | [`#8`](https://github.com/meksico/TgSync/issues/8) Live Conversation Mirroring & Multi-Project Topic Streams | `REQ-STREAM-001..006`, `REQ-ROUTING-001..004`, `REQ-SETUP-001..002` | `v1.0.0` | `Σ 16` | `16` | `DONE` |
-| [`#15`](https://github.com/meksico/TgSync/issues/15) Two-Way Telegram Control & Production Hardening | `REQ-TWOWAY-001..002`, `REQ-ACP-011..014` | `v2.6.0` | `Σ 25` | `15` | `IN PROGRESS` |
-| **Total** | **3 Epics · 5 Features · 13 Stories** | — | **57 SP** | **47 SP** | **82.5%** |
+| [`#15`](https://github.com/meksico/TgSync/issues/15) Two-Way Telegram Control & Production Hardening | `REQ-TWOWAY-001..002`, `REQ-ACP-011..014` | `v2.6.0` | `Σ 25` | `20` | `IN PROGRESS` |
+| **Total** | **3 Epics · 5 Features · 13 Stories** | — | **57 SP** | **52 SP** | **91.2%** |
 
 ---
 
@@ -70,5 +70,5 @@
 | [`#18`](https://github.com/meksico/TgSync/issues/18) | Hybrid voice-note transcription/ACP audio & slash commands (`/status`, `/cancel`, `/new`, `/voice`) in Telegram (`REQ-ACP-006`, `REQ-ACP-011`) | Story | P2 - Medium | 5 | DONE | `1.70M (83k/1.57M/40k) · ~$0.99` | v2.4.0 |
 | [`#20`](https://github.com/meksico/TgSync/issues/20) | 3-Zone Autonomy Policy, `/autonomy` Control & `auto` Mode Support (`REQ-ACP-010`) | Story | P1 - High | 3 | DONE | — | v2.3.0 |
 | [`#23`](https://github.com/meksico/TgSync/issues/23) | Telegram video, `video_note`, `animation` & video document ingestion for Antigravity processing (`REQ-ACP-012`) | Story | P1 - High | 5 | DONE | `1.26M (30k/1.21M/19k) · ~$0.60` | v2.5.0 |
-| [`#25`](https://github.com/meksico/TgSync/issues/25) | Inbound PDF & arbitrary document ingestion from Telegram to Antigravity (`REQ-ACP-013`) | Story | P1 - High | 5 | READY | — | v2.6.0 |
+| [`#25`](https://github.com/meksico/TgSync/issues/25) | Inbound PDF & arbitrary document ingestion from Telegram to Antigravity (`REQ-ACP-013`) | Story | P1 - High | 5 | DONE | `1.48M (78k/1.37M/29k) · ~$0.81 ~est` | v2.6.0 |
 | [`#26`](https://github.com/meksico/TgSync/issues/26) | Outbound files, images & video delivery from Antigravity back to Telegram (`REQ-ACP-014`) | Story | P1 - High | 5 | READY | — | v2.6.0 |

@@ -63,7 +63,7 @@ TgSync v${APP_VERSION} — ACP-First Telegram Host for Google Antigravity
 Usage:
   node bin/tgsync.mjs <command> [options]
 
-Primary Commands (v2.5 ACP-First, Zero-SSH):
+Primary Commands (v2.6 ACP-First, Zero-SSH):
   setup                         Interactive wizard (Bot Token, Chat ID, disable legacy hooks)
   daemon [--legacy]             Start the ACP-First Telegram host (default) or legacy daemon
   status                        Show runtime diagnostics, ACP/agy health, sessions, service & bot status
@@ -514,6 +514,16 @@ async function runStatus() {
   console.log(
     `Video Files    : enabled=${cfg.video?.enabled !== false}, maxBytes=${cfg.video?.maxBytes ?? 20971520}, ` +
     `maxDurationSeconds=${cfg.video?.maxDurationSeconds ?? 300}`
+  );
+  const docAllowed = Array.isArray(cfg.document?.allowedExtensions) && cfg.document.allowedExtensions.length > 0
+    ? cfg.document.allowedExtensions.join(',')
+    : 'all (non-blocked)';
+  const docBlockedCount = Array.isArray(cfg.document?.blockedExtensions)
+    ? cfg.document.blockedExtensions.length
+    : 0;
+  console.log(
+    `Document Files : enabled=${cfg.document?.enabled !== false}, maxBytes=${cfg.document?.maxBytes ?? 20971520}, ` +
+    `allowed=${docAllowed}, blocked=${docBlockedCount} ext(s)`
   );
   console.log(
     `Daemon Process : ${

@@ -1406,3 +1406,173 @@ test('REQ-ACP-012 (#23): Telegram video & video_note staging auto-approves exact
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test('REQ-ACP-013 (#25): Telegram PDF, image & text document ingestion auto-approves exact staged read_file, enforces policy & cleans up', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-doc-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-ws-doc-'));
+  try {
+    const tg = createMockTgClient();
+    const payloads = {
+      'doc-pdf-1': Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n'),
+      'doc-png-1': Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      'doc-csv-1': Buffer.from('name,score\nalice,98\nbob,92\n', 'utf8'),
+    };
+    tg.getFile = async ({ fileId }) => ({ file_path: `documents/${fileId}` });
+    tg.downloadFileBuffer = async ({ filePath }) => {
+      const id = path.basename(filePath);
+      return payloads[id] ?? Buffer.from('fallback');
+    };
+
+    const acp = createMockAcpClient();
+    const config = {
+      version: '2.6.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '999',
+      allowedUserIds: ['999'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        verbosity: 'quiet',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+      },
+      document: {
+        enabled: true,
+        maxBytes: 20 * 1024 * 1024,
+        allowedExtensions: [],
+        blockedExtensions: ['.exe', '.msi', '.bat'],
+      },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+    });
+
+    // 1. Guardrail: unauthorized sender rejected before download
+    const unauthRes = await ctrl.handleMessage({
+      from: { id: 12345 },
+      chat: { id: 999, type: 'private' },
+      document: { file_id: 'doc-pdf-1', file_name: 'report.pdf', mime_type: 'application/pdf', file_size: 500 },
+    });
+    assert.equal(unauthRes.reason, 'unauthorized');
+
+    // 2. Guardrail: blocked executable extension rejected before download
+    const exeRes = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      document: { file_id: 'doc-exe', file_name: 'installer.exe', mime_type: 'application/octet-stream', file_size: 4096 },
+    });
+    assert.equal(exeRes.reason, 'document_extension_blocked');
+    assert.ok(tg.sent.at(-1).html.includes('Document rejected'));
+
+    // 3. Guardrail: oversized document rejected before download
+    const bigRes = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      document: { file_id: 'doc-huge', file_name: 'huge.pdf', mime_type: 'application/pdf', file_size: 25 * 1024 * 1024 },
+    });
+    assert.equal(bigRes.reason, 'document_too_large');
+    assert.ok(tg.sent.at(-1).html.includes('Document rejected'));
+
+    // 4. Valid PDF with caption stages privately and launches ACP turn
+    const pdfTurn = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      document: { file_id: 'doc-pdf-1', file_name: 'quarterly-report.pdf', mime_type: 'application/pdf', file_size: 32 },
+      caption: 'Extract the key action items',
+    });
+    assert.equal(pdfTurn.started, true);
+    const promptText = acp.calls.prompt.at(-1).prompt[0].text;
+    assert.match(promptText, /Telegram PDF document/);
+    assert.match(promptText, /Extract the key action items/);
+    const pathMatch = promptText.match(/Staged local document path: (.+)/);
+    assert.ok(pathMatch, 'Prompt must include staged local document path');
+    const stagedPdfPath = pathMatch[1].trim();
+    assert.ok(fs.existsSync(stagedPdfPath), 'Staged PDF must exist while turn is active');
+
+    // 5. Exact-path read_file auto-approves silently in default prompt mode
+    const sentBeforeRead = tg.sent.length;
+    await acp.triggerPermission({
+      id: 'rpc-read-pdf',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-1',
+        toolCall: { name: 'read_file', kind: 'read', args: { Path: stagedPdfPath } },
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+      },
+    });
+    assert.equal(tg.sent.length, sentBeforeRead, 'read_file on exact staged PDF path must auto-approve silently');
+    assert.deepEqual(acp.calls.respondPermission.at(-1), {
+      rpcId: 'rpc-read-pdf',
+      payload: { optionId: 'allow' },
+    });
+
+    // 6. Non-staged sensitive read STILL prompts even during a document turn
+    await acp.triggerPermission({
+      id: 'rpc-read-env-doc',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-1',
+        toolCall: { name: 'read_file', kind: 'read', args: { Path: path.join(tmpWs, '.env') } },
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+      },
+    });
+    assert.equal(tg.sent.length, sentBeforeRead + 1, 'Non-staged .env read must still prompt');
+
+    // 7. Completing turn cleans up staged PDF & temp directory automatically
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await pdfTurn.turnPromise;
+    assert.equal(fs.existsSync(stagedPdfPath), false, 'Staged PDF must be deleted after turn completion');
+    assert.equal(fs.existsSync(path.dirname(stagedPdfPath)), false, 'Staged PDF temp dir must be deleted');
+
+    // 8. Uncompressed PNG image document + cleanup on /cancel
+    const pngTurn = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      document: { file_id: 'doc-png-1', file_name: 'diagram.png', mime_type: 'image/png', file_size: 8 },
+      caption: 'Check the architecture diagram',
+    });
+    assert.equal(pngTurn.started, true);
+    const pngPromptText = acp.calls.prompt.at(-1).prompt[0].text;
+    assert.match(pngPromptText, /Telegram uncompressed image document/);
+    const stagedPngPath = pngPromptText.match(/Staged local document path: (.+)/)[1].trim();
+    assert.ok(fs.existsSync(stagedPngPath));
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/cancel' });
+    await pngTurn.turnPromise;
+    assert.equal(fs.existsSync(stagedPngPath), false, 'Staged PNG must be cleaned up on /cancel');
+
+    // 9. CSV text document ingestion
+    const csvTurn = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      document: { file_id: 'doc-csv-1', file_name: 'scores.csv', mime_type: 'text/csv', file_size: 27 },
+    });
+    assert.equal(csvTurn.started, true);
+    const csvPromptText = acp.calls.prompt.at(-1).prompt[0].text;
+    assert.match(csvPromptText, /Telegram text\/code document/);
+    const stagedCsvPath = csvPromptText.match(/Staged local document path: (.+)/)[1].trim();
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await csvTurn.turnPromise;
+    assert.equal(fs.existsSync(stagedCsvPath), false);
+
+    // 10. /status & /help surface document processing support
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/status' });
+    assert.ok(tg.sent.at(-1).html.includes('<b>Docs:</b> <code>enabled'));
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/help' });
+    assert.ok(tg.sent.at(-1).html.includes('PDF/document'));
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

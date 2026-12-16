@@ -1,4 +1,4 @@
-# TgSync Architecture (`v2.5.0`)
+# TgSync Architecture (`v2.6.0`)
 
 ## 1. Architectural Principles
 
@@ -18,6 +18,7 @@
 | **ACP Host Orchestrator** | [src/acp-daemon.mjs](src/acp-daemon.mjs) | Telegram long-poll loop, auth guard, slash command router (`/status`, `/limits`, `/voice`, etc.), per-topic turn orchestration, `session/request_permission` inline cards, `ask_question` interactive option pickers, compact live status editor, image & voice/audio ingestion |
 | **Hybrid Voice & STT Adapter** | [src/voice.mjs](src/voice.mjs) | Telegram `voice`/`audio` extraction & guardrails, hybrid `auto`/`acp`/`stt` mode resolver, native ACP audio prompt builder (`promptCapabilities.audio`), and zero-retention local Whisper/STT CLI runner (argument-tokenized without shell interpolation) |
 | **Video Staging Adapter** | [src/video.mjs](src/video.mjs) | Telegram `video`/`video_note`/`animation`/video `document` extraction & 20 MiB/duration guardrails, ephemeral `/tmp/tgsync-media-*` private staging (`0o700`/`0o600`), exact-path `read_file` permission matcher, and guaranteed post-turn cleanup |
+| **Document Staging Adapter** | [src/document.mjs](src/document.mjs) | Telegram `document` ingestion (PDF, uncompressed images, text/code/logs/CSV/JSON/MD, binary/Office files), MIME & text/binary classification, 20 MiB cap + fail-closed executable blocklist/allowlist, ephemeral `/tmp/tgsync-media-*` private staging (`0o700`/`0o600`), and guaranteed cleanup |
 | **Quota & Limits Adapter** | [src/limits.mjs](src/limits.mjs) | Ephemeral PTY probe via official `agy --settings statusLine` JSON hook (zero modification of user `settings.json`, single-flight dedupe, short-lived cache, grouped Telegram HTML & CLI formatters) |
 | **ACP Protocol Adapter** | [src/acp-client.mjs](src/acp-client.mjs) | Spawns/supervises `agy acp`, JSON-RPC 2.0 stdio framing, request/response correlation, `session/*` RPCs, permission responses, crash recovery |
 | **Session & Workspace Store** | [src/session-store.mjs](src/session-store.mjs) | Atomic persistence of per-chat/topic active `sessionId`, `cwd`, model/mode/effort/verbosity prefs (`.state/acp_sessions.json`), and workspace discovery |
@@ -31,7 +32,7 @@
 
 ```text
 Telegram User (Mobile / Desktop — No Laptop / No SSH)
-   │  text / photo / voice / video / slash command / inline button tap / card reply
+   │  text / photo / voice / video / PDF & document / slash command / inline button tap / card reply
    ▼
 [src/acp-daemon.mjs]  (poller.lock + offset.json + daemon.pid)
    ├── Slash commands (/status, /limits, /project, /sessions, /new, /cancel, /model, /mode, /autonomy, /effort, /verbose, /voice)
@@ -42,6 +43,8 @@ Telegram User (Mobile / Desktop — No Laptop / No SSH)
    │      └─► Local Whisper/STT CLI ──► immediate Telegram `🎙️ Transcript` echo ──► text/permission/question pipeline
    ├── Video & Video-Note Files ([src/video.mjs] — video / video_note / animation / video document)
    │      └─► Ephemeral `/tmp/tgsync-media-*` staging ──► exact-path `read_file` auto-approval ──► post-turn cleanup
+   ├── Inbound Documents & PDFs ([src/document.mjs] — PDF / uncompressed image / text & code / binary docs)
+   │      └─► Policy check (size, allow/block ext, exec MIME) ──► Ephemeral `/tmp/tgsync-media-*` staging ──► exact-path `read_file` auto-approval ──► post-turn cleanup
    ├── Prompt / Photo / Option Answer
    │      └─► [src/acp-client.mjs] ──stdin JSON-RPC──► [agy acp (TGSYNC_ACP_MANAGED=1)]
    │                                                          │

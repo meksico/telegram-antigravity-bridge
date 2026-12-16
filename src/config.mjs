@@ -2,10 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_BLOCKED_DOCUMENT_EXTENSIONS,
+  DEFAULT_DOCUMENT_MAX_BYTES,
+  normalizeExtensionList,
+} from './document.mjs';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.5.0';
+export const APP_VERSION = '2.6.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -357,6 +362,43 @@ export function loadConfig(overrides = {}) {
     ? Math.min(3600, parsedVideoMaxDuration)
     : 300;
 
+  const document = {
+    enabled: true,
+    maxBytes: DEFAULT_DOCUMENT_MAX_BYTES,
+    allowedExtensions: [],
+    blockedExtensions: [...DEFAULT_BLOCKED_DOCUMENT_EXTENSIONS],
+    ...(defaultCfg.document ?? {}),
+    ...(localCfg.document ?? {}),
+    ...(overrides.document ?? {}),
+  };
+
+  const envDocumentEnabled = getEnv('TGSYNC_DOCUMENT_ENABLED').trim().toLowerCase();
+  if (envDocumentEnabled === 'false' || envDocumentEnabled === '0') document.enabled = false;
+  else if (envDocumentEnabled === 'true' || envDocumentEnabled === '1') document.enabled = true;
+  else document.enabled = document.enabled !== false;
+
+  const parsedDocMaxBytes = Number.parseInt(
+    getEnv('TGSYNC_DOCUMENT_MAX_BYTES') || String(document.maxBytes ?? DEFAULT_DOCUMENT_MAX_BYTES),
+    10
+  );
+  document.maxBytes = Number.isInteger(parsedDocMaxBytes) && parsedDocMaxBytes > 0
+    ? Math.min(DEFAULT_DOCUMENT_MAX_BYTES, parsedDocMaxBytes)
+    : DEFAULT_DOCUMENT_MAX_BYTES;
+
+  const envDocAllowed = getEnv('TGSYNC_DOCUMENT_ALLOWED_EXTENSIONS').trim();
+  document.allowedExtensions = envDocAllowed
+    ? normalizeExtensionList(envDocAllowed)
+    : normalizeExtensionList(document.allowedExtensions);
+
+  const envDocBlocked = getEnv('TGSYNC_DOCUMENT_BLOCKED_EXTENSIONS').trim();
+  if (envDocBlocked) {
+    document.blockedExtensions = normalizeExtensionList(envDocBlocked);
+  } else if (Array.isArray(document.blockedExtensions)) {
+    document.blockedExtensions = normalizeExtensionList(document.blockedExtensions);
+  } else {
+    document.blockedExtensions = [...DEFAULT_BLOCKED_DOCUMENT_EXTENSIONS];
+  }
+
   return {
     version: APP_VERSION,
     rootDir: overrides.rootDir ?? ROOT_DIR,
@@ -370,6 +412,7 @@ export function loadConfig(overrides = {}) {
     acp,
     voice,
     video,
+    document,
     daemon,
     routing,
     stream,
