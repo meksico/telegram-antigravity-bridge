@@ -1,4 +1,4 @@
-# TgSync Architecture (`v2.6.0`)
+# TgSync Architecture (`v2.7.0`)
 
 ## 1. Architectural Principles
 
@@ -14,8 +14,9 @@
 
 | Layer | File(s) | Responsibility |
 | :--- | :--- | :--- |
-| **CLI & Service Ops** | [bin/tgsync.mjs](bin/tgsync.mjs), [src/service.mjs](src/service.mjs) | `setup`, `daemon`, `status` (full runtime diagnostics), `limits [--json]`, `install-service`, `uninstall-service`, `topics`, legacy hook uninstall |
-| **ACP Host Orchestrator** | [src/acp-daemon.mjs](src/acp-daemon.mjs) | Telegram long-poll loop, auth guard, slash command router (`/status`, `/limits`, `/voice`, etc.), per-topic turn orchestration, `session/request_permission` inline cards, `ask_question` interactive option pickers, compact live status editor, image & voice/audio ingestion |
+| **CLI & Service Ops** | [bin/tgsync.mjs](bin/tgsync.mjs), [src/service.mjs](src/service.mjs) | `setup`, `daemon`, `status` (full runtime diagnostics), `limits [--json]`, `send-file <path>`, `install-service`, `uninstall-service`, `topics`, legacy hook uninstall |
+| **ACP Host Orchestrator** | [src/acp-daemon.mjs](src/acp-daemon.mjs) | Telegram long-poll loop, auth guard, slash command router (`/status`, `/limits`, `/voice`, etc.), per-topic turn orchestration, `session/request_permission` inline cards, `ask_question` interactive option pickers, compact live status editor, inbound photo/voice/video/document ingestion & outbound media delivery |
+| **Outbound Media Delivery** | [src/outbound.mjs](src/outbound.mjs) | Structured `[tgsync:send-file ...]` / fenced directive extraction, automatic Telegram media method selection (`sendVideo`/`sendPhoto`/`sendAudio`/`sendDocument` + dimension fallback), fail-closed security/symlink/outside-workspace/size/per-turn-count guardrails |
 | **Hybrid Voice & STT Adapter** | [src/voice.mjs](src/voice.mjs) | Telegram `voice`/`audio` extraction & guardrails, hybrid `auto`/`acp`/`stt` mode resolver, native ACP audio prompt builder (`promptCapabilities.audio`), and zero-retention local Whisper/STT CLI runner (argument-tokenized without shell interpolation) |
 | **Video Staging Adapter** | [src/video.mjs](src/video.mjs) | Telegram `video`/`video_note`/`animation`/video `document` extraction & 20 MiB/duration guardrails, ephemeral `/tmp/tgsync-media-*` private staging (`0o700`/`0o600`), exact-path `read_file` permission matcher, and guaranteed post-turn cleanup |
 | **Document Staging Adapter** | [src/document.mjs](src/document.mjs) | Telegram `document` ingestion (PDF, uncompressed images, text/code/logs/CSV/JSON/MD, binary/Office files), MIME & text/binary classification, 20 MiB cap + fail-closed executable blocklist/allowlist, ephemeral `/tmp/tgsync-media-*` private staging (`0o700`/`0o600`), and guaranteed cleanup |
@@ -23,7 +24,7 @@
 | **ACP Protocol Adapter** | [src/acp-client.mjs](src/acp-client.mjs) | Spawns/supervises `agy acp`, JSON-RPC 2.0 stdio framing, request/response correlation, `session/*` RPCs, permission responses, crash recovery |
 | **Session & Workspace Store** | [src/session-store.mjs](src/session-store.mjs) | Atomic persistence of per-chat/topic active `sessionId`, `cwd`, model/mode/effort/verbosity prefs (`.state/acp_sessions.json`), and workspace discovery |
 | **Config & Secrets** | [src/config.mjs](src/config.mjs), [config.default.json](config.default.json) | `.env` + `config.default.json` + `config.local.json` merging, `acp` settings (`defaultMode`, `verbosity`, `projectsRoot`, `agyBin`) |
-| **Markdown & Telegram Transport** | [src/markdown.mjs](src/markdown.mjs), [src/telegram.mjs](src/telegram.mjs) | Balanced code-fence HTML chunking (`<= 4096` chars), Telegram Bot API (`sendMessage`, `editMessageText` w/ inline keyboards, `deleteMessage`, `answerCallbackQuery`, `sendChatAction`, `setMyCommands`, `getFile` / download), `429` retry, plain-text fallback |
+| **Markdown & Telegram Transport** | [src/markdown.mjs](src/markdown.mjs), [src/telegram.mjs](src/telegram.mjs) | Balanced code-fence HTML chunking (`<= 4096` chars), Telegram Bot API (`sendMessage`, `editMessageText` w/ inline keyboards, `deleteMessage`, `answerCallbackQuery`, `sendChatAction`, `setMyCommands`, `getFile` / download, multipart `sendDocument`/`sendPhoto`/`sendVideo`/`sendAudio`), `429` retry, plain-text fallback |
 | **Legacy Hook Bridge (Optional/Deprecated)** | [src/hook.mjs](src/hook.mjs), [src/policy.mjs](src/policy.mjs), [src/broker.mjs](src/broker.mjs), [src/transcript.mjs](src/transcript.mjs), [src/installer.mjs](src/installer.mjs) | Retained with `TGSYNC_ACP_MANAGED=1` bypass guard and `antigravity-cli` path fix; disabled by default in `v2.0.0` |
 
 ---
@@ -56,7 +57,8 @@ Telegram User (Mobile / Desktop — No Laptop / No SSH)
    │      └─► Inline Permission Card ([Allow] [Allow Always] [Deny] + Reply-with-feedback)
    │          └─► User tap/reply ──► JSON-RPC response { outcome: { outcome: "selected", optionId } }
    └── session/update (agent_message_chunk) + end_turn
-          └─► [src/markdown.mjs] ──► [src/telegram.mjs] ──► Full HTML Agent Reply in Telegram
+          ├─► [src/markdown.mjs] ──► [src/telegram.mjs] ──► Full HTML Agent Reply in Telegram
+          └─► [src/outbound.mjs] (security & size checks) ──► [src/telegram.mjs] (sendPhoto/Video/Audio/Document)
 ```
 
 ---

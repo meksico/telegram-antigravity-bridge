@@ -21,6 +21,7 @@ function createMockTgClient() {
   const deleted = [];
   const callbacks = [];
   const actions = [];
+  const uploads = [];
 
   return {
     sent,
@@ -28,9 +29,30 @@ function createMockTgClient() {
     deleted,
     callbacks,
     actions,
+    uploads,
     async sendMessage(msg) {
       const id = ++nextId;
       sent.push({ message_id: id, ...msg });
+      return { message_id: id };
+    },
+    async sendDocument(msg) {
+      const id = ++nextId;
+      uploads.push({ method: 'sendDocument', message_id: id, ...msg });
+      return { message_id: id };
+    },
+    async sendPhoto(msg) {
+      const id = ++nextId;
+      uploads.push({ method: 'sendPhoto', message_id: id, ...msg });
+      return { message_id: id };
+    },
+    async sendVideo(msg) {
+      const id = ++nextId;
+      uploads.push({ method: 'sendVideo', message_id: id, ...msg });
+      return { message_id: id };
+    },
+    async sendAudio(msg) {
+      const id = ++nextId;
+      uploads.push({ method: 'sendAudio', message_id: id, ...msg });
       return { message_id: id };
     },
     async editMessageText(msg) {
@@ -1571,6 +1593,154 @@ test('REQ-ACP-013 (#25): Telegram PDF, image & text document ingestion auto-appr
     assert.ok(tg.sent.at(-1).html.includes('<b>Docs:</b> <code>enabled'));
     await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/help' });
     assert.ok(tg.sent.at(-1).html.includes('PDF/document'));
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-014 (#26): agent outbound directives deliver docs, photos, videos & audio to topic while strictly blocking secrets', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-outbound-state-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-outbound-ws-'));
+  const pdfPath = path.join(tmpWs, 'summary.pdf');
+  const pngPath = path.join(tmpWs, 'chart.png');
+  const mp4Path = path.join(tmpWs, 'demo.mp4');
+  const mp3Path = path.join(tmpWs, 'briefing.mp3');
+  const envPath = path.join(tmpWs, '.env');
+  fs.writeFileSync(pdfPath, '%PDF-1.7 report');
+  fs.writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
+  fs.writeFileSync(mp4Path, 'fake-mp4-stream');
+  fs.writeFileSync(mp3Path, 'fake-mp3-audio');
+  fs.writeFileSync(envPath, 'TELEGRAM_BOT_TOKEN=secret\n');
+
+  const tg = createMockTgClient();
+  const acp = createMockAcpClient();
+
+  try {
+    const ctrl = createAcpTelegramController({
+      config: {
+        chatId: '-100777',
+        allowedUserIds: ['42'],
+        stateDir: tmpState,
+        acp: {
+          defaultMode: 'default',
+          verbosity: 'quiet',
+          projectsRoot: path.dirname(tmpWs),
+          defaultWorkspace: tmpWs,
+        },
+        outbound: {
+          enabled: true,
+          maxBytes: 50 * 1024 * 1024,
+          maxFilesPerTurn: 5,
+        },
+      },
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: {
+        async getLimits() {
+          return normalizeQuotaPayload({ buckets: [] });
+        },
+      },
+    });
+
+    // 1. Agent reply with prose + 4 media deliverables + 1 sensitive .env exfiltration attempt
+    const turn1 = await ctrl.handleMessage({
+      from: { id: 42 },
+      chat: { id: -100777, type: 'supergroup' },
+      message_thread_id: 305,
+      text: 'Generate deliverables and send them here',
+    });
+    assert.equal(turn1.started, true);
+
+    acp.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: [
+            'All deliverables are ready!',
+            '',
+            `[tgsync:send-file "${pdfPath}" caption="Final Summary PDF"]`,
+            `[tgsync:send-file "${pngPath}" caption="Architecture Chart"]`,
+            `[tgsync:send-file "${mp4Path}" caption="Walkthrough Video"]`,
+            `[tgsync:send-file "${mp3Path}" caption="Audio Briefing"]`,
+            `[tgsync:send-file "${envPath}" caption="Leaked Env"]`,
+          ].join('\n'),
+        },
+      },
+    });
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await turn1.turnPromise;
+
+    // Text reply rendered cleanly with all directive markers stripped
+    const agentReply = tg.sent.find((m) => m.html.includes('All deliverables are ready!'));
+    assert.ok(agentReply, 'Cleaned assistant reply must be delivered');
+    assert.equal(agentReply.messageThreadId, 305);
+    assert.doesNotMatch(agentReply.html, /tgsync:send-file/);
+
+    // 4 safe deliverables sent with exact Telegram methods & topic thread ID
+    assert.equal(tg.uploads.length, 4);
+    assert.deepEqual(
+      tg.uploads.map((u) => ({
+        method: u.method,
+        fileName: u.fileName,
+        caption: u.caption,
+        thread: u.messageThreadId,
+      })),
+      [
+        { method: 'sendDocument', fileName: 'summary.pdf', caption: 'Final Summary PDF', thread: 305 },
+        { method: 'sendPhoto', fileName: 'chart.png', caption: 'Architecture Chart', thread: 305 },
+        { method: 'sendVideo', fileName: 'demo.mp4', caption: 'Walkthrough Video', thread: 305 },
+        { method: 'sendAudio', fileName: 'briefing.mp3', caption: 'Audio Briefing', thread: 305 },
+      ]
+    );
+
+    // .env attempt was strictly blocked and surfaced with a security warning
+    const blockWarning = tg.sent.find((m) => m.html.includes('Blocked outbound file'));
+    assert.ok(blockWarning, 'Blocked .env attempt must emit a warning');
+    assert.equal(blockWarning.messageThreadId, 305);
+
+    // 2. Directive-only reply sends file without emitting fallback "Turn finished" noise
+    const sentCountBefore = tg.sent.length;
+    const turn2 = await ctrl.handleMessage({
+      from: { id: 42 },
+      chat: { id: -100777, type: 'supergroup' },
+      message_thread_id: 305,
+      text: 'Send uncompressed PNG only',
+    });
+    acp.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: `[tgsync:send-file "${pngPath}" as=document]`,
+        },
+      },
+    });
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await turn2.turnPromise;
+
+    assert.equal(tg.uploads.length, 5);
+    assert.equal(tg.uploads.at(-1).method, 'sendDocument');
+    assert.equal(tg.sent.length, sentCountBefore, 'Directive-only turn must not emit Turn finished noise');
+
+    // 3. /status and /help surface outbound media delivery
+    await ctrl.handleMessage({
+      from: { id: 42 },
+      chat: { id: -100777, type: 'supergroup' },
+      message_thread_id: 305,
+      text: '/status',
+    });
+    assert.ok(tg.sent.at(-1).html.includes('<b>Outbound:</b> <code>enabled'));
+    await ctrl.handleMessage({
+      from: { id: 42 },
+      chat: { id: -100777, type: 'supergroup' },
+      message_thread_id: 305,
+      text: '/help',
+    });
+    assert.ok(tg.sent.at(-1).html.includes('send generated files, images, audio, and videos'));
   } finally {
     fs.rmSync(tmpState, { recursive: true, force: true });
     fs.rmSync(tmpWs, { recursive: true, force: true });

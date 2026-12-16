@@ -1,4 +1,4 @@
-# TgSync (`v2.6.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# TgSync (`v2.7.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -12,7 +12,7 @@ Built on **Google Antigravity's native Agent Client Protocol (`agy acp`)** with 
 - **Interactive Next-Action Options (`ask_question`):** Multiple-choice questions and next-action options render as clickable Telegram inline keyboards (single-select instant submit, multi-select checkboxes + Submit, multi-question stepping, and free-text replies) feeding directly back into the **same active session**.
 - **True Multi-Turn Session Continuity:** Every chat or Forum Topic stays bound to a persistent ACP `sessionId` (`.state/acp_sessions.json`) that survives daemon restarts via `session/resume`.
 - **Signal Over Noise:** Full Markdown-to-Telegram HTML replies with balanced code-fence chunking, paired with a single updating **`⏳ Working…`** compact status line (automatically cleaned up when the reply arrives) — switchable anytime via `/verbose` (`compact` / `quiet` / `verbose`).
-- **Full Zero-SSH Session Control, Photos, Voice, Video & Documents:** Switch workspaces (`/project`), resume past sessions (`/sessions`), switch models/modes/effort (`/model`, `/mode`, `/effort`), abort turns (`/cancel`), send **photos**, **voice notes / audio files** (zero-dependency native ACP audio with verbatim transcript echo or optional local Whisper/STT CLI via `/voice`), **video files / round video notes (`video_note`) / video documents**, and **PDFs, uncompressed image documents, source code, logs, CSV/JSON/YAML/Markdown & other documents** (ephemerally staged privately in `/tmp/tgsync-media-*` up to Telegram's 20 MB cap with fail-closed executable blocking, exact-path `read_file` auto-approval, and automatic post-turn cleanup), and install a reboot-safe `systemd --user` service (`npm run install-service`).
+- **Full Zero-SSH Session Control & Two-Way Media/Document Delivery:** Switch workspaces (`/project`), resume past sessions (`/sessions`), switch models/modes/effort (`/model`, `/mode`, `/effort`), abort turns (`/cancel`), send **photos**, **voice notes / audio files** (zero-dependency native ACP audio with verbatim transcript echo or optional local Whisper/STT CLI via `/voice`), **video files / round video notes (`video_note`) / video documents**, and **PDFs, uncompressed image documents, source code, logs, CSV/JSON/YAML/Markdown & other documents** (ephemerally staged privately in `/tmp/tgsync-media-*` up to Telegram's 20 MB cap with fail-closed executable blocking, exact-path `read_file` auto-approval, and automatic post-turn cleanup). **Outbound delivery (`v2.7.0`):** Antigravity can send generated documents, screenshots/images, audio, and videos (up to 50 MiB) directly back to your Telegram chat/topic via `[tgsync:send-file /abs/path caption="..."]` directives or `npm run send-file -- <path>`, strictly guarded against `.env`, private keys, credentials, TgSync `.state/`, symlinks, and outside-workspace exfiltration. Install as a reboot-safe `systemd --user` service (`npm run install-service`).
 
 ---
 
@@ -93,6 +93,9 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_DOCUMENT_MAX_BYTES` | `20971520` | Max document payload size in bytes (Telegram Bot API download cap is 20 MiB) |
 | `TGSYNC_DOCUMENT_ALLOWED_EXTENSIONS` | — | Optional comma-separated extension allowlist (empty = allow all non-blocked extensions, e.g. `.pdf,.md,.json,.png`) |
 | `TGSYNC_DOCUMENT_BLOCKED_EXTENSIONS` | executables | Optional comma-separated extension blocklist override (defaults to `.exe`, `.dll`, `.bat`, `.msi`, `.dmg`, etc.) |
+| `TGSYNC_OUTBOUND_ENABLED` | `true` | Enable outbound file, image, audio & video delivery from Antigravity back to Telegram |
+| `TGSYNC_OUTBOUND_MAX_BYTES` | `52428800` | Max outbound upload size in bytes (Telegram Bot API upload cap is 50 MiB) |
+| `TGSYNC_OUTBOUND_MAX_FILES_PER_TURN` | `5` | Max outbound files delivered in a single agent turn (prevents accidental spam) |
 
 ---
 
@@ -103,6 +106,7 @@ npm run setup                 # Interactive setup wizard
 npm run daemon                # Start ACP-First Telegram host (add -- --legacy for v1 daemon)
 npm run status                # Full runtime diagnostics (Node, agy, ACP sessions, service, bot, hooks)
 npm run limits                # Live Antigravity model quotas & reset timers (add -- --json for JSON)
+npm run send-file -- <path>   # Send a workspace/tmp/artifact file, image, audio or video to Telegram
 npm run install-service       # Install & enable systemd --user background service (Linux)
 npm run uninstall-service     # Stop & remove systemd --user service
 npm run setup-topics          # Configure a Telegram Forum Group or Bot Threaded Mode

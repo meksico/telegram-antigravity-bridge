@@ -54,7 +54,13 @@ import {
   uninstallSystemdService,
 } from '../src/service.mjs';
 import { createTelegramClient } from '../src/telegram.mjs';
-import { detectLocalWhisperBinary } from '../src/voice.mjs';
+import {
+  DEFAULT_OUTBOUND_MAX_BYTES,
+  DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
+  sendValidatedOutboundFile,
+} from '../src/outbound.mjs';
+import { resolveCanonical } from '../src/policy.mjs';
+import { detectLocalWhisperBinary, formatBytesCompact } from '../src/voice.mjs';
 
 function printHelp() {
   console.log(`
@@ -63,11 +69,12 @@ TgSync v${APP_VERSION} — ACP-First Telegram Host for Google Antigravity
 Usage:
   node bin/tgsync.mjs <command> [options]
 
-Primary Commands (v2.6 ACP-First, Zero-SSH):
+Primary Commands (v2.7 ACP-First, Zero-SSH):
   setup                         Interactive wizard (Bot Token, Chat ID, disable legacy hooks)
   daemon [--legacy]             Start the ACP-First Telegram host (default) or legacy daemon
   status                        Show runtime diagnostics, ACP/agy health, sessions, service & bot status
   limits [--json]               Show live Antigravity model quotas & reset timers (zero LLM tokens)
+  send-file <path> [options]    Send a workspace/tmp/artifact file, image, audio or video to Telegram
   install-service               Install & enable reboot-safe systemd --user service (Linux)
   uninstall-service             Stop & remove systemd --user service
   topics [list|setup|clear]     Configure Forum Group / Threaded Mode or inspect topic cache
@@ -526,6 +533,11 @@ async function runStatus() {
     `allowed=${docAllowed}, blocked=${docBlockedCount} ext(s)`
   );
   console.log(
+    `Outbound Files : enabled=${cfg.outbound?.enabled !== false}, ` +
+    `maxBytes=${cfg.outbound?.maxBytes ?? DEFAULT_OUTBOUND_MAX_BYTES}, ` +
+    `maxFilesPerTurn=${cfg.outbound?.maxFilesPerTurn ?? DEFAULT_OUTBOUND_MAX_FILES_PER_TURN}`
+  );
+  console.log(
     `Daemon Process : ${
       daemonStatus.running
         ? `✅ Running (PID ${daemonStatus.pid}, engine: ${daemonStatus.engine || 'legacy'})`
@@ -780,6 +792,124 @@ async function runCaptureRuntime(args = []) {
   }
 }
 
+function parseSendFileArgs(args = []) {
+  const parsed = {
+    filePath: '',
+    caption: '',
+    requestedType: 'auto',
+    chatId: '',
+    threadId: null,
+    workspace: '',
+    silent: false,
+  };
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--caption' || arg === '-c') {
+      parsed.caption = String(args[++i] ?? '');
+    } else if (arg === '--as' || arg === '--type') {
+      parsed.requestedType = String(args[++i] ?? 'auto');
+    } else if (arg === '--uncompressed') {
+      parsed.requestedType = 'document';
+    } else if (arg === '--chat') {
+      parsed.chatId = String(args[++i] ?? '').trim();
+    } else if (arg === '--thread') {
+      const n = Number.parseInt(String(args[++i] ?? ''), 10);
+      parsed.threadId = Number.isInteger(n) && n > 0 ? n : null;
+    } else if (arg === '--workspace') {
+      parsed.workspace = String(args[++i] ?? '').trim();
+    } else if (arg === '--silent') {
+      parsed.silent = true;
+    } else if (!arg.startsWith('-') && !parsed.filePath) {
+      parsed.filePath = arg;
+    }
+  }
+  return parsed;
+}
+
+async function runSendFile(args = []) {
+  const opts = parseSendFileArgs(args);
+  if (!opts.filePath) {
+    console.error(
+      '❌ Usage: node bin/tgsync.mjs send-file <path> [--caption "..."] [--as auto|document|photo|video|audio] [--chat <id>] [--thread <id>] [--workspace <dir>] [--silent]'
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  const cfg = loadConfig();
+  if (!cfg.botToken) {
+    console.error('❌ TELEGRAM_BOT_TOKEN is missing. Run `npm run setup` first.');
+    process.exitCode = 1;
+    return;
+  }
+
+  const workspaceCwd = opts.workspace ? path.resolve(opts.workspace) : process.cwd();
+  const bindings = listTopicBindings(cfg.stateDir);
+  const authorizedChats = new Set();
+  if (cfg.chatId) authorizedChats.add(String(cfg.chatId));
+  for (const route of Object.values(cfg.routing?.projects ?? {})) {
+    if (route?.chatId) authorizedChats.add(String(route.chatId));
+  }
+  for (const b of bindings) {
+    if (b?.chatId) authorizedChats.add(String(b.chatId));
+  }
+
+  // Match bound chat/topic for this workspace if --chat/--thread not explicitly passed
+  const canonicalWs = resolveCanonical(workspaceCwd);
+  const matchingBinding = bindings.find(
+    (b) => b?.cwd && resolveCanonical(b.cwd) === canonicalWs
+  );
+
+  const targetChatId = opts.chatId || matchingBinding?.chatId || cfg.chatId;
+  if (!targetChatId) {
+    console.error('❌ TELEGRAM_CHAT_ID is missing. Run `npm run setup` first.');
+    process.exitCode = 1;
+    return;
+  }
+
+  if (authorizedChats.size > 0 && !authorizedChats.has(String(targetChatId))) {
+    console.error(
+      `❌ Blocked: chat ID ${targetChatId} is not authorized in TgSync configuration or active session bindings.`
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  const targetThreadId =
+    opts.threadId != null
+      ? opts.threadId
+      : opts.chatId
+        ? null
+        : (matchingBinding?.messageThreadId ?? cfg.routing?.defaultThreadId ?? null);
+
+  const tgClient = createTelegramClient(cfg.botToken);
+  const res = await sendValidatedOutboundFile({
+    filePath: opts.filePath,
+    caption: opts.caption,
+    requestedType: opts.requestedType,
+    tgClient,
+    chatId: targetChatId,
+    messageThreadId: targetThreadId,
+    workspaceCwd,
+    config: cfg,
+    outboundConfig: cfg.outbound,
+    disableNotification: opts.silent,
+  });
+
+  if (!res.ok) {
+    console.error(`❌ ${res.message}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const threadSuffix = targetThreadId != null ? ` (thread #${targetThreadId})` : '';
+  const msgSuffix = res.messageId != null ? ` [message_id: ${res.messageId}]` : '';
+  console.log(
+    `✅ Sent ${res.fileName} (${formatBytesCompact(res.sizeBytes)}) via ${res.method} -> chat ${targetChatId}${threadSuffix}${msgSuffix}`
+  );
+}
+
 function parseWorkspaceFlag(args) {
   const idx = args.indexOf('--workspace');
   if (idx !== -1) {
@@ -831,6 +961,10 @@ async function main() {
 
     case 'limits':
       await runLimits(args);
+      break;
+
+    case 'send-file':
+      await runSendFile(args);
       break;
 
     case 'simulate':

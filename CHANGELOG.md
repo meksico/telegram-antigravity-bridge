@@ -6,6 +6,16 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.7.0] — 2026-12-16
+
+### Added
+- **Outbound Files, Images, Audio & Video Delivery (`REQ-ACP-014`, `#26`):**
+  - Extended `createTelegramClient` (`src/telegram.mjs`) with zero-dependency Node.js 20+ `multipart/form-data` (`FormData`/`Blob`) upload methods: `sendDocument`, `sendPhoto`, `sendVideo`, and `sendAudio` supporting topic routing (`message_thread_id`), HTML captions with plain-text fallback on entity parse errors, `429` retry backoff, and Telegram's `50 MiB` (`10 MiB` photo) upload cap.
+  - Added `src/outbound.mjs` implementing structured outbound directive extraction (`[tgsync:send-file /abs/path caption="..." as=document]`, `[tgsync:send-photo|video|audio|document ...]`, and ```` ```tgsync:send-file ```` fenced blocks — cleanly ignored inside normal code blocks and inline backticks, and stripped prior to HTML rendering), optimal Telegram method selection (`sendVideo` for `.mp4`/`.mov`/`.webm`/`.m4v`, `sendPhoto` for standard images `<= 10 MiB` with automatic `sendDocument` fallback on `PHOTO_INVALID_DIMENSIONS` or `> 10 MiB`, `sendAudio` for audio, and `sendDocument` fallback/uncompressed mode).
+  - Enforced fail-closed security guardrails reusing `src/policy.mjs` (`resolveCanonical`, `getAllowedRoots`, `isProtectedTgSyncSecret`, `matchesSensitiveFile`): strictly blocks `.env*`, private keys (`.pem`, `.key`, `id_rsa`, `id_ed25519`), `.git/config`, `hooks.json`, `~/.gemini/antigravity-cli/settings.json`, OAuth tokens, TgSync `.state/` & `config.local.json`, symlink escapes, and any path resolving outside active workspace, `/tmp`, and Antigravity artifact brain directories.
+  - Wired automatic outbound delivery into `src/acp-daemon.mjs` turn completion, added authorized CLI helper `node bin/tgsync.mjs send-file <path> [--caption ...] [--as ...]`, added `TGSYNC_OUTBOUND_*` configuration (`src/config.mjs`, `config.default.json`, `.env.example`), and surfaced outbound status in Telegram `/status`, `/help`, and CLI `npm run status`.
+  - Added unit & integration tests (`test/outbound.test.mjs`, `test/acp-daemon.test.mjs`) (`77/77` tests passing).
+
 ## [2.6.0] — 2026-12-16
 
 ### Added

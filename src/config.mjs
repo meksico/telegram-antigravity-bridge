@@ -7,10 +7,15 @@ import {
   DEFAULT_DOCUMENT_MAX_BYTES,
   normalizeExtensionList,
 } from './document.mjs';
+import {
+  DEFAULT_OUTBOUND_MAX_BYTES,
+  DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
+  OUTBOUND_MAX_FILES_CEILING,
+} from './outbound.mjs';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.6.0';
+export const APP_VERSION = '2.7.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -399,6 +404,37 @@ export function loadConfig(overrides = {}) {
     document.blockedExtensions = [...DEFAULT_BLOCKED_DOCUMENT_EXTENSIONS];
   }
 
+  const outbound = {
+    enabled: true,
+    maxBytes: DEFAULT_OUTBOUND_MAX_BYTES,
+    maxFilesPerTurn: DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
+    ...(defaultCfg.outbound ?? {}),
+    ...(localCfg.outbound ?? {}),
+    ...(overrides.outbound ?? {}),
+  };
+
+  const envOutboundEnabled = getEnv('TGSYNC_OUTBOUND_ENABLED').trim().toLowerCase();
+  if (envOutboundEnabled === 'false' || envOutboundEnabled === '0') outbound.enabled = false;
+  else if (envOutboundEnabled === 'true' || envOutboundEnabled === '1') outbound.enabled = true;
+  else outbound.enabled = outbound.enabled !== false;
+
+  const parsedOutboundMaxBytes = Number.parseInt(
+    getEnv('TGSYNC_OUTBOUND_MAX_BYTES') || String(outbound.maxBytes ?? DEFAULT_OUTBOUND_MAX_BYTES),
+    10
+  );
+  outbound.maxBytes = Number.isInteger(parsedOutboundMaxBytes) && parsedOutboundMaxBytes > 0
+    ? Math.min(DEFAULT_OUTBOUND_MAX_BYTES, parsedOutboundMaxBytes)
+    : DEFAULT_OUTBOUND_MAX_BYTES;
+
+  const parsedOutboundMaxFiles = Number.parseInt(
+    getEnv('TGSYNC_OUTBOUND_MAX_FILES_PER_TURN') ||
+      String(outbound.maxFilesPerTurn ?? DEFAULT_OUTBOUND_MAX_FILES_PER_TURN),
+    10
+  );
+  outbound.maxFilesPerTurn = Number.isInteger(parsedOutboundMaxFiles) && parsedOutboundMaxFiles > 0
+    ? Math.min(OUTBOUND_MAX_FILES_CEILING, parsedOutboundMaxFiles)
+    : DEFAULT_OUTBOUND_MAX_FILES_PER_TURN;
+
   return {
     version: APP_VERSION,
     rootDir: overrides.rootDir ?? ROOT_DIR,
@@ -413,6 +449,7 @@ export function loadConfig(overrides = {}) {
     voice,
     video,
     document,
+    outbound,
     daemon,
     routing,
     stream,
