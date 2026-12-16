@@ -6,6 +6,16 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.5.0] — 2026-12-16
+
+### Added
+- **Telegram Video & Video-Note File Processing (`REQ-ACP-012`, `#23`):**
+  - Added `src/video.mjs` extracting and validating Telegram `video`, `video_note` (round videos), `animation` (GIF/MP4), and `document` attachments carrying `video/*` MIME types or standard video extensions (`.mp4`, `.mov`, `.webm`, `.mkv`, `.m4v`, `.avi`) alongside optional `caption`.
+  - Added configurable size (`TGSYNC_VIDEO_MAX_BYTES`, default 20 MiB Telegram Bot API cap) and duration (`TGSYNC_VIDEO_MAX_DURATION_SECONDS`, default 300s) guardrails (`src/config.mjs`, `config.default.json`, `.env.example`).
+  - Stages downloaded videos into ephemeral private `/tmp/tgsync-media-*` directories (`0o700`/`0o600`), instructs Antigravity to inspect them via its native multimodal `read_file` video reader (with spoken-audio transcript echo when enabled), auto-approves read-only `read_file` strictly for the exact canonical staged path in that active session, and deletes the staged directory automatically on turn finish/cancel/error (`src/acp-daemon.mjs`).
+  - Surfaced active video status in Telegram `/status`, `/help`, and CLI `npm run status` (`bin/tgsync.mjs`).
+  - Added unit tests (`test/video.test.mjs`) and end-to-end integration tests (`test/acp-daemon.test.mjs`) (`64/64` tests passing).
+
 ## [2.4.0] — 2026-12-16
 
 ### Added

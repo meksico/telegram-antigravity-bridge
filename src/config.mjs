@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.4.0';
+export const APP_VERSION = '2.5.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -327,6 +327,36 @@ export function loadConfig(overrides = {}) {
     ? Math.min(600, parsedVoiceSttTimeout)
     : 120;
 
+  const video = {
+    enabled: true,
+    maxBytes: 20 * 1024 * 1024,
+    maxDurationSeconds: 300,
+    ...(defaultCfg.video ?? {}),
+    ...(localCfg.video ?? {}),
+    ...(overrides.video ?? {}),
+  };
+
+  const envVideoEnabled = getEnv('TGSYNC_VIDEO_ENABLED').trim().toLowerCase();
+  if (envVideoEnabled === 'false' || envVideoEnabled === '0') video.enabled = false;
+  else if (envVideoEnabled === 'true' || envVideoEnabled === '1') video.enabled = true;
+  else video.enabled = video.enabled !== false;
+
+  const parsedVideoMaxBytes = Number.parseInt(
+    getEnv('TGSYNC_VIDEO_MAX_BYTES') || String(video.maxBytes ?? 20 * 1024 * 1024),
+    10
+  );
+  video.maxBytes = Number.isInteger(parsedVideoMaxBytes) && parsedVideoMaxBytes > 0
+    ? Math.min(20 * 1024 * 1024, parsedVideoMaxBytes)
+    : 20 * 1024 * 1024;
+
+  const parsedVideoMaxDuration = Number.parseInt(
+    getEnv('TGSYNC_VIDEO_MAX_DURATION_SECONDS') || String(video.maxDurationSeconds ?? 300),
+    10
+  );
+  video.maxDurationSeconds = Number.isInteger(parsedVideoMaxDuration) && parsedVideoMaxDuration > 0
+    ? Math.min(3600, parsedVideoMaxDuration)
+    : 300;
+
   return {
     version: APP_VERSION,
     rootDir: overrides.rootDir ?? ROOT_DIR,
@@ -339,6 +369,7 @@ export function loadConfig(overrides = {}) {
     onTimeout,
     acp,
     voice,
+    video,
     daemon,
     routing,
     stream,

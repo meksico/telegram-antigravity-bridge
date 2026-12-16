@@ -44,6 +44,13 @@ import {
   formatVoiceTranscriptHtml,
 } from './telegram.mjs';
 import {
+  buildVideoPromptBlocks,
+  extractTelegramVideo,
+  isStagedMediaReadPermission,
+  stageTelegramVideoFile,
+  validateTelegramVideo,
+} from './video.mjs';
+import {
   buildAcpAudioPromptBlocks,
   detectLocalWhisperBinary,
   extractTelegramAudio,
@@ -288,6 +295,15 @@ export function createAcpTelegramController({
     if (!sessionId) return;
     sessionZoneAGrants.add(sessionId);
     upsertTopicBinding(chatId, messageThreadId, { zoneAGrantSessionId: sessionId }, stateDir);
+  }
+
+  function getVideoConfig() {
+    return {
+      enabled: true,
+      maxBytes: 20 * 1024 * 1024,
+      maxDurationSeconds: 300,
+      ...(config.video ?? {}),
+    };
   }
 
   function getVoiceConfig() {
@@ -924,6 +940,12 @@ export function createAcpTelegramController({
       return;
     }
 
+    const activeTurnForTopic = activeTurns.get(topicKey);
+    if (allowOption && isStagedMediaReadPermission(toolCall, activeTurnForTopic?.stagedMediaPaths)) {
+      acpClient.respondPermission(rpcMsg.id, { optionId: allowOption.optionId });
+      return;
+    }
+
     if (zoneAReadEligibility.eligible && allowOption && autonomyPolicy === 'three-zone') {
       acpClient.respondPermission(rpcMsg.id, { optionId: allowOption.optionId });
       return;
@@ -998,9 +1020,21 @@ export function createAcpTelegramController({
     }
   });
 
-  async function launchPromptTurn({ chatId, messageThreadId, promptBlocks }) {
+  async function launchPromptTurn({ chatId, messageThreadId, promptBlocks, stagedMedia = [] }) {
+    const mediaList = Array.isArray(stagedMedia) ? stagedMedia.filter(Boolean) : [];
+    const cleanupStagedMedia = () => {
+      for (const item of mediaList) {
+        try {
+          if (typeof item?.cleanup === 'function') item.cleanup();
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+    };
+
     const topicKey = makeTopicKey(chatId, messageThreadId);
     if (activeTurns.has(topicKey)) {
+      cleanupStagedMedia();
       await tgClient.sendMessage({
         chatId,
         messageThreadId,
@@ -1021,6 +1055,7 @@ export function createAcpTelegramController({
     try {
       sessionInfo = await ensureSession(chatId, messageThreadId);
     } catch (err) {
+      cleanupStagedMedia();
       await tgClient.sendMessage({
         chatId,
         messageThreadId,
@@ -1056,6 +1091,7 @@ export function createAcpTelegramController({
       askedQuestions: [],
       planEntries: [],
       pendingGuidance: null,
+      stagedMediaPaths: new Set(mediaList.map((m) => m.canonicalPath).filter(Boolean)),
     };
 
     activeTurns.set(topicKey, turn);
@@ -1169,6 +1205,8 @@ export function createAcpTelegramController({
           html: `❌ <b>Antigravity turn error</b> <code>[${escapeHtml(turn.projectName)}]</code>\n<pre>${escapeHtml(String(err?.message || err).slice(0, 1200))}</pre>${stderrNote}`,
           disableNotification: false,
         }).catch(() => {});
+      } finally {
+        cleanupStagedMedia();
       }
     })();
 
@@ -1291,7 +1329,7 @@ export function createAcpTelegramController({
         const lines = [
           `🤖 <b>TgSync v${escapeHtml(APP_VERSION)} — Telegram-Only Antigravity Host</b>`,
           '',
-          'Just type any message, send a photo, or record a voice note to work in your active Antigravity session.',
+          'Just type any message, send a photo/video, or record a voice/video note to work in your active Antigravity session.',
           'All permissions, next-action options, plans, and replies happen right here.',
           '',
           '<b>Session &amp; Workspace Commands:</b>',
@@ -1353,6 +1391,10 @@ export function createAcpTelegramController({
         const voiceSummary = !voiceCfg.enabled
           ? 'disabled'
           : `${voiceResolved.provider} -> ${voiceResolved.mode} · echo ${voiceResolved.echoTranscript ? 'on' : 'off'}`;
+        const videoCfg = getVideoConfig();
+        const videoSummary = !videoCfg.enabled
+          ? 'disabled'
+          : `enabled · max ${formatBytesCompact(videoCfg.maxBytes)} / ${formatDurationCompact(videoCfg.maxDurationSeconds)}`;
         const lines = [
           `📊 <b>TgSync Status</b> <code>v${escapeHtml(APP_VERSION)}</code>`,
           '',
@@ -1363,7 +1405,7 @@ export function createAcpTelegramController({
           `<b>State:</b> ${turn ? `⏳ Running (${Math.floor((Date.now() - turn.startedAt) / 1000)}s)` : '🟢 Idle'}${topicPerms.length > 0 ? ` · 🛡 ${topicPerms.length} pending approval` : ''}`,
           `<b>Model:</b> <code>${escapeHtml(binding?.model || config.acp?.defaultModel || 'server default')}</code> · <b>Effort:</b> <code>${escapeHtml(binding?.thoughtLevel || 'default')}</code>`,
           `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${grantSuffix} · <b>Autonomy:</b> <code>${escapeHtml(autonomyPolicy)}</code> · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
-          `<b>Voice:</b> <code>${escapeHtml(voiceSummary)}</code>`,
+          `<b>Voice:</b> <code>${escapeHtml(voiceSummary)}</code> · <b>Video:</b> <code>${escapeHtml(videoSummary)}</code>`,
           `<b>Context:</b> <code>${escapeHtml(usageStr)}</code>`,
           `<b>Quotas:</b> <code>${escapeHtml(quotaSummary)}</code>`,
         ];
@@ -2448,6 +2490,129 @@ export function createAcpTelegramController({
       }
 
       text = text ? `${transcript}\n\n${text}` : transcript;
+    }
+
+    // 0b. Telegram Video / Video-Note / Animation / Video-Document ingestion (REQ-ACP-012)
+    const videoMeta = !audioMeta ? extractTelegramVideo(msg) : null;
+    if (videoMeta) {
+      const videoCfg = getVideoConfig();
+      const validation = validateTelegramVideo(videoMeta, videoCfg);
+      if (!validation.ok) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `⚠️ <b>Video rejected:</b> ${escapeHtml(validation.userMessage)}`,
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: true, reason: validation.reason };
+      }
+
+      if (activeTurns.has(topicKey)) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: '⏳ <b>A turn is already running in this chat.</b> Wait for it to finish, answer any pending permission card, or tap /cancel.',
+          disableNotification: true,
+        }).catch(() => {});
+        return { started: false, reason: 'busy' };
+      }
+
+      if (!tgClient.getFile || !tgClient.downloadFileBuffer) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: '⚠️ <b>Video downloads are not available in this Telegram client instance.</b>',
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: false, reason: 'video_download_unsupported' };
+      }
+
+      const binding = getTopicBinding(chatId, messageThreadId, stateDir);
+      const workspaceLabel = binding?.projectName || path.basename(resolveInitialCwd(chatId, messageThreadId)) || 'workspace';
+      let prepStatusMsgId = null;
+      try {
+        const sent = await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `🎬 <b>Downloading video…</b> <code>[${escapeHtml(workspaceLabel)}]</code>`,
+          disableNotification: true,
+        });
+        prepStatusMsgId = sent?.message_id ?? null;
+      } catch {
+        prepStatusMsgId = null;
+      }
+      const clearPrepStatus = async () => {
+        if (!prepStatusMsgId || typeof tgClient.deleteMessage !== 'function') return;
+        const msgId = prepStatusMsgId;
+        prepStatusMsgId = null;
+        await tgClient.deleteMessage({ chatId, messageId: msgId }).catch(() => {});
+      };
+
+      let videoBuffer;
+      try {
+        const fileMeta = await tgClient.getFile({ fileId: videoMeta.fileId });
+        if (!fileMeta?.file_path) {
+          throw new Error('Telegram did not return a downloadable file_path');
+        }
+        videoBuffer = await tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
+      } catch (err) {
+        await clearPrepStatus();
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `⚠️ <b>Could not download video from Telegram:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: false, reason: 'video_download_error' };
+      }
+
+      if (videoBuffer.length > videoCfg.maxBytes) {
+        await clearPrepStatus();
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html:
+            `⚠️ <b>Video file is too large:</b> ${escapeHtml(formatBytesCompact(videoBuffer.length))} ` +
+            `(max ${escapeHtml(formatBytesCompact(videoCfg.maxBytes))}).`,
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: true, reason: 'video_too_large' };
+      }
+
+      let staged;
+      try {
+        staged = stageTelegramVideoFile({
+          videoBuffer,
+          mimeType: videoMeta.mimeType,
+          fileName: videoMeta.fileName,
+          kind: videoMeta.kind,
+        });
+      } catch (err) {
+        await clearPrepStatus();
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `❌ <b>Failed staging video file:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: false, reason: 'video_stage_error' };
+      }
+
+      await clearPrepStatus();
+      const { resolved: voiceResolved } = getVoiceState(binding);
+      const promptBlocks = buildVideoPromptBlocks({
+        stagedPath: staged.canonicalPath,
+        videoMeta,
+        caption: text,
+        bytes: staged.bytes,
+        echoTranscript: voiceResolved.echoTranscript,
+      });
+      return launchPromptTurn({
+        chatId,
+        messageThreadId,
+        promptBlocks,
+        stagedMedia: [staged],
+      });
     }
 
     // 1. Reply to a pending permission card -> approve ('yes') or reject + guide agent
