@@ -1,4 +1,4 @@
-# TgSync (`v2.7.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# TgSync (`v2.8.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -72,6 +72,11 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TELEGRAM_BOT_TOKEN` | — | Bot token from [@BotFather](https://t.me/BotFather) |
 | `TELEGRAM_CHAT_ID` | — | Authorized private chat or Forum group ID |
 | `TELEGRAM_ALLOWED_USER_IDS` | — | Required for groups/forums: comma-separated authorized Telegram User IDs |
+| `TELEGRAM_API_BASE` | `https://api.telegram.org` | Custom/Local Telegram Bot API Server base URL (e.g. `http://127.0.0.1:8081`) — unlocks up to **2 GiB** uploads & **4 GiB** downloads |
+| `TELEGRAM_API_LOCAL_MODE` | `false` | Enable zero-copy `--local` direct disk downloads and `file://` URI uploads (auto-falls back to streaming multipart if unreachable) |
+| `TELEGRAM_API_LOCAL_FILE_ROOTS` | — | Optional comma-separated directory allowlist confining `--local` `getFile` reads (e.g. `/var/lib/telegram-bot-api`) |
+| `TGSYNC_DOWNLOAD_TIMEOUT_MS` | `20000` (`300000` local) | File download timeout in milliseconds |
+| `TGSYNC_UPLOAD_TIMEOUT_MS` | `60000` (`300000` local) | File upload timeout in milliseconds |
 | `TGSYNC_ACP_MODE` | `default` | Starting permission mode (`default`, `accept-edits`, `auto`, `plan`) |
 | `TGSYNC_ACP_AUTONOMY_POLICY` | `prompt` | Permission policy (`prompt` asks on commands; `three-zone` auto-approves Zone A/B commands, in-workspace edits & safe reads while prompting on Zone C) |
 | `TGSYNC_ACP_VERBOSITY` | `compact` | Tool display (`compact`, `quiet`, `verbose`) |
@@ -87,15 +92,39 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_VOICE_LANGUAGE` | auto-detect | Optional ISO-639-1 language hint (e.g., `uk`, `en`) |
 | `TGSYNC_VOICE_STT_COMMAND` | — | Optional local STT CLI template (e.g., `whisper-cli -m ~/models/ggml-base.bin -f {input} --no-timestamps`) |
 | `TGSYNC_VIDEO_ENABLED` | `true` | Enable Telegram `video`, `video_note` (round video), `animation`, and video `document` ingestion |
-| `TGSYNC_VIDEO_MAX_BYTES` | `20971520` | Max video payload size in bytes (Telegram Bot API download cap is 20 MiB) |
+| `TGSYNC_VIDEO_MAX_BYTES` | `20971520` (`2000 MiB` local) | Max video payload size in bytes (`20 MiB` cap on cloud API; up to `4000 MiB` on Local Bot API) |
 | `TGSYNC_VIDEO_MAX_DURATION_SECONDS` | `300` | Max accepted video duration in seconds |
 | `TGSYNC_DOCUMENT_ENABLED` | `true` | Enable Telegram inbound `document` ingestion (PDF, uncompressed images, text/code/logs/CSV/JSON/MD, etc.) |
-| `TGSYNC_DOCUMENT_MAX_BYTES` | `20971520` | Max document payload size in bytes (Telegram Bot API download cap is 20 MiB) |
+| `TGSYNC_DOCUMENT_MAX_BYTES` | `20971520` (`2000 MiB` local) | Max document payload size in bytes (`20 MiB` cap on cloud API; up to `4000 MiB` on Local Bot API) |
 | `TGSYNC_DOCUMENT_ALLOWED_EXTENSIONS` | — | Optional comma-separated extension allowlist (empty = allow all non-blocked extensions, e.g. `.pdf,.md,.json,.png`) |
 | `TGSYNC_DOCUMENT_BLOCKED_EXTENSIONS` | executables | Optional comma-separated extension blocklist override (defaults to `.exe`, `.dll`, `.bat`, `.msi`, `.dmg`, etc.) |
 | `TGSYNC_OUTBOUND_ENABLED` | `true` | Enable outbound file, image, audio & video delivery from Antigravity back to Telegram |
-| `TGSYNC_OUTBOUND_MAX_BYTES` | `52428800` | Max outbound upload size in bytes (Telegram Bot API upload cap is 50 MiB) |
+| `TGSYNC_OUTBOUND_MAX_BYTES` | `52428800` (`2000 MiB` local) | Max outbound upload size in bytes (`50 MiB` cap on cloud API; up to `2000 MiB` on Local Bot API) |
 | `TGSYNC_OUTBOUND_MAX_FILES_PER_TURN` | `5` | Max outbound files delivered in a single agent turn (prevents accidental spam) |
+
+---
+
+## Large Files (> 20 MB / Up to 2 GiB) via Local Telegram Bot API Server (`v2.8.0`)
+
+Standard cloud `https://api.telegram.org` enforces hard **20 MiB download** and **50 MiB upload** caps. To unlock files up to **2 GiB** (and **4 GiB** inbound for Premium senders) with zero-copy `--local` transfers and streaming I/O:
+
+1. Obtain free `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` from [my.telegram.org](https://my.telegram.org) and put them in your local `.env`.
+2. Generate a loopback-only (`127.0.0.1:8081`) Docker Compose or `systemd --user` config:
+   ```bash
+   npm run local-api -- generate-compose --write docker-compose.local-api.yml
+   docker compose -f docker-compose.local-api.yml up -d
+   ```
+3. Migrate your bot off the cloud API once:
+   ```bash
+   npm run local-api -- logout --confirm
+   ```
+4. Add to `.env` and restart TgSync:
+   ```env
+   TELEGRAM_API_BASE=http://127.0.0.1:8081
+   TELEGRAM_API_LOCAL_MODE=true
+   TELEGRAM_API_LOCAL_FILE_ROOTS=./.state/telegram-bot-api
+   ```
+5. Verify with `npm run local-api -- status` or `/status` in Telegram.
 
 ---
 
@@ -107,6 +136,7 @@ npm run daemon                # Start ACP-First Telegram host (add -- --legacy f
 npm run status                # Full runtime diagnostics (Node, agy, ACP sessions, service, bot, hooks)
 npm run limits                # Live Antigravity model quotas & reset timers (add -- --json for JSON)
 npm run send-file -- <path>   # Send a workspace/tmp/artifact file, image, audio or video to Telegram
+npm run local-api -- status   # Local Bot API Server ops (status, logout, generate-compose, generate-service)
 npm run install-service       # Install & enable systemd --user background service (Linux)
 npm run uninstall-service     # Stop & remove systemd --user service
 npm run setup-topics          # Configure a Telegram Forum Group or Bot Threaded Mode

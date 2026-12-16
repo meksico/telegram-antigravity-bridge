@@ -12,10 +12,24 @@ import {
   DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
   OUTBOUND_MAX_FILES_CEILING,
 } from './outbound.mjs';
+import {
+  DEFAULT_CLOUD_DOWNLOAD_TIMEOUT_MS,
+  DEFAULT_CLOUD_UPLOAD_TIMEOUT_MS,
+  DEFAULT_LOCAL_DOWNLOAD_TIMEOUT_MS,
+  DEFAULT_LOCAL_UPLOAD_TIMEOUT_MS,
+  DEFAULT_TELEGRAM_API_BASE,
+  TELEGRAM_CLOUD_MAX_DOWNLOAD_BYTES,
+  TELEGRAM_CLOUD_MAX_UPLOAD_BYTES,
+  TELEGRAM_LOCAL_DEFAULT_DOWNLOAD_BYTES,
+  TELEGRAM_LOCAL_DEFAULT_VOICE_BYTES,
+  TELEGRAM_LOCAL_MAX_DOWNLOAD_BYTES,
+  TELEGRAM_LOCAL_MAX_UPLOAD_BYTES,
+  validateTelegramApiBase,
+} from './telegram.mjs';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.7.0';
+export const APP_VERSION = '2.8.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -133,6 +147,92 @@ export function loadConfig(overrides = {}) {
   const allowedUserIds = allowedUserIdsRaw
     ? allowedUserIdsRaw.split(',').map((s) => s.trim()).filter(Boolean)
     : [];
+
+  const rawTelegramCfg = {
+    apiBase: DEFAULT_TELEGRAM_API_BASE,
+    localMode: false,
+    localFileRoots: [],
+    ...(defaultCfg.telegram ?? {}),
+    ...(localCfg.telegram ?? {}),
+    ...(overrides.telegram ?? {}),
+  };
+
+  const envApiBase = getEnv('TELEGRAM_API_BASE').trim();
+  const rawApiBase = envApiBase || String(rawTelegramCfg.apiBase ?? DEFAULT_TELEGRAM_API_BASE).trim();
+  const apiBaseValidation = validateTelegramApiBase(rawApiBase);
+  if (!apiBaseValidation.ok) {
+    const err = new Error(apiBaseValidation.message);
+    err.code = apiBaseValidation.reason;
+    throw err;
+  }
+
+  const isCustomApiBase = apiBaseValidation.isCustomApiBase;
+  const envLocalMode = getEnv('TELEGRAM_API_LOCAL_MODE').trim().toLowerCase();
+  let localMode = rawTelegramCfg.localMode === true;
+  if (envLocalMode === 'true' || envLocalMode === '1') localMode = true;
+  else if (envLocalMode === 'false' || envLocalMode === '0') localMode = false;
+  if (!isCustomApiBase) localMode = false;
+
+  const envLocalRoots = getEnv('TELEGRAM_API_LOCAL_FILE_ROOTS').trim();
+  const localFileRoots = envLocalRoots
+    ? envLocalRoots.split(',').map((s) => s.trim()).filter(Boolean)
+    : Array.isArray(rawTelegramCfg.localFileRoots)
+      ? rawTelegramCfg.localFileRoots.map((s) => String(s ?? '').trim()).filter(Boolean)
+      : [];
+
+  const hasExplicitDownloadTimeout =
+    Boolean(getEnv('TGSYNC_DOWNLOAD_TIMEOUT_MS').trim()) ||
+    overrides.telegram?.downloadTimeoutMs != null ||
+    localCfg.telegram?.downloadTimeoutMs != null;
+  const defaultDownloadTimeoutMs = isCustomApiBase
+    ? DEFAULT_LOCAL_DOWNLOAD_TIMEOUT_MS
+    : DEFAULT_CLOUD_DOWNLOAD_TIMEOUT_MS;
+  const parsedDownloadTimeout = Number.parseInt(
+    getEnv('TGSYNC_DOWNLOAD_TIMEOUT_MS') ||
+      String(hasExplicitDownloadTimeout ? rawTelegramCfg.downloadTimeoutMs : defaultDownloadTimeoutMs),
+    10
+  );
+  const downloadTimeoutMs =
+    Number.isInteger(parsedDownloadTimeout) && parsedDownloadTimeout >= 1000
+      ? Math.min(3_600_000, parsedDownloadTimeout)
+      : defaultDownloadTimeoutMs;
+
+  const hasExplicitUploadTimeout =
+    Boolean(getEnv('TGSYNC_UPLOAD_TIMEOUT_MS').trim()) ||
+    overrides.telegram?.uploadTimeoutMs != null ||
+    localCfg.telegram?.uploadTimeoutMs != null;
+  const defaultUploadTimeoutMs = isCustomApiBase
+    ? DEFAULT_LOCAL_UPLOAD_TIMEOUT_MS
+    : DEFAULT_CLOUD_UPLOAD_TIMEOUT_MS;
+  const parsedUploadTimeout = Number.parseInt(
+    getEnv('TGSYNC_UPLOAD_TIMEOUT_MS') ||
+      String(hasExplicitUploadTimeout ? rawTelegramCfg.uploadTimeoutMs : defaultUploadTimeoutMs),
+    10
+  );
+  const uploadTimeoutMs =
+    Number.isInteger(parsedUploadTimeout) && parsedUploadTimeout >= 1000
+      ? Math.min(3_600_000, parsedUploadTimeout)
+      : defaultUploadTimeoutMs;
+
+  const maxDownloadCeiling = isCustomApiBase
+    ? TELEGRAM_LOCAL_MAX_DOWNLOAD_BYTES
+    : TELEGRAM_CLOUD_MAX_DOWNLOAD_BYTES;
+  const maxUploadCeiling = isCustomApiBase
+    ? TELEGRAM_LOCAL_MAX_UPLOAD_BYTES
+    : TELEGRAM_CLOUD_MAX_UPLOAD_BYTES;
+
+  const telegram = {
+    apiBase: apiBaseValidation.apiBase,
+    isCloud: apiBaseValidation.isCloud,
+    isCustomApiBase,
+    isLoopback: apiBaseValidation.isLoopback,
+    localMode,
+    localFileRoots,
+    downloadTimeoutMs,
+    uploadTimeoutMs,
+    maxDownloadBytes: maxDownloadCeiling,
+    maxUploadBytes: maxUploadCeiling,
+  };
 
   const envTimeout = Number.parseInt(getEnv('TGSYNC_TIMEOUT_SECONDS'), 10);
   const timeoutSeconds = Number.isFinite(envTimeout) && envTimeout > 0
@@ -313,13 +413,21 @@ export function loadConfig(overrides = {}) {
   if (envVoiceSttCmd) voice.sttCommand = envVoiceSttCmd;
   else voice.sttCommand = String(voice.sttCommand ?? '').trim();
 
+  const defaultVoiceMaxBytes = isCustomApiBase
+    ? TELEGRAM_LOCAL_DEFAULT_VOICE_BYTES
+    : TELEGRAM_CLOUD_MAX_DOWNLOAD_BYTES;
+  const hasExplicitVoiceMaxBytes =
+    Boolean(getEnv('TGSYNC_VOICE_MAX_BYTES').trim()) ||
+    overrides.voice?.maxBytes != null ||
+    localCfg.voice?.maxBytes != null;
   const parsedVoiceMaxBytes = Number.parseInt(
-    getEnv('TGSYNC_VOICE_MAX_BYTES') || String(voice.maxBytes ?? 20 * 1024 * 1024),
+    getEnv('TGSYNC_VOICE_MAX_BYTES') ||
+      String(hasExplicitVoiceMaxBytes ? (voice.maxBytes ?? defaultVoiceMaxBytes) : defaultVoiceMaxBytes),
     10
   );
   voice.maxBytes = Number.isInteger(parsedVoiceMaxBytes) && parsedVoiceMaxBytes > 0
-    ? Math.min(20 * 1024 * 1024, parsedVoiceMaxBytes)
-    : 20 * 1024 * 1024;
+    ? Math.min(maxDownloadCeiling, parsedVoiceMaxBytes)
+    : defaultVoiceMaxBytes;
 
   const parsedVoiceMaxDuration = Number.parseInt(
     getEnv('TGSYNC_VOICE_MAX_DURATION_SECONDS') || String(voice.maxDurationSeconds ?? 600),
@@ -351,13 +459,21 @@ export function loadConfig(overrides = {}) {
   else if (envVideoEnabled === 'true' || envVideoEnabled === '1') video.enabled = true;
   else video.enabled = video.enabled !== false;
 
+  const defaultVideoMaxBytes = isCustomApiBase
+    ? TELEGRAM_LOCAL_DEFAULT_DOWNLOAD_BYTES
+    : TELEGRAM_CLOUD_MAX_DOWNLOAD_BYTES;
+  const hasExplicitVideoMaxBytes =
+    Boolean(getEnv('TGSYNC_VIDEO_MAX_BYTES').trim()) ||
+    overrides.video?.maxBytes != null ||
+    localCfg.video?.maxBytes != null;
   const parsedVideoMaxBytes = Number.parseInt(
-    getEnv('TGSYNC_VIDEO_MAX_BYTES') || String(video.maxBytes ?? 20 * 1024 * 1024),
+    getEnv('TGSYNC_VIDEO_MAX_BYTES') ||
+      String(hasExplicitVideoMaxBytes ? (video.maxBytes ?? defaultVideoMaxBytes) : defaultVideoMaxBytes),
     10
   );
   video.maxBytes = Number.isInteger(parsedVideoMaxBytes) && parsedVideoMaxBytes > 0
-    ? Math.min(20 * 1024 * 1024, parsedVideoMaxBytes)
-    : 20 * 1024 * 1024;
+    ? Math.min(maxDownloadCeiling, parsedVideoMaxBytes)
+    : defaultVideoMaxBytes;
 
   const parsedVideoMaxDuration = Number.parseInt(
     getEnv('TGSYNC_VIDEO_MAX_DURATION_SECONDS') || String(video.maxDurationSeconds ?? 300),
@@ -382,13 +498,21 @@ export function loadConfig(overrides = {}) {
   else if (envDocumentEnabled === 'true' || envDocumentEnabled === '1') document.enabled = true;
   else document.enabled = document.enabled !== false;
 
+  const defaultDocMaxBytes = isCustomApiBase
+    ? TELEGRAM_LOCAL_DEFAULT_DOWNLOAD_BYTES
+    : DEFAULT_DOCUMENT_MAX_BYTES;
+  const hasExplicitDocMaxBytes =
+    Boolean(getEnv('TGSYNC_DOCUMENT_MAX_BYTES').trim()) ||
+    overrides.document?.maxBytes != null ||
+    localCfg.document?.maxBytes != null;
   const parsedDocMaxBytes = Number.parseInt(
-    getEnv('TGSYNC_DOCUMENT_MAX_BYTES') || String(document.maxBytes ?? DEFAULT_DOCUMENT_MAX_BYTES),
+    getEnv('TGSYNC_DOCUMENT_MAX_BYTES') ||
+      String(hasExplicitDocMaxBytes ? (document.maxBytes ?? defaultDocMaxBytes) : defaultDocMaxBytes),
     10
   );
   document.maxBytes = Number.isInteger(parsedDocMaxBytes) && parsedDocMaxBytes > 0
-    ? Math.min(DEFAULT_DOCUMENT_MAX_BYTES, parsedDocMaxBytes)
-    : DEFAULT_DOCUMENT_MAX_BYTES;
+    ? Math.min(maxDownloadCeiling, parsedDocMaxBytes)
+    : defaultDocMaxBytes;
 
   const envDocAllowed = getEnv('TGSYNC_DOCUMENT_ALLOWED_EXTENSIONS').trim();
   document.allowedExtensions = envDocAllowed
@@ -418,13 +542,25 @@ export function loadConfig(overrides = {}) {
   else if (envOutboundEnabled === 'true' || envOutboundEnabled === '1') outbound.enabled = true;
   else outbound.enabled = outbound.enabled !== false;
 
+  const defaultOutboundMaxBytes = isCustomApiBase
+    ? TELEGRAM_LOCAL_MAX_UPLOAD_BYTES
+    : DEFAULT_OUTBOUND_MAX_BYTES;
+  const hasExplicitOutboundMaxBytes =
+    Boolean(getEnv('TGSYNC_OUTBOUND_MAX_BYTES').trim()) ||
+    overrides.outbound?.maxBytes != null ||
+    localCfg.outbound?.maxBytes != null;
   const parsedOutboundMaxBytes = Number.parseInt(
-    getEnv('TGSYNC_OUTBOUND_MAX_BYTES') || String(outbound.maxBytes ?? DEFAULT_OUTBOUND_MAX_BYTES),
+    getEnv('TGSYNC_OUTBOUND_MAX_BYTES') ||
+      String(
+        hasExplicitOutboundMaxBytes
+          ? (outbound.maxBytes ?? defaultOutboundMaxBytes)
+          : defaultOutboundMaxBytes
+      ),
     10
   );
   outbound.maxBytes = Number.isInteger(parsedOutboundMaxBytes) && parsedOutboundMaxBytes > 0
-    ? Math.min(DEFAULT_OUTBOUND_MAX_BYTES, parsedOutboundMaxBytes)
-    : DEFAULT_OUTBOUND_MAX_BYTES;
+    ? Math.min(maxUploadCeiling, parsedOutboundMaxBytes)
+    : defaultOutboundMaxBytes;
 
   const parsedOutboundMaxFiles = Number.parseInt(
     getEnv('TGSYNC_OUTBOUND_MAX_FILES_PER_TURN') ||
@@ -442,6 +578,7 @@ export function loadConfig(overrides = {}) {
     botToken,
     chatId,
     allowedUserIds,
+    telegram,
     timeoutSeconds,
     hookTimeoutSeconds,
     onTimeout,

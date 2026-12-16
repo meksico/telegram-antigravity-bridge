@@ -10,6 +10,7 @@ import {
   resolveCanonical,
 } from './policy.mjs';
 import {
+  TELEGRAM_LOCAL_MAX_UPLOAD_BYTES,
   TELEGRAM_MAX_PHOTO_BYTES,
   TELEGRAM_MAX_UPLOAD_BYTES,
   escapeHtml,
@@ -386,11 +387,17 @@ export function validateOutboundFile(
     };
   }
 
+  const isCustomApi = Boolean(config?.telegram?.isCustomApiBase);
+  const uploadCeiling = isCustomApi
+    ? TELEGRAM_LOCAL_MAX_UPLOAD_BYTES
+    : DEFAULT_OUTBOUND_MAX_BYTES;
+  const defaultCap = isCustomApi ? TELEGRAM_LOCAL_MAX_UPLOAD_BYTES : DEFAULT_OUTBOUND_MAX_BYTES;
+
   const parsedMax = Number(effectiveOutbound.maxBytes);
   const maxBytes =
     Number.isFinite(parsedMax) && parsedMax > 0
-      ? Math.min(DEFAULT_OUTBOUND_MAX_BYTES, Math.floor(parsedMax))
-      : DEFAULT_OUTBOUND_MAX_BYTES;
+      ? Math.min(uploadCeiling, Math.floor(parsedMax))
+      : defaultCap;
 
   if (stat.size > maxBytes) {
     return {
@@ -410,6 +417,7 @@ export function validateOutboundFile(
     canonicalPath,
     fileName,
     sizeBytes: stat.size,
+    maxBytes,
     mimeType: detectOutboundMimeType(canonicalPath),
   };
 }
@@ -768,6 +776,7 @@ export async function sendValidatedOutboundFile({
     caption: captionHtml,
     parseMode: 'HTML',
     disableNotification,
+    ...(selection.method === 'sendPhoto' ? {} : { maxBytes: validation.maxBytes }),
   };
 
   let methodToUse = selection.method;

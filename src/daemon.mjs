@@ -17,7 +17,7 @@ import {
   resolveProjectForTelegramMessage,
   writeDaemonPid,
 } from './runtime.mjs';
-import { createTelegramClient, escapeHtml } from './telegram.mjs';
+import { createTelegramClientFromConfig, escapeHtml } from './telegram.mjs';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -182,7 +182,7 @@ export async function runDaemon(
     throw new Error('TELEGRAM_BOT_TOKEN is missing. Run `npm run setup` first.');
   }
 
-  const tgClient = providedClient ?? createTelegramClient(config.botToken);
+  const tgClient = providedClient ?? createTelegramClientFromConfig(config);
   const stateDir = config.stateDir;
   ensureStateDirs(stateDir);
 

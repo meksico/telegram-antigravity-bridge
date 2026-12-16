@@ -1,12 +1,233 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { pathToFileURL } from 'node:url';
 import { escapeHtml, formatRichTelegramChunks } from './markdown.mjs';
 
 export { escapeHtml };
 
-export const TELEGRAM_MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // Telegram Bot API 50 MiB upload cap
+export const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
+export const TELEGRAM_CLOUD_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024; // Cloud Telegram Bot API 20 MiB download cap
+export const TELEGRAM_CLOUD_MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // Cloud Telegram Bot API 50 MiB upload cap
+export const TELEGRAM_LOCAL_DEFAULT_DOWNLOAD_BYTES = 2000 * 1024 * 1024; // Local Bot API Server 2000 MiB default inbound cap
+export const TELEGRAM_LOCAL_DEFAULT_VOICE_BYTES = 500 * 1024 * 1024; // Local Bot API Server 500 MiB default voice cap
+export const TELEGRAM_LOCAL_MAX_DOWNLOAD_BYTES = 4000 * 1024 * 1024; // Local Bot API Server 4000 MiB inbound ceiling (Premium)
+export const TELEGRAM_LOCAL_MAX_UPLOAD_BYTES = 2000 * 1024 * 1024; // Local Bot API Server 2000 MiB upload cap
+export const TELEGRAM_MAX_UPLOAD_BYTES = TELEGRAM_CLOUD_MAX_UPLOAD_BYTES; // Backward-compatible alias
 export const TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024; // Telegram Bot API 10 MiB sendPhoto cap
 export const TELEGRAM_MAX_CAPTION_CHARS = 1024;
+export const DEFAULT_CLOUD_DOWNLOAD_TIMEOUT_MS = 20_000;
+export const DEFAULT_LOCAL_DOWNLOAD_TIMEOUT_MS = 300_000;
+export const DEFAULT_CLOUD_UPLOAD_TIMEOUT_MS = 60_000;
+export const DEFAULT_LOCAL_UPLOAD_TIMEOUT_MS = 300_000;
+
+const LOCAL_FILE_SENSITIVE_PATTERNS = [
+  /(?:^|\/)\.env(?:\.(?!example$|sample$|template$)[^/]+)?$/i,
+  /\.(?:pem|key|p12|pfx|keystore)$/i,
+  /(?:^|\/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/i,
+  /(?:^|\/)(?:\.npmrc|\.pypirc|\.netrc|credentials\.json|service-account[^/]*\.json)$/i,
+  /(?:^|\/)\.git\/config$/i,
+  /(?:^|\/)hooks\.json$/i,
+  /(?:^|\/)\.ssh(?:\/|$)/i,
+  /(?:^|\/)\.aws(?:\/|$)/i,
+  /(?:^|\/)\.gemini\/antigravity-cli\/(?:settings\.json|antigravity-oauth-token)$/i,
+  /(?:^|\/)\.gemini\/config\/config\.json$/i,
+  /(?:^|\/)config\.local\.json$/i,
+];
+
+export function isLoopbackHostname(hostname = '') {
+  const host = String(hostname ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1') {
+    return true;
+  }
+  return /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+/**
+ * Validates and normalizes `TELEGRAM_API_BASE` fail-closed (`REQ-ACP-015`).
+ * Permits cloud `https://api.telegram.org`, loopback `http://`/`https://`
+ * (`127.0.0.1`, `localhost`, `::1`), and non-loopback `https://` only.
+ */
+export function validateTelegramApiBase(rawBase = '') {
+  const trimmed = String(rawBase ?? '').trim();
+  if (!trimmed) {
+    return {
+      ok: true,
+      apiBase: DEFAULT_TELEGRAM_API_BASE,
+      isCloud: true,
+      isCustomApiBase: false,
+      isLoopback: false,
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      reason: 'invalid_url',
+      message: `Invalid TELEGRAM_API_BASE URL: "${trimmed}"`,
+    };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      reason: 'unsupported_protocol',
+      message: `Unsupported TELEGRAM_API_BASE protocol "${parsed.protocol}" (only http:// on loopback or https:// is allowed).`,
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      reason: 'embedded_credentials',
+      message: 'TELEGRAM_API_BASE must not contain embedded URL credentials.',
+    };
+  }
+
+  if (parsed.search || parsed.hash) {
+    return {
+      ok: false,
+      reason: 'unexpected_query_or_hash',
+      message: 'TELEGRAM_API_BASE must not contain query parameters or URL fragments.',
+    };
+  }
+
+  const loopback = isLoopbackHostname(parsed.hostname);
+  if (parsed.protocol === 'http:' && !loopback) {
+    return {
+      ok: false,
+      reason: 'insecure_non_loopback_http',
+      message:
+        `Refusing plaintext http:// TELEGRAM_API_BASE for non-loopback host "${parsed.hostname}". ` +
+        'Use loopback (http://127.0.0.1:8081) or https:// to protect your bot token.',
+    };
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const normalized = `${parsed.origin}${cleanPath === '/' ? '' : cleanPath}`;
+  const isCloud = normalized.toLowerCase() === DEFAULT_TELEGRAM_API_BASE;
+
+  return {
+    ok: true,
+    apiBase: isCloud ? DEFAULT_TELEGRAM_API_BASE : normalized,
+    isCloud,
+    isCustomApiBase: !isCloud,
+    isLoopback: loopback,
+  };
+}
+
+function resolveCanonicalPath(targetPath) {
+  const abs = path.resolve(String(targetPath ?? ''));
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function isPathWithinRoot(canonicalTarget, canonicalRoot) {
+  const rel = path.relative(canonicalRoot, canonicalTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Fail-closed validator for absolute local paths returned by `telegram-bot-api --local` (`REQ-ACP-015`).
+ * Blocks sensitive files, TgSync secret/state files, non-regular files, and paths outside
+ * configured `localFileRoots` (when specified).
+ */
+export function validateLocalTelegramFilePath(filePath, { localFileRoots = [], rootDir = '' } = {}) {
+  const raw = String(filePath ?? '').trim();
+  if (!raw || !path.isAbsolute(raw)) {
+    return {
+      ok: false,
+      reason: 'not_absolute',
+      message: 'Local Telegram file path must be an absolute path.',
+    };
+  }
+
+  if (!fs.existsSync(raw)) {
+    return {
+      ok: false,
+      reason: 'not_found',
+      message: `Local Telegram file not found: ${raw}`,
+    };
+  }
+
+  const canonical = resolveCanonicalPath(raw);
+  const normalizedPosix = canonical.replace(/\\/g, '/');
+
+  if (rootDir) {
+    const canonicalRoot = resolveCanonicalPath(rootDir);
+    const protectedTargets = [
+      path.join(canonicalRoot, '.env'),
+      path.join(canonicalRoot, '.state'),
+      path.join(canonicalRoot, 'config.local.json'),
+    ];
+    for (const protectedPath of protectedTargets) {
+      if (isPathWithinRoot(canonical, resolveCanonicalPath(protectedPath))) {
+        return {
+          ok: false,
+          reason: 'protected_tgsync_secret',
+          message: `Blocked reading protected TgSync file via local Telegram file_path (${path.basename(canonical)}).`,
+        };
+      }
+    }
+  }
+
+  for (const re of LOCAL_FILE_SENSITIVE_PATTERNS) {
+    if (re.test(normalizedPosix) || re.test(raw.replace(/\\/g, '/'))) {
+      return {
+        ok: false,
+        reason: 'sensitive_file',
+        message: `Blocked reading sensitive local file via Telegram file_path (${path.basename(canonical)}).`,
+      };
+    }
+  }
+
+  const roots = Array.isArray(localFileRoots)
+    ? localFileRoots.map((r) => String(r ?? '').trim()).filter(Boolean)
+    : [];
+  if (roots.length > 0) {
+    const insideAllowed = roots.some((root) => isPathWithinRoot(canonical, resolveCanonicalPath(root)));
+    if (!insideAllowed) {
+      return {
+        ok: false,
+        reason: 'outside_local_roots',
+        message: `Blocked local Telegram file outside configured TELEGRAM_API_LOCAL_FILE_ROOTS (${canonical}).`,
+      };
+    }
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(canonical);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: 'stat_error',
+      message: `Cannot inspect local Telegram file: ${err?.message || err}`,
+    };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      reason: 'not_a_file',
+      message: `Local Telegram file_path is not a regular file: ${canonical}`,
+    };
+  }
+
+  return {
+    ok: true,
+    canonicalPath: canonical,
+    sizeBytes: stat.size,
+  };
+}
 
 function truncateText(str, maxChars) {
   const text = String(str ?? '');
@@ -442,13 +663,74 @@ export function formatVoiceTranscriptHtml({
   return `🎙️ <b>Transcript</b>${tag}${metaSuffix}\n<i>${escapeHtml(body)}</i>`;
 }
 
-export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, apiBase = 'https://api.telegram.org' } = {}) {
+function isLocalUriFallbackError(err) {
+  if (!err || err.statusCode !== 400) return false;
+  const msg = String(err.message || '');
+  return /failed to get HTTP URL content|wrong file identifier|wrong remote file identifier|file not found|can't open|no such file|invalid file/i.test(
+    msg
+  );
+}
+
+export function createTelegramClient(
+  botToken,
+  {
+    fetchImpl = globalThis.fetch,
+    apiBase = DEFAULT_TELEGRAM_API_BASE,
+    localMode = false,
+    localFileRoots = [],
+    maxUploadBytes = null,
+    downloadTimeoutMs = null,
+    uploadTimeoutMs = null,
+    rootDir = '',
+  } = {}
+) {
   if (!botToken) {
     throw new Error('TELEGRAM_BOT_TOKEN is missing');
   }
 
+  const baseCheck = validateTelegramApiBase(apiBase);
+  if (!baseCheck.ok) {
+    const err = new Error(baseCheck.message);
+    err.code = baseCheck.reason;
+    throw err;
+  }
+
+  const resolvedApiBase = baseCheck.apiBase;
+  const isCloud = baseCheck.isCloud;
+  const isCustomApiBase = baseCheck.isCustomApiBase;
+  const isLoopback = baseCheck.isLoopback;
+  const useLocalMode = Boolean(localMode) && isCustomApiBase;
+  const normalizedLocalRoots = Array.isArray(localFileRoots)
+    ? localFileRoots.map((r) => String(r ?? '').trim()).filter(Boolean)
+    : [];
+
+  const uploadCeiling = isCustomApiBase
+    ? TELEGRAM_LOCAL_MAX_UPLOAD_BYTES
+    : TELEGRAM_CLOUD_MAX_UPLOAD_BYTES;
+  const parsedMaxUpload = Number(maxUploadBytes);
+  const clientMaxUploadBytes =
+    Number.isFinite(parsedMaxUpload) && parsedMaxUpload > 0
+      ? Math.min(uploadCeiling, Math.floor(parsedMaxUpload))
+      : uploadCeiling;
+
+  const parsedDownloadTimeout = Number(downloadTimeoutMs);
+  const defaultDownloadTimeoutMs =
+    Number.isFinite(parsedDownloadTimeout) && parsedDownloadTimeout > 0
+      ? Math.floor(parsedDownloadTimeout)
+      : isCustomApiBase
+        ? DEFAULT_LOCAL_DOWNLOAD_TIMEOUT_MS
+        : DEFAULT_CLOUD_DOWNLOAD_TIMEOUT_MS;
+
+  const parsedUploadTimeout = Number(uploadTimeoutMs);
+  const defaultUploadTimeoutMs =
+    Number.isFinite(parsedUploadTimeout) && parsedUploadTimeout > 0
+      ? Math.floor(parsedUploadTimeout)
+      : isCustomApiBase
+        ? DEFAULT_LOCAL_UPLOAD_TIMEOUT_MS
+        : DEFAULT_CLOUD_UPLOAD_TIMEOUT_MS;
+
   async function callApi(method, body = {}, timeoutMs = 10_000, attempt = 0) {
-    const url = `${apiBase}/bot${botToken}/${method}`;
+    const url = `${resolvedApiBase}/bot${botToken}/${method}`;
     const res = await fetchImpl(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -479,25 +761,34 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
     return payload.result;
   }
 
-  function resolveUploadBuffer({ filePath, buffer, fileName, maxBytes = TELEGRAM_MAX_UPLOAD_BYTES }) {
-    let fileBuffer;
+  function resolveUploadSource({ filePath, buffer, fileName, maxBytes = clientMaxUploadBytes }) {
+    let sizeBytes = 0;
+    let fileBuffer = null;
+    let canonicalPath = '';
+
     if (buffer != null) {
       fileBuffer = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+      sizeBytes = fileBuffer.length;
     } else if (filePath) {
-      fileBuffer = fs.readFileSync(filePath);
+      canonicalPath = resolveCanonicalPath(filePath);
+      const stat = fs.statSync(canonicalPath);
+      if (!stat.isFile()) {
+        throw new Error(`Upload path is not a regular file: ${filePath}`);
+      }
+      sizeBytes = stat.size;
     } else {
       throw new Error('Missing filePath or buffer for Telegram upload');
     }
 
-    if (fileBuffer.length === 0) {
+    if (sizeBytes === 0) {
       const err = new Error('Cannot upload empty file (0 bytes) to Telegram');
       err.code = 'EMPTY_FILE';
       throw err;
     }
 
-    const effectiveMax = Math.min(TELEGRAM_MAX_UPLOAD_BYTES, Number(maxBytes) || TELEGRAM_MAX_UPLOAD_BYTES);
-    if (fileBuffer.length > effectiveMax) {
-      const mbActual = (fileBuffer.length / (1024 * 1024)).toFixed(1);
+    const effectiveMax = Math.min(clientMaxUploadBytes, Number(maxBytes) || clientMaxUploadBytes);
+    if (sizeBytes > effectiveMax) {
+      const mbActual = (sizeBytes / (1024 * 1024)).toFixed(1);
       const mbLimit = (effectiveMax / (1024 * 1024)).toFixed(1);
       const err = new Error(
         `File exceeds Telegram upload limit (${mbActual} MiB > ${mbLimit} MiB)`
@@ -507,29 +798,41 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
     }
 
     const resolvedName = String(fileName || (filePath ? path.basename(filePath) : 'file')).trim() || 'file';
-    return { fileBuffer, fileName: resolvedName };
+    return { fileBuffer, canonicalPath, sizeBytes, fileName: resolvedName };
+  }
+
+  async function createUploadBlob({ fileBuffer, canonicalPath, mimeType }) {
+    const type = mimeType || 'application/octet-stream';
+    if (fileBuffer != null) {
+      return new Blob([fileBuffer], { type });
+    }
+    if (typeof fs.openAsBlob === 'function') {
+      return fs.openAsBlob(canonicalPath, { type });
+    }
+    return new Blob([fs.readFileSync(canonicalPath)], { type });
   }
 
   async function callMultipartApi(
     method,
     {
       fileField,
-      fileBuffer,
+      fileBuffer = null,
+      canonicalPath = '',
       fileName,
       mimeType = 'application/octet-stream',
       fields = {},
-      timeoutMs = 60_000,
+      timeoutMs = defaultUploadTimeoutMs,
     },
     attempt = 0
   ) {
-    const url = `${apiBase}/bot${botToken}/${method}`;
+    const url = `${resolvedApiBase}/bot${botToken}/${method}`;
     const form = new FormData();
     for (const [key, val] of Object.entries(fields)) {
       if (val !== undefined && val !== null) {
         form.append(key, String(val));
       }
     }
-    const blob = new Blob([fileBuffer], { type: mimeType || 'application/octet-stream' });
+    const blob = await createUploadBlob({ fileBuffer, canonicalPath, mimeType });
     form.append(fileField, blob, fileName || 'file');
 
     const res = await fetchImpl(url, {
@@ -550,7 +853,7 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
       await sleep(Math.max(0.2, retryAfterSec) * 1000);
       return callMultipartApi(
         method,
-        { fileField, fileBuffer, fileName, mimeType, fields, timeoutMs },
+        { fileField, fileBuffer, canonicalPath, fileName, mimeType, fields, timeoutMs },
         attempt + 1
       );
     }
@@ -563,6 +866,23 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
     }
 
     return payload.result;
+  }
+
+  async function callLocalUriMediaApi(method, { fileField, canonicalPath, fields = {}, timeoutMs }) {
+    const body = {
+      ...fields,
+      [fileField]: pathToFileURL(canonicalPath).href,
+    };
+    if (body.message_thread_id != null) {
+      body.message_thread_id = Number(body.message_thread_id);
+    }
+    if (body.disable_notification === 'true') {
+      body.disable_notification = true;
+    }
+    if (body.supports_streaming === 'true') {
+      body.supports_streaming = true;
+    }
+    return callApi(method, body, timeoutMs);
   }
 
   async function sendMultipartMedia(
@@ -579,16 +899,24 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
       parseMode = 'HTML',
       disableNotification = false,
       extraFields = {},
-      timeoutMs = 60_000,
-      maxBytes = TELEGRAM_MAX_UPLOAD_BYTES,
+      timeoutMs = null,
+      maxBytes = clientMaxUploadBytes,
     } = {}
   ) {
-    const { fileBuffer, fileName: resolvedFileName } = resolveUploadBuffer({
+    const {
+      fileBuffer,
+      canonicalPath,
+      fileName: resolvedFileName,
+    } = resolveUploadSource({
       filePath,
       buffer,
       fileName,
       maxBytes,
     });
+    const effectiveTimeout =
+      Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+        ? Math.max(Number(timeoutMs), defaultUploadTimeoutMs)
+        : defaultUploadTimeoutMs;
     const captionText = String(caption ?? '').trim();
     const baseFields = {
       chat_id: String(chatId),
@@ -606,15 +934,36 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
         : {}),
     };
 
-    try {
-      return await callMultipartApi(method, {
+    const dispatch = async (activeFields) => {
+      if (useLocalMode && canonicalPath && fileBuffer == null) {
+        try {
+          return await callLocalUriMediaApi(method, {
+            fileField,
+            canonicalPath,
+            fields: activeFields,
+            timeoutMs: effectiveTimeout,
+          });
+        } catch (err) {
+          if (!isLocalUriFallbackError(err)) {
+            throw err;
+          }
+          // Local Bot API Server could not read host path (e.g. isolated container) -> stream via multipart
+        }
+      }
+
+      return callMultipartApi(method, {
         fileField,
         fileBuffer,
+        canonicalPath,
         fileName: resolvedFileName,
         mimeType,
-        fields,
-        timeoutMs,
+        fields: activeFields,
+        timeoutMs: effectiveTimeout,
       });
+    };
+
+    try {
+      return await dispatch(fields);
     } catch (err) {
       if (
         captionText &&
@@ -622,16 +971,9 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
         err?.statusCode === 400 &&
         /can't parse entities/i.test(err.message)
       ) {
-        return callMultipartApi(method, {
-          fileField,
-          fileBuffer,
-          fileName: resolvedFileName,
-          mimeType,
-          fields: {
-            ...baseFields,
-            caption: truncateText(stripHtmlTags(captionText), TELEGRAM_MAX_CAPTION_CHARS),
-          },
-          timeoutMs,
+        return dispatch({
+          ...baseFields,
+          caption: truncateText(stripHtmlTags(captionText), TELEGRAM_MAX_CAPTION_CHARS),
         });
       }
       throw err;
@@ -639,8 +981,28 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
   }
 
   return {
+    meta: {
+      apiBase: resolvedApiBase,
+      isCloud,
+      isCustomApiBase,
+      isLoopback,
+      localMode: useLocalMode,
+      localFileRoots: normalizedLocalRoots,
+      maxUploadBytes: clientMaxUploadBytes,
+      downloadTimeoutMs: defaultDownloadTimeoutMs,
+      uploadTimeoutMs: defaultUploadTimeoutMs,
+    },
+
     getMe() {
       return callApi('getMe', {}, 8_000);
+    },
+
+    logOut() {
+      return callApi('logOut', {}, 15_000);
+    },
+
+    close() {
+      return callApi('close', {}, 15_000);
     },
 
     getChat({ chatId }) {
@@ -742,8 +1104,8 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
       caption = '',
       parseMode = 'HTML',
       disableNotification = false,
-      timeoutMs = 60_000,
-      maxBytes = TELEGRAM_MAX_UPLOAD_BYTES,
+      timeoutMs = null,
+      maxBytes = clientMaxUploadBytes,
     }) {
       return sendMultipartMedia('sendDocument', 'document', {
         chatId,
@@ -770,7 +1132,7 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
       caption = '',
       parseMode = 'HTML',
       disableNotification = false,
-      timeoutMs = 60_000,
+      timeoutMs = null,
       maxBytes = TELEGRAM_MAX_PHOTO_BYTES,
     }) {
       return sendMultipartMedia('sendPhoto', 'photo', {
@@ -800,7 +1162,7 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
       supportsStreaming = true,
       disableNotification = false,
       timeoutMs = 120_000,
-      maxBytes = TELEGRAM_MAX_UPLOAD_BYTES,
+      maxBytes = clientMaxUploadBytes,
     }) {
       return sendMultipartMedia('sendVideo', 'video', {
         chatId,
@@ -831,7 +1193,7 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
       performer = '',
       disableNotification = false,
       timeoutMs = 90_000,
-      maxBytes = TELEGRAM_MAX_UPLOAD_BYTES,
+      maxBytes = clientMaxUploadBytes,
     }) {
       const extraFields = {};
       if (title) extraFields.title = String(title);
@@ -853,16 +1215,170 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
     },
 
     getFile({ fileId }) {
-      return callApi('getFile', { file_id: fileId }, 10_000);
+      const timeoutMs = isCustomApiBase ? Math.max(30_000, defaultDownloadTimeoutMs) : 10_000;
+      return callApi('getFile', { file_id: fileId }, timeoutMs);
     },
 
-    async downloadFileBuffer({ filePath }) {
-      const url = `${apiBase}/file/bot${botToken}/${filePath}`;
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(20_000) });
+    async downloadFileToPath({
+      filePath,
+      destPath,
+      maxBytes = null,
+      timeoutMs = defaultDownloadTimeoutMs,
+    }) {
+      const rawPath = String(filePath ?? '').trim();
+      if (!rawPath) {
+        throw new Error('Telegram filePath is empty');
+      }
+      if (!destPath) {
+        throw new Error('Destination path is required for downloadFileToPath');
+      }
+
+      const cap = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : 0;
+
+      // Local Bot API Server `--local` mode returns an absolute path on disk
+      if ((useLocalMode || isCustomApiBase) && path.isAbsolute(rawPath)) {
+        const check = validateLocalTelegramFilePath(rawPath, {
+          localFileRoots: normalizedLocalRoots,
+          rootDir,
+        });
+        if (!check.ok) {
+          const err = new Error(check.message);
+          err.code = 'LOCAL_FILE_BLOCKED';
+          err.reason = check.reason;
+          throw err;
+        }
+        if (cap > 0 && check.sizeBytes > cap) {
+          const err = new Error(
+            `File exceeds download limit (${(check.sizeBytes / (1024 * 1024)).toFixed(1)} MiB > ${(cap / (1024 * 1024)).toFixed(1)} MiB)`
+          );
+          err.code = 'FILE_TOO_LARGE';
+          err.bytes = check.sizeBytes;
+          throw err;
+        }
+
+        await pipeline(
+          fs.createReadStream(check.canonicalPath),
+          fs.createWriteStream(destPath, { mode: 0o600 })
+        );
+        return { filePath: destPath, bytes: check.sizeBytes, via: 'local_copy' };
+      }
+
+      const cleanRel = rawPath.replace(/^\/+/, '');
+      const url = `${resolvedApiBase}/file/bot${botToken}/${cleanRel}`;
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
       if (!res.ok) {
         throw new Error(`Telegram file download failed (HTTP ${res.status})`);
       }
-      return Buffer.from(await res.arrayBuffer());
+
+      const contentLength = Number(res.headers?.get?.('content-length') ?? 0);
+      if (cap > 0 && Number.isFinite(contentLength) && contentLength > cap) {
+        try {
+          await res.body?.cancel?.();
+        } catch {
+          // Ignore stream cancel error
+        }
+        const err = new Error(
+          `File exceeds download limit (${(contentLength / (1024 * 1024)).toFixed(1)} MiB > ${(cap / (1024 * 1024)).toFixed(1)} MiB)`
+        );
+        err.code = 'FILE_TOO_LARGE';
+        err.bytes = contentLength;
+        throw err;
+      }
+
+      if (res.body && typeof res.body.getReader === 'function') {
+        let downloaded = 0;
+        const limiter = new Transform({
+          transform(chunk, _encoding, callback) {
+            downloaded += chunk.length;
+            if (cap > 0 && downloaded > cap) {
+              const err = new Error(
+                `File exceeds download limit (${(downloaded / (1024 * 1024)).toFixed(1)} MiB > ${(cap / (1024 * 1024)).toFixed(1)} MiB)`
+              );
+              err.code = 'FILE_TOO_LARGE';
+              err.bytes = downloaded;
+              callback(err);
+              return;
+            }
+            callback(null, chunk);
+          },
+        });
+
+        try {
+          await pipeline(
+            Readable.fromWeb(res.body),
+            limiter,
+            fs.createWriteStream(destPath, { mode: 0o600 })
+          );
+          return { filePath: destPath, bytes: downloaded, via: 'http_stream' };
+        } catch (err) {
+          try {
+            fs.rmSync(destPath, { force: true });
+          } catch {
+            // Ignore partial cleanup error
+          }
+          throw err;
+        }
+      }
+
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (cap > 0 && buf.length > cap) {
+        const err = new Error(
+          `File exceeds download limit (${(buf.length / (1024 * 1024)).toFixed(1)} MiB > ${(cap / (1024 * 1024)).toFixed(1)} MiB)`
+        );
+        err.code = 'FILE_TOO_LARGE';
+        err.bytes = buf.length;
+        throw err;
+      }
+      fs.writeFileSync(destPath, buf, { mode: 0o600 });
+      return { filePath: destPath, bytes: buf.length, via: 'http_buffer' };
+    },
+
+    async downloadFileBuffer({
+      filePath,
+      maxBytes = null,
+      timeoutMs = defaultDownloadTimeoutMs,
+    }) {
+      const rawPath = String(filePath ?? '').trim();
+      const cap = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : 0;
+
+      if ((useLocalMode || isCustomApiBase) && path.isAbsolute(rawPath)) {
+        const check = validateLocalTelegramFilePath(rawPath, {
+          localFileRoots: normalizedLocalRoots,
+          rootDir,
+        });
+        if (!check.ok) {
+          const err = new Error(check.message);
+          err.code = 'LOCAL_FILE_BLOCKED';
+          err.reason = check.reason;
+          throw err;
+        }
+        if (cap > 0 && check.sizeBytes > cap) {
+          const err = new Error(
+            `File exceeds download limit (${(check.sizeBytes / (1024 * 1024)).toFixed(1)} MiB > ${(cap / (1024 * 1024)).toFixed(1)} MiB)`
+          );
+          err.code = 'FILE_TOO_LARGE';
+          err.bytes = check.sizeBytes;
+          throw err;
+        }
+        return fs.promises.readFile(check.canonicalPath);
+      }
+
+      const cleanRel = rawPath.replace(/^\/+/, '');
+      const url = `${resolvedApiBase}/file/bot${botToken}/${cleanRel}`;
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) {
+        throw new Error(`Telegram file download failed (HTTP ${res.status})`);
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (cap > 0 && buf.length > cap) {
+        const err = new Error(
+          `File exceeds download limit (${(buf.length / (1024 * 1024)).toFixed(1)} MiB > ${(cap / (1024 * 1024)).toFixed(1)} MiB)`
+        );
+        err.code = 'FILE_TOO_LARGE';
+        err.bytes = buf.length;
+        throw err;
+      }
+      return buf;
     },
 
     answerCallbackQuery({ callbackQueryId, text, showAlert = false }) {
@@ -885,4 +1401,22 @@ export function createTelegramClient(botToken, { fetchImpl = globalThis.fetch, a
       }, (timeoutSeconds + 8) * 1000);
     },
   };
+}
+
+/**
+ * Constructs a Telegram Bot API client honoring `config.telegram` (`apiBase`, `localMode`,
+ * `localFileRoots`, timeouts, and active upload ceiling) (`REQ-ACP-015`).
+ */
+export function createTelegramClientFromConfig(config = {}, overrides = {}) {
+  const tg = config.telegram ?? {};
+  return createTelegramClient(overrides.botToken ?? config.botToken, {
+    fetchImpl: overrides.fetchImpl ?? globalThis.fetch,
+    apiBase: overrides.apiBase ?? tg.apiBase ?? DEFAULT_TELEGRAM_API_BASE,
+    localMode: overrides.localMode ?? Boolean(tg.localMode),
+    localFileRoots: overrides.localFileRoots ?? tg.localFileRoots ?? [],
+    maxUploadBytes: overrides.maxUploadBytes ?? tg.maxUploadBytes ?? config.outbound?.maxBytes ?? null,
+    downloadTimeoutMs: overrides.downloadTimeoutMs ?? tg.downloadTimeoutMs ?? null,
+    uploadTimeoutMs: overrides.uploadTimeoutMs ?? tg.uploadTimeoutMs ?? null,
+    rootDir: overrides.rootDir ?? config.rootDir ?? '',
+  });
 }

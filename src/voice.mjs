@@ -109,6 +109,7 @@ export function formatDurationCompact(seconds) {
 
 export function formatBytesCompact(bytes) {
   const n = Math.max(0, Number(bytes) || 0);
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
   return `${n} B`;
@@ -445,7 +446,8 @@ function buildSttInvocation({ voiceConfig = {}, inputPath, outputDir, detectedBi
  * (0o700/0o600) and guarantees zero audio files remain on disk after execution.
  */
 export async function transcribeWithLocalStt({
-  audioBuffer,
+  audioBuffer = null,
+  audioFilePath = '',
   mimeType = 'audio/ogg',
   fileName = '',
   voiceConfig = {},
@@ -458,10 +460,17 @@ export async function transcribeWithLocalStt({
   try {
     fs.chmodSync(tmpDir, 0o700);
     const ext = extensionForAudioMimeType(mimeType, fileName);
-    const inputPath = path.join(tmpDir, `voice${ext}`);
-    fs.writeFileSync(inputPath, Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer), {
-      mode: 0o600,
-    });
+    let inputPath = '';
+    if (audioFilePath && fs.existsSync(audioFilePath)) {
+      inputPath = audioFilePath;
+    } else if (audioBuffer != null) {
+      inputPath = path.join(tmpDir, `voice${ext}`);
+      fs.writeFileSync(inputPath, Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer), {
+        mode: 0o600,
+      });
+    } else {
+      throw new Error('Missing audioBuffer or audioFilePath for local STT');
+    }
 
     const resolvedBinary = detectedBinary || (!voiceConfig.sttCommand ? detectLocalWhisperBinary() : '');
     const { bin, args } = buildSttInvocation({
