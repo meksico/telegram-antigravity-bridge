@@ -1,4 +1,4 @@
-# TgSync (`v2.3.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# TgSync (`v2.4.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -12,7 +12,7 @@ Built on **Google Antigravity's native Agent Client Protocol (`agy acp`)** with 
 - **Interactive Next-Action Options (`ask_question`):** Multiple-choice questions and next-action options render as clickable Telegram inline keyboards (single-select instant submit, multi-select checkboxes + Submit, multi-question stepping, and free-text replies) feeding directly back into the **same active session**.
 - **True Multi-Turn Session Continuity:** Every chat or Forum Topic stays bound to a persistent ACP `sessionId` (`.state/acp_sessions.json`) that survives daemon restarts via `session/resume`.
 - **Signal Over Noise:** Full Markdown-to-Telegram HTML replies with balanced code-fence chunking, paired with a single updating **`⏳ Working…`** compact status line (automatically cleaned up when the reply arrives) — switchable anytime via `/verbose` (`compact` / `quiet` / `verbose`).
-- **Full Zero-SSH Session Control & Photos:** Switch workspaces (`/project`), resume past sessions (`/sessions`), switch models/modes/effort (`/model`, `/mode`, `/effort`), abort turns (`/cancel`), send photos directly to Antigravity, and install a reboot-safe `systemd --user` service (`npm run install-service`).
+- **Full Zero-SSH Session Control, Photos & Hybrid Voice Notes:** Switch workspaces (`/project`), resume past sessions (`/sessions`), switch models/modes/effort (`/model`, `/mode`, `/effort`), abort turns (`/cancel`), send photos or **voice notes / audio files** directly to Antigravity (zero-dependency native ACP audio with verbatim transcript echo by default, or optional local Whisper/STT CLI via `/voice` / `TGSYNC_VOICE_STT_COMMAND`), and install a reboot-safe `systemd --user` service (`npm run install-service`).
 
 ---
 
@@ -58,6 +58,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/autonomy` | Toggle 3-Zone Autonomy policy (`prompt` / `three-zone`) for this chat/topic |
 | `/effort` | Inline picker for thinking effort (`low` / `medium` / `high` / `xhigh`) |
 | `/verbose` | Switch tool activity display (`compact` / `quiet` / `verbose`) |
+| `/voice` | Configure hybrid voice notes (`auto` / `acp` / `stt`) and toggle verbatim transcript echo (`ON` / `OFF`) per chat/topic |
 | `/help` | Command reference |
 
 > Any native Antigravity slash command (`/plan`, `/compact`, `/goal`, `/grill-me`, `/boost`, skills) is forwarded straight to `agy acp`.
@@ -80,6 +81,11 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_ACP_THOUGHT_LEVEL` | server default | Optional default thinking effort (`low`, `medium`, `high`, `xhigh`) |
 | `TGSYNC_AGY_BIN` | `agy` | Path to `agy` CLI executable |
 | `TGSYNC_ACP_SANDBOX` | `false` | Pass `--sandbox` to `agy acp` |
+| `TGSYNC_VOICE_ENABLED` | `true` | Enable Telegram voice note & audio message handling |
+| `TGSYNC_VOICE_PROVIDER` | `auto` | Hybrid voice backend (`auto`: local STT if configured else native ACP audio; `acp`; `stt`/`whisper`) |
+| `TGSYNC_VOICE_ECHO_TRANSCRIPT` | `true` | Include verbatim transcript alongside ACP replies or as an immediate pre-turn echo in local STT mode |
+| `TGSYNC_VOICE_LANGUAGE` | auto-detect | Optional ISO-639-1 language hint (e.g., `uk`, `en`) |
+| `TGSYNC_VOICE_STT_COMMAND` | — | Optional local STT CLI template (e.g., `whisper-cli -m ~/models/ggml-base.bin -f {input} --no-timestamps`) |
 
 ---
 

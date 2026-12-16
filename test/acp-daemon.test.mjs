@@ -1130,3 +1130,160 @@ test('REQ-ACP-010: /autonomy three-zone & session Zone A command grants auto-app
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test('REQ-ACP-011 (#18): hybrid voice notes support native ACP audio, /voice controls, local STT echo, permission & ask_question routing', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-voice-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-ws-voice-'));
+  try {
+    const tg = createMockTgClient();
+    tg.getFile = async ({ fileId }) => ({ file_path: `voice/${fileId}.ogg` });
+    tg.downloadFileBuffer = async () => Buffer.from('fake-ogg-opus-bytes');
+
+    const acp = createMockAcpClient();
+    acp.agentCapabilities = { promptCapabilities: { image: true, audio: true } };
+
+    const sttCalls = [];
+    const fakeTranscribeVoice = async (opts) => {
+      sttCalls.push(opts);
+      return { text: 'Use option two instead', engine: 'whisper-cli', elapsedMs: 120 };
+    };
+
+    const config = {
+      version: '2.4.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '999',
+      allowedUserIds: ['999'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        verbosity: 'quiet',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+      },
+      voice: {
+        enabled: true,
+        provider: 'auto',
+        echoTranscript: true,
+        language: 'uk',
+        maxBytes: 20 * 1024 * 1024,
+        maxDurationSeconds: 600,
+        sttCommand: '',
+        sttTimeoutSeconds: 60,
+      },
+    };
+
+    assert.ok(BOT_COMMANDS.some((c) => c.command === 'voice'), 'BOT_COMMANDS must register /voice');
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+      transcribeVoice: fakeTranscribeVoice,
+      detectWhisperBinary: () => '',
+    });
+
+    // 1. Default hybrid mode ("auto" without sttCommand) sends native ACP audio block with transcript echo instruction
+    const voiceTurn1 = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      voice: { file_id: 'v-acp-1', mime_type: 'audio/ogg; codecs=opus', duration: 9, file_size: 12000 },
+      caption: 'Focus on tests',
+    });
+    assert.equal(voiceTurn1.started, true);
+    assert.equal(sttCalls.length, 0);
+    const acpPromptBlocks = acp.calls.prompt.at(-1).prompt;
+    assert.equal(acpPromptBlocks[0].type, 'audio');
+    assert.equal(acpPromptBlocks[0].mimeType, 'audio/ogg');
+    assert.equal(acpPromptBlocks[0].data, Buffer.from('fake-ogg-opus-bytes').toString('base64'));
+    assert.match(acpPromptBlocks[1].text, /verbatim transcript/i);
+    assert.match(acpPromptBlocks[1].text, /Focus on tests/);
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await voiceTurn1.turnPromise;
+
+    // 2. /voice menu & inline toggle for transcript echo off, plus /status visibility
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/voice' });
+    const voiceMenu = tg.sent.at(-1);
+    assert.ok(voiceMenu.html.includes('Voice Notes Settings'));
+    const echoOffBtn = voiceMenu.replyMarkup.inline_keyboard
+      .flat()
+      .find((b) => b.callback_data === 'ac:voice:echo:off');
+    assert.ok(echoOffBtn, '/voice menu must expose echo off toggle');
+
+    await ctrl.handleCallbackQuery({
+      id: 'cq-voice-echo-off',
+      from: { id: 999 },
+      message: { message_id: voiceMenu.message_id, chat: { id: 999, type: 'private' } },
+      data: 'ac:voice:echo:off',
+    });
+    assert.ok(tg.edited.at(-1).html.includes('Transcript Echo:</b> 🔇 OFF'));
+
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/status' });
+    assert.ok(tg.sent.at(-1).html.includes('<b>Voice:</b> <code>auto -&gt; acp · echo off</code>'));
+
+    // 3. Guardrail: reject overly long voice note before download
+    const longRes = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      voice: { file_id: 'v-too-long', mime_type: 'audio/ogg', duration: 999, file_size: 5000 },
+    });
+    assert.equal(longRes.reason, 'voice_too_long');
+    assert.ok(tg.sent.at(-1).html.includes('Voice message rejected'));
+
+    // 4. Local STT mode: immediate pre-turn transcript echo + routing into normal turn & permission card reply
+    config.voice.sttCommand = 'whisper-cli -f {input}';
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/voice echo on' });
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/voice stt' });
+
+    const sttTurn = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      voice: { file_id: 'v-stt-1', mime_type: 'audio/ogg', duration: 7, file_size: 8000 },
+    });
+    assert.equal(sttTurn.started, true);
+    assert.equal(sttCalls.length, 1);
+    assert.ok(
+      tg.sent.some((m) => m.html.includes('🎙️ <b>Transcript</b>') && m.html.includes('Use option two instead')),
+      'Local STT must immediately echo transcript to Telegram'
+    );
+    assert.deepEqual(acp.calls.prompt.at(-1).prompt, [{ type: 'text', text: 'Use option two instead' }]);
+
+    // Voice reply to a pending permission card in local STT mode denies & forwards voice guidance
+    await acp.triggerPermission({
+      id: 'rpc-voice-perm',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-1',
+        toolCall: { name: 'run_command', kind: 'execute', args: { CommandLine: 'rm -rf dist' } },
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+      },
+    });
+    const permCard = tg.sent.find((m) => m.html.includes('rm -rf dist'));
+    const permReply = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      reply_to_message: { message_id: permCard.message_id },
+      voice: { file_id: 'v-perm-feedback', mime_type: 'audio/ogg', duration: 4, file_size: 4000 },
+    });
+    assert.equal(permReply.kind, 'permission_reply');
+    assert.deepEqual(acp.calls.respondPermission.at(-1), {
+      rpcId: 'rpc-voice-perm',
+      payload: { optionId: 'deny' },
+    });
+
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await sttTurn.turnPromise;
+    // Resolve the follow-up guidance turn triggered by the voice rejection feedback
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    const followUpPrompt = acp.calls.prompt.at(-1).prompt[0].text;
+    assert.match(followUpPrompt, /Use option two instead/);
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

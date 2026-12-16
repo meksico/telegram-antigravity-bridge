@@ -41,7 +41,19 @@ import {
   formatAcpWorkingHtml,
   formatAgentMessageChunks,
   formatToolUpdateHtml,
+  formatVoiceTranscriptHtml,
 } from './telegram.mjs';
+import {
+  buildAcpAudioPromptBlocks,
+  detectLocalWhisperBinary,
+  extractTelegramAudio,
+  formatBytesCompact,
+  formatDurationCompact,
+  normalizeVoiceProvider,
+  resolveVoiceExecutionMode,
+  transcribeWithLocalStt,
+  validateTelegramAudio,
+} from './voice.mjs';
 
 const BOT_COMMANDS = [
   { command: 'status', description: 'Show ACP engine, workspace, model, mode & quotas' },
@@ -55,6 +67,7 @@ const BOT_COMMANDS = [
   { command: 'autonomy', description: 'Switch 3-Zone Autonomy policy (prompt / three-zone)' },
   { command: 'effort', description: 'Switch thinking effort level' },
   { command: 'verbose', description: 'Set tool activity display (compact / quiet / verbose)' },
+  { command: 'voice', description: 'Configure voice notes (auto / acp / stt & transcript echo)' },
   { command: 'help', description: 'Show Telegram-only workflow commands' },
 ];
 
@@ -206,6 +219,8 @@ export function createAcpTelegramController({
   tgClient,
   acpClient,
   limitsProvider = null,
+  transcribeVoice = transcribeWithLocalStt,
+  detectWhisperBinary = detectLocalWhisperBinary,
 }) {
   const stateDir = config.stateDir;
   ensureStateDirs(stateDir);
@@ -273,6 +288,86 @@ export function createAcpTelegramController({
     if (!sessionId) return;
     sessionZoneAGrants.add(sessionId);
     upsertTopicBinding(chatId, messageThreadId, { zoneAGrantSessionId: sessionId }, stateDir);
+  }
+
+  function getVoiceConfig() {
+    return {
+      enabled: true,
+      provider: 'auto',
+      echoTranscript: true,
+      language: '',
+      maxBytes: 20 * 1024 * 1024,
+      maxDurationSeconds: 600,
+      sttCommand: '',
+      sttTimeoutSeconds: 120,
+      ...(config.voice ?? {}),
+    };
+  }
+
+  function getVoiceState(binding = null) {
+    const voiceCfg = getVoiceConfig();
+    const detectedBinary = voiceCfg.sttCommand ? '' : detectWhisperBinary();
+    const resolved = resolveVoiceExecutionMode({
+      voiceConfig: voiceCfg,
+      topicBinding: binding,
+      agentCapabilities: acpClient.agentCapabilities ?? null,
+      hasDetectedStt: Boolean(detectedBinary),
+    });
+    return {
+      voiceCfg,
+      detectedBinary,
+      resolved,
+    };
+  }
+
+  function buildVoiceMenuPayload(binding = null) {
+    const { voiceCfg, detectedBinary, resolved } = getVoiceState(binding);
+    const acpAudioCapable = acpClient.agentCapabilities?.promptCapabilities?.audio;
+    const acpLabel =
+      acpAudioCapable === true
+        ? '✅ Supported'
+        : acpAudioCapable === false
+          ? '❌ Unsupported'
+          : '⏳ On demand (ACP native)';
+    const sttLabel = voiceCfg.sttCommand
+      ? `✅ Configured (<code>${escapeHtml(voiceCfg.sttCommand.split(/\s+/)[0])}</code>)`
+      : detectedBinary
+        ? `✅ Detected (<code>${escapeHtml(detectedBinary)}</code>)`
+        : '⏸ Not configured';
+
+    const lines = [
+      '🎙️ <b>Voice Notes Settings</b>',
+      '',
+      `<b>Enabled:</b> ${voiceCfg.enabled ? '✅ Yes' : '🔇 No'}`,
+      `<b>Provider:</b> <code>${escapeHtml(resolved.provider)}</code> (effective: <code>${escapeHtml(resolved.mode)}</code>)`,
+      `<b>Transcript Echo:</b> ${resolved.echoTranscript ? '✅ ON' : '🔇 OFF'}`,
+      `<b>ACP Native Audio:</b> ${acpLabel}`,
+      `<b>Local STT / Whisper:</b> ${sttLabel}`,
+      `<b>Limits:</b> <code>${escapeHtml(formatBytesCompact(voiceCfg.maxBytes))}</code> · <code>${escapeHtml(formatDurationCompact(voiceCfg.maxDurationSeconds))}</code>`,
+      '',
+      '<i>Tip: In <code>auto</code> mode, TgSync uses local STT when configured (instant pre-turn transcript + works on all models), otherwise native ACP audio with zero extra dependencies.</i>',
+    ];
+
+    const providerRow = [
+      { value: 'auto', label: 'Auto' },
+      { value: 'acp', label: 'ACP Audio' },
+      { value: 'stt', label: 'Local STT' },
+    ].map((opt) => ({
+      text: `${resolved.provider === opt.value ? '✅ ' : ''}${opt.label}`,
+      callback_data: `ac:voice:prov:${opt.value}`,
+    }));
+
+    const echoRow = [
+      {
+        text: resolved.echoTranscript ? '🎙️ Transcript Echo: ON (Tap to Disable)' : '🔇 Transcript Echo: OFF (Tap to Enable)',
+        callback_data: `ac:voice:echo:${resolved.echoTranscript ? 'off' : 'on'}`,
+      },
+    ];
+
+    return {
+      html: lines.join('\n'),
+      replyMarkup: { inline_keyboard: [providerRow, echoRow] },
+    };
   }
 
   function revokeSessionZoneA(sessionId, chatId, messageThreadId) {
@@ -1196,7 +1291,7 @@ export function createAcpTelegramController({
         const lines = [
           `🤖 <b>TgSync v${escapeHtml(APP_VERSION)} — Telegram-Only Antigravity Host</b>`,
           '',
-          'Just type any message (or send a photo) to work in your active Antigravity session.',
+          'Just type any message, send a photo, or record a voice note to work in your active Antigravity session.',
           'All permissions, next-action options, plans, and replies happen right here.',
           '',
           '<b>Session &amp; Workspace Commands:</b>',
@@ -1213,6 +1308,7 @@ export function createAcpTelegramController({
           '• /autonomy — toggle 3-Zone Autonomy policy (<code>prompt</code> / <code>three-zone</code>)',
           '• /effort — switch thinking effort level',
           '• /verbose — set tool updates (<code>compact</code> / <code>quiet</code> / <code>verbose</code>)',
+          '• /voice — configure voice notes (<code>auto</code> / <code>acp</code> / <code>stt</code> &amp; transcript echo)',
           '',
           '<i>Native Antigravity commands like /plan, /compact, /goal, /grill-me pass straight through to the agent.</i>',
         ];
@@ -1253,6 +1349,10 @@ export function createAcpTelegramController({
         if (editsUnlocked) grantBadges.push('🔓 <i>edits unlocked this session</i>');
         if (zoneAUnlocked) grantBadges.push('⚡ <i>Zone A commands unlocked</i>');
         const grantSuffix = grantBadges.length > 0 ? ` (${grantBadges.join(', ')})` : '';
+        const { voiceCfg, resolved: voiceResolved } = getVoiceState(binding);
+        const voiceSummary = !voiceCfg.enabled
+          ? 'disabled'
+          : `${voiceResolved.provider} -> ${voiceResolved.mode} · echo ${voiceResolved.echoTranscript ? 'on' : 'off'}`;
         const lines = [
           `📊 <b>TgSync Status</b> <code>v${escapeHtml(APP_VERSION)}</code>`,
           '',
@@ -1263,6 +1363,7 @@ export function createAcpTelegramController({
           `<b>State:</b> ${turn ? `⏳ Running (${Math.floor((Date.now() - turn.startedAt) / 1000)}s)` : '🟢 Idle'}${topicPerms.length > 0 ? ` · 🛡 ${topicPerms.length} pending approval` : ''}`,
           `<b>Model:</b> <code>${escapeHtml(binding?.model || config.acp?.defaultModel || 'server default')}</code> · <b>Effort:</b> <code>${escapeHtml(binding?.thoughtLevel || 'default')}</code>`,
           `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${grantSuffix} · <b>Autonomy:</b> <code>${escapeHtml(autonomyPolicy)}</code> · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
+          `<b>Voice:</b> <code>${escapeHtml(voiceSummary)}</code>`,
           `<b>Context:</b> <code>${escapeHtml(usageStr)}</code>`,
           `<b>Quotas:</b> <code>${escapeHtml(quotaSummary)}</code>`,
         ];
@@ -1678,6 +1779,53 @@ export function createAcpTelegramController({
         return { handled: true, command: 'verbose' };
       }
 
+      case 'voice': {
+        const argParts = cmd.args.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        if (argParts.length > 0) {
+          if (['auto', 'acp', 'stt', 'whisper'].includes(argParts[0])) {
+            const nextProv = normalizeVoiceProvider(argParts[0], 'auto');
+            const updated = upsertTopicBinding(chatId, messageThreadId, { voiceProvider: nextProv }, stateDir);
+            const { resolved } = getVoiceState(updated);
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `✅ <b>Voice provider</b> set to <code>${escapeHtml(nextProv)}</code> (effective: <code>${escapeHtml(resolved.mode)}</code>).`,
+              disableNotification: true,
+            });
+            return { handled: true, command: 'voice' };
+          }
+          if (argParts[0] === 'echo' && ['on', 'off', 'true', 'false'].includes(argParts[1] ?? '')) {
+            const nextEcho = argParts[1] === 'on' || argParts[1] === 'true';
+            upsertTopicBinding(chatId, messageThreadId, { voiceEchoTranscript: nextEcho }, stateDir);
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `✅ <b>Voice transcript echo</b> set to <code>${nextEcho ? 'ON' : 'OFF'}</code>.`,
+              disableNotification: true,
+            });
+            return { handled: true, command: 'voice' };
+          }
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '⚠️ Usage: <code>/voice [auto|acp|stt]</code> or <code>/voice echo [on|off]</code>',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'voice' };
+        }
+
+        const binding = getTopicBinding(chatId, messageThreadId, stateDir);
+        const menuPayload = buildVoiceMenuPayload(binding);
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: menuPayload.html,
+          replyMarkup: menuPayload.replyMarkup,
+          disableNotification: true,
+        });
+        return { handled: true, command: 'voice' };
+      }
+
       default:
         return { handled: false };
     }
@@ -1920,6 +2068,44 @@ export function createAcpTelegramController({
         return { handled: true, kind: 'verbosity' };
       }
 
+      if (subkind === 'voice') {
+        const action = parts[2];
+        const val = parts[3];
+        if (action === 'prov' && ['auto', 'acp', 'stt'].includes(val)) {
+          const updated = upsertTopicBinding(chatId, messageThreadId, { voiceProvider: val }, stateDir);
+          await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: `Voice: ${val}` }).catch(() => {});
+          if (messageId) {
+            const menuPayload = buildVoiceMenuPayload(updated);
+            await tgClient.editMessageText({
+              chatId,
+              messageId,
+              html: menuPayload.html,
+              replyMarkup: menuPayload.replyMarkup,
+            }).catch(() => {});
+          }
+          return { handled: true, kind: 'voice_provider', value: val };
+        }
+        if (action === 'echo' && (val === 'on' || val === 'off')) {
+          const nextEcho = val === 'on';
+          const updated = upsertTopicBinding(chatId, messageThreadId, { voiceEchoTranscript: nextEcho }, stateDir);
+          await tgClient.answerCallbackQuery({
+            callbackQueryId: cq.id,
+            text: `Transcript echo: ${nextEcho ? 'ON' : 'OFF'}`,
+          }).catch(() => {});
+          if (messageId) {
+            const menuPayload = buildVoiceMenuPayload(updated);
+            await tgClient.editMessageText({
+              chatId,
+              messageId,
+              html: menuPayload.html,
+              replyMarkup: menuPayload.replyMarkup,
+            }).catch(() => {});
+          }
+          return { handled: true, kind: 'voice_echo', value: nextEcho };
+        }
+        return { handled: true, kind: 'voice' };
+      }
+
       const menuId = parts[2];
       const idx = Number.parseInt(parts[3], 10);
       const menu = menuCache.get(menuId);
@@ -2087,10 +2273,184 @@ export function createAcpTelegramController({
     const chatId = String(msg.chat.id);
     const messageThreadId = msg.message_thread_id != null ? Number(msg.message_thread_id) : null;
     const topicKey = makeTopicKey(chatId, messageThreadId);
-    const text = String(msg.text ?? msg.caption ?? '').trim();
+    let text = String(msg.text ?? msg.caption ?? '').trim();
+    const replyToId = msg.reply_to_message?.message_id ?? null;
+
+    // 0. Hybrid Voice-Note / Audio ingestion (REQ-ACP-011)
+    const audioMeta = extractTelegramAudio(msg);
+    if (audioMeta) {
+      const binding = getTopicBinding(chatId, messageThreadId, stateDir);
+      const { voiceCfg, detectedBinary, resolved } = getVoiceState(binding);
+      const validation = validateTelegramAudio(audioMeta, voiceCfg);
+      if (!validation.ok) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `⚠️ <b>Voice message rejected:</b> ${escapeHtml(validation.userMessage)}`,
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: true, reason: validation.reason };
+      }
+
+      if (resolved.mode === 'unavailable') {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `⚠️ <b>Voice message unavailable:</b> ${escapeHtml(resolved.userMessage)}`,
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: true, reason: resolved.reason };
+      }
+
+      if (!tgClient.getFile || !tgClient.downloadFileBuffer) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: '⚠️ <b>Voice downloads are not available in this Telegram client instance.</b>',
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: false, reason: 'voice_download_unsupported' };
+      }
+
+      // Check if replying to a pending permission card in ACP audio mode (needs local STT text first)
+      if (resolved.mode === 'acp' && replyToId && !text) {
+        for (const perm of pendingPermissions.values()) {
+          if (perm.messageId === replyToId && String(perm.chatId) === chatId) {
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html:
+                '💡 <b>Voice replies to permission cards require local STT</b> (<code>/voice stt</code> with <code>TGSYNC_VOICE_STT_COMMAND</code>). ' +
+                'Tap a button on the card or reply with text.',
+              disableNotification: true,
+            }).catch(() => {});
+            return { handled: true, reason: 'voice_permission_requires_stt' };
+          }
+        }
+      }
+
+      if (typeof tgClient.sendChatAction === 'function') {
+        tgClient.sendChatAction({ chatId, messageThreadId, action: 'typing' }).catch(() => {});
+      }
+
+      const workspaceLabel = binding?.projectName || path.basename(resolveInitialCwd(chatId, messageThreadId)) || 'workspace';
+      let prepStatusMsgId = null;
+      const sendPrepStatus = async (label) => {
+        try {
+          const sent = await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `${label} <code>[${escapeHtml(workspaceLabel)}]</code>`,
+            disableNotification: true,
+          });
+          prepStatusMsgId = sent?.message_id ?? null;
+        } catch {
+          prepStatusMsgId = null;
+        }
+      };
+      const clearPrepStatus = async () => {
+        if (!prepStatusMsgId || typeof tgClient.deleteMessage !== 'function') return;
+        const msgId = prepStatusMsgId;
+        prepStatusMsgId = null;
+        await tgClient.deleteMessage({ chatId, messageId: msgId }).catch(() => {});
+      };
+
+      let audioBuffer;
+      try {
+        if (resolved.mode === 'stt') {
+          await sendPrepStatus('🎙️ <b>Downloading &amp; transcribing voice note…</b>');
+        }
+        const fileMeta = await tgClient.getFile({ fileId: audioMeta.fileId });
+        if (!fileMeta?.file_path) {
+          throw new Error('Telegram did not return a downloadable file_path');
+        }
+        audioBuffer = await tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
+      } catch (err) {
+        await clearPrepStatus();
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `⚠️ <b>Could not download voice message from Telegram:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: false, reason: 'voice_download_error' };
+      }
+
+      // Post-download size guardrail in case Telegram omitted file_size
+      if (audioBuffer.length > voiceCfg.maxBytes) {
+        await clearPrepStatus();
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `⚠️ <b>Audio file is too large:</b> ${escapeHtml(formatBytesCompact(audioBuffer.length))} (max ${escapeHtml(formatBytesCompact(voiceCfg.maxBytes))}).`,
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: true, reason: 'voice_too_large' };
+      }
+
+      if (resolved.mode === 'acp') {
+        const promptBlocks = buildAcpAudioPromptBlocks({
+          audioBuffer,
+          mimeType: audioMeta.mimeType,
+          caption: text,
+          duration: audioMeta.duration,
+          echoTranscript: resolved.echoTranscript,
+          language: voiceCfg.language,
+        });
+        return launchPromptTurn({ chatId, messageThreadId, promptBlocks });
+      }
+
+      // Local STT path: transcribe -> optionally echo transcript immediately -> route into normal text flow
+      let sttResult;
+      try {
+        sttResult = await transcribeVoice({
+          audioBuffer,
+          mimeType: audioMeta.mimeType,
+          fileName: audioMeta.fileName,
+          voiceConfig: voiceCfg,
+          detectedBinary,
+        });
+      } catch (err) {
+        await clearPrepStatus();
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `❌ <b>Voice transcription failed:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: false, reason: 'voice_stt_error' };
+      }
+
+      await clearPrepStatus();
+      const transcript = String(sttResult?.text ?? '').trim();
+      if (!transcript) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: '⚠️ <b>Voice message transcript was empty.</b> Please try speaking closer to the mic or send text.',
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: true, reason: 'voice_empty' };
+      }
+
+      if (resolved.echoTranscript) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: formatVoiceTranscriptHtml({
+            workspaceLabel,
+            transcript,
+            duration: audioMeta.duration,
+            engine: sttResult?.engine || 'local STT',
+          }),
+          disableNotification: true,
+        }).catch(() => {});
+      }
+
+      text = text ? `${transcript}\n\n${text}` : transcript;
+    }
 
     // 1. Reply to a pending permission card -> approve ('yes') or reject + guide agent
-    const replyToId = msg.reply_to_message?.message_id ?? null;
     if (replyToId && text) {
       for (const perm of pendingPermissions.values()) {
         if (perm.messageId === replyToId && String(perm.chatId) === chatId) {
@@ -2106,8 +2466,8 @@ export function createAcpTelegramController({
       }
     }
 
-    // 2. Built-in TgSync slash commands
-    const slash = parseSlashCommand(text);
+    // 2. Built-in TgSync slash commands (only when typed directly, never triggered accidentally by voice)
+    const slash = !audioMeta ? parseSlashCommand(text) : null;
     if (slash && (slash.command === 'start' || BUILTIN_COMMANDS.has(slash.command))) {
       return handleCommand(slash, { chatId, messageThreadId });
     }
