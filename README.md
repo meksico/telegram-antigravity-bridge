@@ -1,4 +1,4 @@
-# TgSync (`v2.2.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# TgSync (`v2.3.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -8,7 +8,7 @@ Built on **Google Antigravity's native Agent Client Protocol (`agy acp`)** with 
 
 ## Why `v2.0.0` (ACP-First)?
 
-- **100% Telegram-Only Permissions (Zero Split-Brain) + Once-Per-Session File Edit Approval:** TgSync acts as the native ACP host client. Every edit, shell command, MCP call, and safety approval routes to Telegram with inline buttons (`✅ Allow`, `🔓 Allow All Edits (This Session)`, `❌ Deny`) + reply-to-card instructions — with **no 300s hook timeout** and zero prompts leaking to an unreachable terminal. Tapping **`🔓 Allow All Edits (This Session)`** silently approves subsequent in-workspace edits for that session while commands, deletions, outside-workspace paths, and sensitive files (`.env`, keys, `.git/config`, `hooks.json`) still prompt.
+- **100% Telegram-Only Permissions (Zero Split-Brain) + 3-Zone Autonomy:** TgSync acts as the native ACP host client. Permissions route to Telegram with inline buttons (`✅ Allow`, `🔓 Allow All Edits (This Session)`, `⚡ Allow Zone A Commands (This Session)`, `❌ Deny`) + reply-to-card instructions — with **no 300s hook timeout** and zero prompts leaking to an unreachable terminal. Enable **`/autonomy three-zone`** (or `TGSYNC_ACP_AUTONOMY_POLICY=three-zone`) to silently auto-approve Zone A/B dev commands, in-workspace edits, and non-sensitive reads while strictly prompting for **Zone C** guardrails (`sudo`, `rm -rf`, `git push --force`, direct push to `main`/`master`, `gh repo delete`, deletions, outside-workspace writes, `.env`/keys/`settings.json`/`hooks.json`, and TgSync secrets).
 - **Interactive Next-Action Options (`ask_question`):** Multiple-choice questions and next-action options render as clickable Telegram inline keyboards (single-select instant submit, multi-select checkboxes + Submit, multi-question stepping, and free-text replies) feeding directly back into the **same active session**.
 - **True Multi-Turn Session Continuity:** Every chat or Forum Topic stays bound to a persistent ACP `sessionId` (`.state/acp_sessions.json`) that survives daemon restarts via `session/resume`.
 - **Signal Over Noise:** Full Markdown-to-Telegram HTML replies with balanced code-fence chunking, paired with a single updating **`⏳ Working…`** compact status line (automatically cleaned up when the reply arrives) — switchable anytime via `/verbose` (`compact` / `quiet` / `verbose`).
@@ -54,7 +54,8 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/new` | Start a fresh Antigravity session in the current workspace |
 | `/cancel` | Abort an in-flight turn and cancel any pending permission cards |
 | `/model` | Inline picker for available Antigravity models |
-| `/mode` | Inline picker for permission mode (`default` / `accept-edits` / `plan`); selecting `default` or `plan` also revokes an active session file-edit grant |
+| `/mode` | Inline picker for permission mode (`default` / `accept-edits` / `auto` / `plan`); selecting `default` or `plan` also revokes active temporary session grants |
+| `/autonomy` | Toggle 3-Zone Autonomy policy (`prompt` / `three-zone`) for this chat/topic |
 | `/effort` | Inline picker for thinking effort (`low` / `medium` / `high` / `xhigh`) |
 | `/verbose` | Switch tool activity display (`compact` / `quiet` / `verbose`) |
 | `/help` | Command reference |
@@ -70,7 +71,8 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TELEGRAM_BOT_TOKEN` | — | Bot token from [@BotFather](https://t.me/BotFather) |
 | `TELEGRAM_CHAT_ID` | — | Authorized private chat or Forum group ID |
 | `TELEGRAM_ALLOWED_USER_IDS` | — | Required for groups/forums: comma-separated authorized Telegram User IDs |
-| `TGSYNC_ACP_MODE` | `default` | Starting permission mode (`default`, `accept-edits`, `plan`) |
+| `TGSYNC_ACP_MODE` | `default` | Starting permission mode (`default`, `accept-edits`, `auto`, `plan`) |
+| `TGSYNC_ACP_AUTONOMY_POLICY` | `prompt` | Permission policy (`prompt` asks on commands; `three-zone` auto-approves Zone A/B commands, in-workspace edits & safe reads while prompting on Zone C) |
 | `TGSYNC_ACP_VERBOSITY` | `compact` | Tool display (`compact`, `quiet`, `verbose`) |
 | `TGSYNC_PROJECTS_ROOT` | parent of TgSync | Directory scanned by `/project` |
 | `TGSYNC_DEFAULT_WORKSPACE` | TgSync dir | Initial workspace for unbound chats |

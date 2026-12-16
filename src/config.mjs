@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.2.0';
+export const APP_VERSION = '2.3.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -63,7 +63,8 @@ export function ensureStateDirs(stateDir = STATE_DIR) {
 const VALID_TOOL_UPDATE_MODES = new Set(['summary', 'all', 'errors_only', 'off']);
 const VALID_ROUTING_MODES = new Set(['auto_topics', 'single']);
 const VALID_BACKFILL_MODES = new Set(['latest_turn', 'none', 'full']);
-const VALID_ACP_MODES = new Set(['default', 'accept-edits', 'plan']);
+const VALID_ACP_MODES = new Set(['default', 'accept-edits', 'auto', 'plan']);
+const VALID_ACP_AUTONOMY_POLICIES = new Set(['prompt', 'three-zone']);
 const VALID_ACP_VERBOSITY = new Set(['compact', 'quiet', 'verbose']);
 const VALID_DAEMON_ENGINES = new Set(['acp', 'legacy']);
 
@@ -195,6 +196,7 @@ export function loadConfig(overrides = {}) {
     enabled: true,
     agyBin: 'agy',
     defaultMode: 'default',
+    autonomyPolicy: 'prompt',
     defaultModel: '',
     defaultThoughtLevel: '',
     verbosity: 'compact',
@@ -217,6 +219,15 @@ export function loadConfig(overrides = {}) {
     acp.defaultMode = 'default';
   } else {
     acp.defaultMode = String(acp.defaultMode).toLowerCase();
+  }
+
+  const envAcpAutonomy = getEnv('TGSYNC_ACP_AUTONOMY_POLICY').trim().toLowerCase();
+  if (VALID_ACP_AUTONOMY_POLICIES.has(envAcpAutonomy)) {
+    acp.autonomyPolicy = envAcpAutonomy;
+  } else if (!VALID_ACP_AUTONOMY_POLICIES.has(String(acp.autonomyPolicy ?? 'prompt').toLowerCase())) {
+    acp.autonomyPolicy = 'prompt';
+  } else {
+    acp.autonomyPolicy = String(acp.autonomyPolicy).toLowerCase();
   }
 
   const envAcpVerbosity = getEnv('TGSYNC_ACP_VERBOSITY').trim().toLowerCase();

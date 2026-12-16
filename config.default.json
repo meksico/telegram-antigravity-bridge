@@ -6,6 +6,7 @@
     "enabled": true,
     "agyBin": "agy",
     "defaultMode": "default",
+    "autonomyPolicy": "prompt",
     "defaultModel": "",
     "defaultThoughtLevel": "",
     "verbosity": "compact",
@@ -59,8 +60,16 @@
       "label": "Privileged command execution (sudo)"
     },
     {
-      "pattern": "\\bgit\\s+(?:reset\\s+--hard|clean\\s+-[a-zA-Z]*f|push\\s+(?:--force|-f)|branch\\s+-D|checkout\\s+--\\s+\\.|restore\\s+\\.)\\b",
+      "pattern": "\\bgit\\s+(?:(?:-C\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+)\\s+)*(?:reset\\s+--hard|clean\\s+-[a-zA-Z]*f|push\\b[^;&|\\n]*(?:\\s|^)(?:--force(?:-with-lease)?|-f)\\b|branch\\s+-D|checkout\\s+--\\s+\\.|restore\\s+\\.)",
       "label": "Destructive Git operation"
+    },
+    {
+      "pattern": "\\bgit\\s+(?:(?:-C\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+)\\s+)*push\\b[^;&|\\n]*(?:\\s|:)(?:main|master)(?:\\s|$|[;&|])",
+      "label": "Direct Git push to main/master (Zone C)"
+    },
+    {
+      "pattern": "\\bgh\\s+repo\\s+delete\\b",
+      "label": "GitHub repository deletion (Zone C)"
     },
     {
       "pattern": "\\b(?:curl|wget)\\b[^|\\n]*\\|\\s*(?:ba|z)?sh\\b",
@@ -85,7 +94,9 @@
     "(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\\.pub)?$",
     "(?:^|/)(?:\\.npmrc|\\.pypirc|\\.netrc|credentials\\.json|service-account[^/]*\\.json)$",
     "(?:^|/)\\.git/config$",
-    "(?:^|/)hooks\\.json$"
+    "(?:^|/)hooks\\.json$",
+    "(?:^|/)\\.gemini/antigravity-cli/(?:settings\\.json|antigravity-oauth-token)$",
+    "(?:^|/)\\.gemini/config/config\\.json$"
   ],
   "neverGrantCommandBinaries": [
     "rm",

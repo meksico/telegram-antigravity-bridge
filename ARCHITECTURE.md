@@ -1,4 +1,4 @@
-# TgSync Architecture (`v2.2.0`)
+# TgSync Architecture (`v2.3.0`)
 
 ## 1. Architectural Principles
 
@@ -55,5 +55,5 @@ Telegram User (Mobile / Desktop — No Laptop / No SSH)
 
 1. **Credentials Protection:** `.env`, `.state/`, and `config.local.json` are git-ignored and written with `0o600`/`0o700` permissions.
 2. **Sender Authorization:** `src/acp-daemon.mjs` enforces strict chat + user authorization (`TELEGRAM_ALLOWED_USER_IDS` required in groups/supergroups, exact `TELEGRAM_CHAT_ID` check in DMs) on every message, command, photo, and inline button callback.
-3. **Default Safe Mode & Once-Per-Session Edit Guardrails:** New sessions start in `mode: "default"` (ask before edits and commands in Telegram). Tapping **`🔓 Allow All Edits (This Session)`** on an eligible in-workspace edit card grants silent auto-approval strictly for non-destructive, non-sensitive in-workspace edits within that exact `sessionId` (resetting on `/new`/`/project` and revocable via `/mode default` or `/mode plan`); shell commands, deletions, outside-workspace paths, TgSync secrets, and sensitive files always prompt.
+3. **Default Safe Mode & 3-Zone Autonomy Guardrails:** New sessions default to `mode: "default"` and `autonomyPolicy: "prompt"`. Enabling `/autonomy three-zone` (`TGSYNC_ACP_AUTONOMY_POLICY=three-zone`) or tapping **`🔓 Allow All Edits (This Session)`** / **`⚡ Allow Zone A Commands (This Session)`** auto-approves strictly eligible non-destructive operations while enforcing fail-closed **Zone C** guardrails so `sudo`, `rm -rf`, `git push --force`, direct pushes to `main`/`master`, `gh repo delete`, file deletions, outside-workspace writes, TgSync secrets, and sensitive files (`.env`, keys, `.git/config`, `hooks.json`, `antigravity-cli/settings.json`) always prompt in Telegram.
 4. **Zero Split-Brain Guard:** `TGSYNC_ACP_MANAGED=1` ensures legacy hooks never intercept or silently pass ACP-managed tool calls.
