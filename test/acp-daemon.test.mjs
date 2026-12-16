@@ -1287,3 +1287,122 @@ test('REQ-ACP-011 (#18): hybrid voice notes support native ACP audio, /voice con
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test('REQ-ACP-012 (#23): Telegram video & video_note staging auto-approves exact staged read_file, keeps guardrails & cleans up on turn finish', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-video-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-ws-video-'));
+  try {
+    const tg = createMockTgClient();
+    tg.getFile = async ({ fileId }) => ({ file_path: `videos/${fileId}.mp4` });
+    tg.downloadFileBuffer = async () => Buffer.from('fake-mp4-video-stream');
+
+    const acp = createMockAcpClient();
+    const config = {
+      version: '2.5.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '999',
+      allowedUserIds: ['999'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        verbosity: 'quiet',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+      },
+      video: {
+        enabled: true,
+        maxBytes: 20 * 1024 * 1024,
+        maxDurationSeconds: 120,
+      },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+    });
+
+    // 1. Guardrail: reject oversized video before downloading
+    const bigRes = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      video: { file_id: 'v-huge', mime_type: 'video/mp4', duration: 20, file_size: 25 * 1024 * 1024 },
+    });
+    assert.equal(bigRes.reason, 'video_too_large');
+    assert.ok(tg.sent.at(-1).html.includes('Video rejected'));
+
+    // 2. Valid Telegram video with caption stages file and launches ACP turn
+    const vidTurn = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      video: {
+        file_id: 'v-ok-1',
+        file_name: 'bug-repro.mp4',
+        mime_type: 'video/mp4',
+        duration: 18,
+        file_size: 400_000,
+        width: 1280,
+        height: 720,
+      },
+      caption: 'Find the UI glitch in this recording',
+    });
+    assert.equal(vidTurn.started, true);
+    const promptText = acp.calls.prompt.at(-1).prompt[0].text;
+    assert.match(promptText, /Find the UI glitch in this recording/);
+    const pathMatch = promptText.match(/Staged local video path: (.+)/);
+    assert.ok(pathMatch, 'Prompt must include staged local video path');
+    const stagedPath = pathMatch[1].trim();
+    assert.ok(fs.existsSync(stagedPath), 'Staged video must exist while turn is active');
+
+    // 3. Even in default prompt policy, read_file on the exact staged video path auto-approves silently
+    const sentBeforeRead = tg.sent.length;
+    await acp.triggerPermission({
+      id: 'rpc-read-video',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-1',
+        toolCall: { name: 'read_file', kind: 'read', args: { Path: stagedPath } },
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+      },
+    });
+    assert.equal(tg.sent.length, sentBeforeRead, 'read_file on exact staged video path must auto-approve silently');
+    assert.deepEqual(acp.calls.respondPermission.at(-1), {
+      rpcId: 'rpc-read-video',
+      payload: { optionId: 'allow' },
+    });
+
+    // 4. Non-staged sensitive read STILL prompts even during a video turn
+    await acp.triggerPermission({
+      id: 'rpc-read-env',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-1',
+        toolCall: { name: 'read_file', kind: 'read', args: { Path: path.join(tmpWs, '.env') } },
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+      },
+    });
+    assert.equal(tg.sent.length, sentBeforeRead + 1, 'Non-staged .env read must still prompt');
+
+    // 5. Completing turn cleans up staged video file & temp directory automatically
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await vidTurn.turnPromise;
+    assert.equal(fs.existsSync(stagedPath), false, 'Staged video file must be cleaned up after turn completion');
+    assert.equal(fs.existsSync(path.dirname(stagedPath)), false, 'Staged video directory must be deleted');
+
+    // 6. /status reports Video status line
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/status' });
+    assert.ok(tg.sent.at(-1).html.includes('<b>Video:</b> <code>enabled'));
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

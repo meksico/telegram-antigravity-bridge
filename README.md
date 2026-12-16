@@ -1,4 +1,4 @@
-# TgSync (`v2.4.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# TgSync (`v2.5.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -12,7 +12,7 @@ Built on **Google Antigravity's native Agent Client Protocol (`agy acp`)** with 
 - **Interactive Next-Action Options (`ask_question`):** Multiple-choice questions and next-action options render as clickable Telegram inline keyboards (single-select instant submit, multi-select checkboxes + Submit, multi-question stepping, and free-text replies) feeding directly back into the **same active session**.
 - **True Multi-Turn Session Continuity:** Every chat or Forum Topic stays bound to a persistent ACP `sessionId` (`.state/acp_sessions.json`) that survives daemon restarts via `session/resume`.
 - **Signal Over Noise:** Full Markdown-to-Telegram HTML replies with balanced code-fence chunking, paired with a single updating **`⏳ Working…`** compact status line (automatically cleaned up when the reply arrives) — switchable anytime via `/verbose` (`compact` / `quiet` / `verbose`).
-- **Full Zero-SSH Session Control, Photos & Hybrid Voice Notes:** Switch workspaces (`/project`), resume past sessions (`/sessions`), switch models/modes/effort (`/model`, `/mode`, `/effort`), abort turns (`/cancel`), send photos or **voice notes / audio files** directly to Antigravity (zero-dependency native ACP audio with verbatim transcript echo by default, or optional local Whisper/STT CLI via `/voice` / `TGSYNC_VOICE_STT_COMMAND`), and install a reboot-safe `systemd --user` service (`npm run install-service`).
+- **Full Zero-SSH Session Control, Photos, Voice & Video Files:** Switch workspaces (`/project`), resume past sessions (`/sessions`), switch models/modes/effort (`/model`, `/mode`, `/effort`), abort turns (`/cancel`), send **photos**, **voice notes / audio files** (zero-dependency native ACP audio with verbatim transcript echo or optional local Whisper/STT CLI via `/voice`), and **video files / round video notes (`video_note`) / video documents** (ephemerally staged up to Telegram's 20 MB cap for Antigravity's native multimodal `read_file` video analysis with automatic post-turn cleanup), and install a reboot-safe `systemd --user` service (`npm run install-service`).
 
 ---
 
@@ -86,6 +86,9 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_VOICE_ECHO_TRANSCRIPT` | `true` | Include verbatim transcript alongside ACP replies or as an immediate pre-turn echo in local STT mode |
 | `TGSYNC_VOICE_LANGUAGE` | auto-detect | Optional ISO-639-1 language hint (e.g., `uk`, `en`) |
 | `TGSYNC_VOICE_STT_COMMAND` | — | Optional local STT CLI template (e.g., `whisper-cli -m ~/models/ggml-base.bin -f {input} --no-timestamps`) |
+| `TGSYNC_VIDEO_ENABLED` | `true` | Enable Telegram `video`, `video_note` (round video), `animation`, and video `document` ingestion |
+| `TGSYNC_VIDEO_MAX_BYTES` | `20971520` | Max video payload size in bytes (Telegram Bot API download cap is 20 MiB) |
+| `TGSYNC_VIDEO_MAX_DURATION_SECONDS` | `300` | Max accepted video duration in seconds |
 
 ---
 

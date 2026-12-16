@@ -26,6 +26,11 @@
     "sttCommand": "",
     "sttTimeoutSeconds": 120
   },
+  "video": {
+    "enabled": true,
+    "maxBytes": 20971520,
+    "maxDurationSeconds": 300
+  },
   "daemon": {
     "engine": "acp",
     "defaultModel": "flash",
