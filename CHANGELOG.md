@@ -6,6 +6,16 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.10.0] — 2026-12-17
+
+### Added
+- **Unified Local Bot API Lifecycle CLI, Reboot Readiness Wait & Auto-Cache Pruning (`REQ-ACP-017`, `#34`):**
+  - Extended `src/local-bot-api.mjs` and CLI `node bin/tgsync.mjs local-api` with unified container lifecycle commands: `up`, `down`, `restart`, `logs [--tail N]`, and `prune [--max-age-hours N] [--dry-run] [--json]` operating on `.state/docker-compose.local-api.yml` (auto-generating a non-root loopback `127.0.0.1:8081` compose file when missing, with zero shell interpolation and zero hardcoded secrets).
+  - Added reboot-safe `waitForLocalBotApiReady` (`TGSYNC_LOCAL_API_WAIT_MS`, default `15000` ms) in `src/acp-daemon.mjs` so `tgsync.service` cleanly waits for `127.0.0.1:8081` to finish starting after VPS reboots before polling `getUpdates`.
+  - Added fail-closed `pruneLocalBotApiCache` and `inspectLocalBotApiCacheStats` restricted strictly to configured `TELEGRAM_API_LOCAL_FILE_ROOTS` and known Telegram media/temp subdirectories (`documents`, `videos`, `video_notes`, `voice`, `photos`, `animations`, `music`, `thumbnails`, `temp`, `.tmp`) — strictly preserving TDLib database/state files (`td.binlog`, `*.sqlite*`) and ignoring symlinks.
+  - Wired automatic non-blocking startup + 6-hour periodic media cache pruning into `runAcpDaemon` (`TELEGRAM_API_CACHE_PRUNE_ENABLED`, `TELEGRAM_API_CACHE_MAX_AGE_HOURS=24`) and surfaced cache disk usage in `local-api status`.
+  - Fixed `test/outbound.test.mjs` `loadConfig` isolation from host `.env` and added comprehensive unit & CLI tests in `test/local-bot-api.test.mjs` (`92/92` tests passing).
+
 ## [2.9.0] — 2026-12-17
 
 ### Added

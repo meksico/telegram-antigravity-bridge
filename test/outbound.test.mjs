@@ -463,10 +463,14 @@ test('REQ-ACP-014 (#26): deliverOutboundFiles enforces maxFilesPerTurn and falls
 });
 
 test('REQ-ACP-014 (#26): loadConfig parses TGSYNC_OUTBOUND_* overrides and CLI send-file fails closed on sensitive files', () => {
+  const missingEnv = path.join(os.tmpdir(), 'tgsync-nonexistent-outbound.env');
+  const missingLocal = path.join(os.tmpdir(), 'tgsync-nonexistent-outbound.json');
   const cfg = loadConfig({
+    envFile: missingEnv,
+    localConfigFile: missingLocal,
     env: {
       TGSYNC_OUTBOUND_ENABLED: 'false',
-      TGSYNC_OUTBOUND_MAX_BYTES: '999999999', // Clamped to 50 MiB
+      TGSYNC_OUTBOUND_MAX_BYTES: '999999999', // Clamped to 50 MiB on default cloud API
       TGSYNC_OUTBOUND_MAX_FILES_PER_TURN: '8',
     },
   });
@@ -475,7 +479,7 @@ test('REQ-ACP-014 (#26): loadConfig parses TGSYNC_OUTBOUND_* overrides and CLI s
   assert.equal(cfg.outbound.maxBytes, DEFAULT_OUTBOUND_MAX_BYTES);
   assert.equal(cfg.outbound.maxFilesPerTurn, 8);
 
-  const cfgDefault = loadConfig({ env: {} });
+  const cfgDefault = loadConfig({ envFile: missingEnv, localConfigFile: missingLocal, env: {} });
   assert.equal(cfgDefault.outbound.enabled, true);
   assert.equal(cfgDefault.outbound.maxBytes, 52428800);
   assert.equal(cfgDefault.outbound.maxFilesPerTurn, 5);

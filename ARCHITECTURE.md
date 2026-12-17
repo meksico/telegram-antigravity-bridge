@@ -1,4 +1,4 @@
-# TgSync Architecture (`v2.8.0`)
+# TgSync Architecture (`v2.10.0`)
 
 ## 1. Architectural Principles
 
@@ -14,7 +14,7 @@
 
 | Layer | File(s) | Responsibility |
 | :--- | :--- | :--- |
-| **CLI & Service Ops** | [bin/tgsync.mjs](bin/tgsync.mjs), [src/service.mjs](src/service.mjs), [src/local-bot-api.mjs](src/local-bot-api.mjs) | `setup`, `daemon`, `status` (full runtime diagnostics), `limits [--json]`, `send-file <path>`, `local-api [status\|logout\|generate-compose\|generate-service]`, `install-service`, `uninstall-service`, `topics`, legacy hook uninstall |
+| **CLI & Service Ops** | [bin/tgsync.mjs](bin/tgsync.mjs), [src/service.mjs](src/service.mjs), [src/local-bot-api.mjs](src/local-bot-api.mjs) | `setup`, `daemon`, `status` (full runtime diagnostics), `limits [--json]`, `send-file <path>`, `local-api [status\|up\|down\|restart\|logs\|prune\|logout\|generate-compose\|generate-service]`, reboot readiness wait & auto-cache pruning, `install-service`, `uninstall-service`, `topics`, legacy hook uninstall |
 | **ACP Host Orchestrator** | [src/acp-daemon.mjs](src/acp-daemon.mjs) | Telegram long-poll loop, auth guard, slash command router (`/status`, `/limits`, `/voice`, etc.), per-topic turn orchestration, `session/request_permission` inline cards, `ask_question` interactive option pickers, compact live status editor, inbound photo/voice/video/document ingestion & outbound media delivery |
 | **Outbound Media Delivery** | [src/outbound.mjs](src/outbound.mjs) | Structured `[tgsync:send-file ...]` / fenced directive extraction, automatic Telegram media method selection (`sendVideo`/`sendPhoto`/`sendAudio`/`sendDocument` + dimension fallback), fail-closed security/symlink/outside-workspace/size/per-turn-count guardrails |
 | **Hybrid Voice & STT Adapter** | [src/voice.mjs](src/voice.mjs) | Telegram `voice`/`audio` extraction & guardrails, hybrid `auto`/`acp`/`stt` mode resolver, native ACP audio prompt builder (`promptCapabilities.audio`), and zero-retention local Whisper/STT CLI runner (argument-tokenized without shell interpolation) |

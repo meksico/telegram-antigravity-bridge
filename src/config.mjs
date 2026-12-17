@@ -34,7 +34,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.9.0';
+export const APP_VERSION = '2.10.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -219,6 +219,31 @@ export function loadConfig(overrides = {}) {
       ? Math.min(3_600_000, parsedUploadTimeout)
       : defaultUploadTimeoutMs;
 
+  const parsedReadyWait = Number.parseInt(
+    getEnv('TGSYNC_LOCAL_API_WAIT_MS') || String(rawTelegramCfg.readyWaitMs ?? 15_000),
+    10
+  );
+  const readyWaitMs =
+    Number.isInteger(parsedReadyWait) && parsedReadyWait >= 0
+      ? Math.min(120_000, parsedReadyWait)
+      : 15_000;
+
+  const envCachePrune = getEnv('TELEGRAM_API_CACHE_PRUNE_ENABLED').trim().toLowerCase();
+  let cachePruneEnabled = rawTelegramCfg.cachePruneEnabled !== false;
+  if (envCachePrune === 'false' || envCachePrune === '0') cachePruneEnabled = false;
+  else if (envCachePrune === 'true' || envCachePrune === '1') cachePruneEnabled = true;
+  if (!localMode || localFileRoots.length === 0) {
+    cachePruneEnabled = false;
+  }
+
+  const parsedCacheMaxAgeHours = Number(
+    getEnv('TELEGRAM_API_CACHE_MAX_AGE_HOURS') || String(rawTelegramCfg.cacheMaxAgeHours ?? 24)
+  );
+  const cacheMaxAgeHours =
+    Number.isFinite(parsedCacheMaxAgeHours) && parsedCacheMaxAgeHours >= 0
+      ? Math.min(8760, parsedCacheMaxAgeHours)
+      : 24;
+
   const maxDownloadCeiling = isCustomApiBase
     ? TELEGRAM_LOCAL_MAX_DOWNLOAD_BYTES
     : TELEGRAM_CLOUD_MAX_DOWNLOAD_BYTES;
@@ -235,6 +260,9 @@ export function loadConfig(overrides = {}) {
     localFileRoots,
     downloadTimeoutMs,
     uploadTimeoutMs,
+    readyWaitMs,
+    cachePruneEnabled,
+    cacheMaxAgeHours,
     maxDownloadBytes: maxDownloadCeiling,
     maxUploadBytes: maxUploadCeiling,
   };

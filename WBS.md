@@ -4,32 +4,32 @@
 ## 0. Project Executive Summary Card
 
 > **Project:** `TgSync` · **Archetype:** `cli-tooling` · **Status:** `ACTIVE` · **Milestone:** `v1.0.0`  
-> **Navigation:** [Global Portfolio (`PORTFOLIO.md`)](https://github.com/meksico/agentic-library/blob/main/PORTFOLIO.md) · [SRS Baseline](./SRS.md) · [Telemetry Ledger](./.wbs/telemetry.jsonl) · **Last Synced:** `2026-12-17 07:46 UTC`
+> **Navigation:** [Global Portfolio (`PORTFOLIO.md`)](https://github.com/meksico/agentic-library/blob/main/PORTFOLIO.md) · [SRS Baseline](./SRS.md) · [Telemetry Ledger](./.wbs/telemetry.jsonl) · **Last Synced:** `2026-12-17 08:12 UTC`
 
 | Delivery & Velocity | Value | PM / PO Health Score | Value | Band |
 | :--- | :--- | :--- | :---: | :---: |
-| **Progress (`SP`)** | `██████████` `100.0%` (`70 / 70 SP` · `16/16` stories) | **Value Delivery Ratio (`VDR`)** | `74.1%` | `GREEN` |
-| **Active Speed** | `1.1 min/SP` (`54.69 SP/hr`) | **Governance Overhead Tax (`OHT`)** | `13.5%` | `GREEN` |
-| **Unit Economics** | Pure `~$0.26/SP` · Loaded TCO `~$0.26/SP` | **Rework Ratio (`RWR`)** | `12.4%` | `GREEN` |
-| **Total Spend (TCO)** | `20.23M` tok (`559k/19.42M/248k`) · `~$9.20` · Cache `97.2%` | **Cost Perf. Index (`CPI`)** | `1.00` | `GREEN` |
+| **Progress (`SP`)** | `██████████` `100.0%` (`73 / 73 SP` · `17/17` stories) | **Value Delivery Ratio (`VDR`)** | `73.4%` | `GREEN` |
+| **Active Speed** | `1.1 min/SP` (`53.84 SP/hr`) | **Governance Overhead Tax (`OHT`)** | `13.5%` | `GREEN` |
+| **Unit Economics** | Pure `~$0.29/SP` · Loaded TCO `~$0.29/SP` | **Rework Ratio (`RWR`)** | `13.1%` | `GREEN` |
+| **Total Spend (TCO)** | `25.80M` tok (`617k/24.91M/271k`) · `~$11.21` · Cache `97.6%` | **Cost Perf. Index (`CPI`)** | `1.00` | `GREEN` |
 | **Remaining Forecast** | Completed | **Calibration Source** | `Completed` | `AMBER` |
 
 | Cost Decomposition Bucket | Absolute Tokens | API-Eq. USD | Share (`%`) | Distribution | Band |
 | :--- | :---: | :---: | :---: | :--- | :---: |
-| **1. Planning & Discovery** *(SRS, arch, reading, plans)* | `7.46M` | `~$3.04` | `33.0%` | `███▌░░░░░░` | `AMBER` |
-| **2. Delivery & Coding** *(production code, UI, first-pass tests)* | `6.70M` | `~$3.79` | `41.1%` | `████░░░░░░` | `GREEN` |
-| **3. Verification & Rework** *(QA runs, test-fix loops, bugs)* | `3.15M` | `~$1.14` | `12.4%` | `█░░░░░░░░░` | `GREEN` |
-| **4. Governance & Ops** *(global rules, WBS/GitHub sync, git)* | `2.92M` | `~$1.24` | `13.5%` | `█▌░░░░░░░░` | `GREEN` |
-| **Total Project TCO (`Direct + Overhead`)** | **`20.23M`** | **`~$9.20`** | `100.0%` | `██████████` | **`AMBER`** |
+| **1. Planning & Discovery** *(SRS, arch, reading, plans)* | `9.72M` | `~$3.79` | `33.8%` | `███▌░░░░░░` | `AMBER` |
+| **2. Delivery & Coding** *(production code, UI, first-pass tests)* | `8.25M` | `~$4.44` | `39.6%` | `████░░░░░░` | `AMBER` |
+| **3. Verification & Rework** *(QA runs, test-fix loops, bugs)* | `4.15M` | `~$1.47` | `13.1%` | `█▌░░░░░░░░` | `GREEN` |
+| **4. Governance & Ops** *(global rules, WBS/GitHub sync, git)* | `3.68M` | `~$1.52` | `13.5%` | `█▌░░░░░░░░` | `GREEN` |
+| **Total Project TCO (`Direct + Overhead`)** | **`25.80M`** | **`~$11.21`** | `100.0%` | `██████████` | **`AMBER`** |
 <!-- WBS-SUMMARY-CARD:END -->
 
 ---
 
 ## 1. Executive Status Board
 
-- **Active Target:** `v2.9.0` ACP-First Telegram-Only Engine + Global Multi-Messenger Registry (`REQ-ACP-001..016`) — **Verified (`90/90` tests passing)**
-- **Next Up (Queued):** None — Epic `#15` (`v2.9.0`) complete (`100%` of planned stories shipped)
-- **Last Completed:** `v2.9.0` Story `#32` (`5 SP`) — Global Multi-Messenger Workspace & Channel Registry Adapter & Opt-In Git Sync (`REQ-ACP-016`): `src/registry.mjs` port/adapter for `~/.gemini/config/registry/`, portable `project_id` ↔ local path resolver (`machine.local.json` → `workspace_roots` + `.git/config` `repo_slug` / `folder_hints`), multi-messenger archival history (`history.jsonl`), opt-in fail-soft git sync (`manual` | `auto_commit` | `auto_push`), `/project` alias & rebind persistence, and CLI `topics [list|bind|migrate]` + `/status` visibility
+- **Active Target:** `v2.10.0` ACP-First Telegram-Only Engine + Unified Local Bot API Ops & Cache Pruning (`REQ-ACP-001..017`) — **Verified (`92/92` tests passing)**
+- **Next Up (Queued):** None — Epic `#15` (`v2.10.0`) complete (`100%` of planned stories shipped)
+- **Last Completed:** `v2.10.0` Story `#34` (`3 SP`) — Unified Local Bot API lifecycle CLI (`up`, `down`, `restart`, `logs`, `prune`), reboot-safe readiness wait (`waitForLocalBotApiReady`), and fail-closed auto-pruning of cached Telegram media files (`pruneLocalBotApiCache`, `inspectLocalBotApiCacheStats`) strictly preserving TDLib DB files (`REQ-ACP-017`)
 - **GitHub Project Board:** [TgSync Delivery Board (#8)](https://github.com/users/meksico/projects/8)
 - **Canonical Specification:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md)
 
@@ -41,8 +41,8 @@
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | [`#1`](https://github.com/meksico/TgSync/issues/1) Interactive Telegram Confirmation Bridge | `REQ-CONF-001..005`, `REQ-SEC-001..003` | `v1.0.0` | `Σ 16` | `16` | `DONE` |
 | [`#8`](https://github.com/meksico/TgSync/issues/8) Live Conversation Mirroring & Multi-Project Topic Streams | `REQ-STREAM-001..006`, `REQ-ROUTING-001..004`, `REQ-SETUP-001..002` | `v1.0.0` | `Σ 16` | `16` | `DONE` |
-| [`#15`](https://github.com/meksico/TgSync/issues/15) Two-Way Telegram Control & Production Hardening | `REQ-TWOWAY-001..002`, `REQ-ACP-011..016` | `v2.9.0` | `Σ 35` | `35` | `DONE` |
-| **Total** | **3 Epics · 5 Features · 15 Stories** | — | **67 SP** | **67 SP** | **100.0%** |
+| [`#15`](https://github.com/meksico/TgSync/issues/15) Two-Way Telegram Control & Production Hardening | `REQ-TWOWAY-001..002`, `REQ-ACP-011..017` | `v2.10.0` | `Σ 38` | `38` | `DONE` |
+| **Total** | **3 Epics · 5 Features · 16 Stories** | — | **70 SP** | **70 SP** | **100.0%** |
 
 ---
 
@@ -64,8 +64,8 @@
 | [`#12`](https://github.com/meksico/TgSync/issues/12) | **[FEAT] Per-Project Telegram Topic Routing** (Parent: `#8`) | Feature | P0 - Critical | Σ 8 | DONE | N/A (pre-telemetry) | v1.0.0 |
 | [`#13`](https://github.com/meksico/TgSync/issues/13) | Auto-topic creation, recovery & manual project routing overrides (`REQ-ROUTING-001..004`) | Story | P0 - Critical | 5 | DONE | N/A (pre-telemetry) | v1.0.0 |
 | [`#14`](https://github.com/meksico/TgSync/issues/14) | Interactive Forum Group / Threaded DM setup wizard & stream simulator (`REQ-SETUP-001`, `REQ-SETUP-002`) | Story | P0 - Critical | 3 | DONE | N/A (pre-telemetry) | v1.0.0 |
-| [`#15`](https://github.com/meksico/TgSync/issues/15) | **[EPIC] Two-Way Telegram Control & Production Hardening** (`REQ-TWOWAY-*`, `REQ-ACP-011..016`) | Epic | P1 - High | Σ 35 | DONE | — | v2.9.0 |
-| [`#16`](https://github.com/meksico/TgSync/issues/16) | **[FEAT] Two-Way Prompt Injection from Telegram Topics** (Parent: `#15`) | Feature | P1 - High | Σ 35 | DONE | — | v2.9.0 |
+| [`#15`](https://github.com/meksico/TgSync/issues/15) | **[EPIC] Two-Way Telegram Control & Production Hardening** (`REQ-TWOWAY-*`, `REQ-ACP-011..017`) | Epic | P1 - High | Σ 38 | DONE | — | v2.10.0 |
+| [`#16`](https://github.com/meksico/TgSync/issues/16) | **[FEAT] Two-Way Prompt Injection from Telegram Topics** (Parent: `#15`) | Feature | P1 - High | Σ 38 | DONE | — | v2.10.0 |
 | [`#17`](https://github.com/meksico/TgSync/issues/17) | Local Telegram daemon routing topic replies to Antigravity ConversationService (`REQ-TWOWAY-001`) | Story | P1 - High | 5 | DONE | — | v1.1.0 |
 | [`#18`](https://github.com/meksico/TgSync/issues/18) | Hybrid voice-note transcription/ACP audio & slash commands (`/status`, `/cancel`, `/new`, `/voice`) in Telegram (`REQ-ACP-006`, `REQ-ACP-011`) | Story | P2 - Medium | 5 | DONE | `1.70M (83k/1.57M/40k) · ~$0.99` | v2.4.0 |
 | [`#20`](https://github.com/meksico/TgSync/issues/20) | 3-Zone Autonomy Policy, `/autonomy` Control & `auto` Mode Support (`REQ-ACP-010`) | Story | P1 - High | 3 | DONE | — | v2.3.0 |
@@ -74,3 +74,4 @@
 | [`#26`](https://github.com/meksico/TgSync/issues/26) | Outbound files, images & video delivery from Antigravity back to Telegram (`REQ-ACP-014`) | Story | P1 - High | 5 | DONE | `2.65M (139k/2.46M/49k) · ~$1.43 ~est` | v2.7.0 |
 | [`#30`](https://github.com/meksico/TgSync/issues/30) | Local Telegram Bot API Server support (up to 2 GiB files, streaming & `--local` mode) (`REQ-ACP-015`) | Story | P1 - High | 5 | DONE | `6.68M (128k/6.49M/64k) · ~$2.81 ~est` | v2.8.0 |
 | [`#32`](https://github.com/meksico/TgSync/issues/32) | Global Multi-Messenger Workspace & Channel Registry Adapter & Opt-In Git Sync (`REQ-ACP-016`) | Story | P1 - High | 5 | DONE | `2.16M (59k/2.08M/25k) · ~$0.96 ~est` | v2.9.0 |
+| [`#34`](https://github.com/meksico/TgSync/issues/34) | Unified Local Bot API lifecycle CLI, startup readiness wait & auto-cache pruning (`REQ-ACP-017`) | Story | P1 - High | 3 | DONE | `5.57M (58k/5.49M/23k) · ~$2.01 ~est` | v2.10.0 |
