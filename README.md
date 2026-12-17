@@ -1,4 +1,4 @@
-# TgSync (`v2.9.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# TgSync (`v2.10.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -104,15 +104,14 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 
 ---
 
-## Large Files (> 20 MB / Up to 2 GiB) via Local Telegram Bot API Server (`v2.8.0`)
+## Large Files (> 20 MB / Up to 2 GiB) via Local Telegram Bot API Server (`v2.8.0` / `v2.10.0`)
 
-Standard cloud `https://api.telegram.org` enforces hard **20 MiB download** and **50 MiB upload** caps. To unlock files up to **2 GiB** (and **4 GiB** inbound for Premium senders) with zero-copy `--local` transfers and streaming I/O:
+Standard cloud `https://api.telegram.org` enforces hard **20 MiB download** and **50 MiB upload** caps. To unlock files up to **2 GiB** (and **4 GiB** inbound for Premium senders) with zero-copy `--local` transfers, unified lifecycle commands, and automatic media cache pruning:
 
 1. Obtain free `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` from [my.telegram.org](https://my.telegram.org) and put them in your local `.env`.
-2. Generate a loopback-only (`127.0.0.1:8081`) Docker Compose or `systemd --user` config:
+2. Start the loopback-only (`127.0.0.1:8081`) Local Bot API Server container (auto-generates `.state/docker-compose.local-api.yml`):
    ```bash
-   npm run local-api -- generate-compose --write docker-compose.local-api.yml
-   docker compose -f docker-compose.local-api.yml up -d
+   npm run local-api -- up
    ```
 3. Migrate your bot off the cloud API once:
    ```bash
@@ -122,9 +121,17 @@ Standard cloud `https://api.telegram.org` enforces hard **20 MiB download** and 
    ```env
    TELEGRAM_API_BASE=http://127.0.0.1:8081
    TELEGRAM_API_LOCAL_MODE=true
-   TELEGRAM_API_LOCAL_FILE_ROOTS=./.state/telegram-bot-api
+   TELEGRAM_API_LOCAL_FILE_ROOTS=/var/lib/telegram-bot-api
+   TELEGRAM_API_CACHE_PRUNE_ENABLED=true
+   TELEGRAM_API_CACHE_MAX_AGE_HOURS=24
    ```
-5. Verify with `npm run local-api -- status` or `/status` in Telegram.
+5. Manage lifecycle & cache anytime via TgSync CLI:
+   ```bash
+   npm run local-api -- status           # Endpoint, --local mode, cache usage & bot connectivity
+   npm run local-api -- logs --tail 50   # Tail container logs
+   npm run local-api -- restart          # Restart container
+   npm run local-api -- prune --dry-run  # Preview reclaimable cached media (never touches TDLib DB)
+   ```
 
 ---
 
@@ -136,7 +143,7 @@ npm run daemon                # Start ACP-First Telegram host (add -- --legacy f
 npm run status                # Full runtime diagnostics (Node, agy, ACP sessions, service, bot, hooks)
 npm run limits                # Live Antigravity model quotas & reset timers (add -- --json for JSON)
 npm run send-file -- <path>   # Send a workspace/tmp/artifact file, image, audio or video to Telegram
-npm run local-api -- status   # Local Bot API Server ops (status, logout, generate-compose, generate-service)
+npm run local-api -- status   # Local Bot API ops (status, up, down, restart, logs, prune, logout, generate-*)
 npm run install-service       # Install & enable systemd --user background service (Linux)
 npm run uninstall-service     # Stop & remove systemd --user service
 npm run setup-topics          # Configure a Telegram Forum Group or Bot Threaded Mode

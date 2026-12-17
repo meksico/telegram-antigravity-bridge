@@ -66,11 +66,15 @@ import {
   createTelegramClientFromConfig,
 } from '../src/telegram.mjs';
 import {
+  DEFAULT_LOCAL_BOT_API_DATA_DIR,
+  DEFAULT_LOCAL_CACHE_MAX_AGE_HOURS,
   buildLocalBotApiEnvSnippet,
   formatTelegramApiSummary,
   generateLocalBotApiCompose,
   generateLocalBotApiSystemdUnit,
   inspectLocalBotApiStatus,
+  pruneLocalBotApiCache,
+  runLocalBotApiComposeAction,
 } from '../src/local-bot-api.mjs';
 import {
   DEFAULT_OUTBOUND_MAX_BYTES,
@@ -87,13 +91,13 @@ TgSync v${APP_VERSION} — ACP-First Telegram Host for Google Antigravity
 Usage:
   node bin/tgsync.mjs <command> [options]
 
-Primary Commands (v2.8 ACP-First, Zero-SSH):
+Primary Commands (v2.10 ACP-First, Zero-SSH):
   setup                         Interactive wizard (Bot Token, Chat ID, disable legacy hooks)
   daemon [--legacy]             Start the ACP-First Telegram host (default) or legacy daemon
   status                        Show runtime diagnostics, ACP/agy health, sessions, service & bot status
   limits [--json]               Show live Antigravity model quotas & reset timers (zero LLM tokens)
   send-file <path> [options]    Send a workspace/tmp/artifact file, image, audio or video to Telegram
-  local-api <subcommand>        Local Bot API Server ops (status, logout, generate-compose, generate-service)
+  local-api <subcommand>        Local Bot API ops (status, up, down, restart, logs, prune, logout, generate-*)
   install-service               Install & enable reboot-safe systemd --user service (Linux)
   uninstall-service             Stop & remove systemd --user service
   topics [list|bind|migrate|setup|clear]  Manage global registry & Telegram topic routing
@@ -1036,9 +1040,70 @@ async function runLocalApi(args = []) {
   const sub = String(args[0] || 'status').trim().toLowerCase();
   const rest = args.slice(1);
 
+  if (sub === 'up' || sub === 'down' || sub === 'restart' || sub === 'logs') {
+    const port = Number.parseInt(readFlagValue(rest, ['--port', '-p'], '8081'), 10) || 8081;
+    const dataDir = readFlagValue(rest, ['--data-dir'], DEFAULT_LOCAL_BOT_API_DATA_DIR);
+    const composeFile = readFlagValue(rest, ['--file', '-f'], '');
+    const tail = Number.parseInt(readFlagValue(rest, ['--tail', '-n'], '50'), 10) || 50;
+    const res = runLocalBotApiComposeAction(sub, {
+      rootDir: ROOT_DIR,
+      composeFile,
+      envFile: ENV_FILE,
+      port,
+      dataDir,
+      tail,
+    });
+    if (res.generated) {
+      console.log(`✅ Generated loopback Local Bot API compose file: ${res.composeFile}`);
+    }
+    if (res.output) {
+      console.log(res.output);
+    }
+    if (sub !== 'logs') {
+      console.log(`✅ Local Bot API \`${sub}\` completed (${res.composeFile}).`);
+    }
+    return;
+  }
+
+  if (sub === 'prune') {
+    const cfg = loadConfig();
+    const dryRun = rest.includes('--dry-run');
+    const asJson = rest.includes('--json');
+    const maxAgeArg = readFlagValue(rest, ['--max-age-hours', '--hours'], '');
+    const maxAgeHours = maxAgeArg !== ''
+      ? Number(maxAgeArg)
+      : (cfg.telegram?.cacheMaxAgeHours ?? DEFAULT_LOCAL_CACHE_MAX_AGE_HOURS);
+    const roots = cfg.telegram?.localFileRoots ?? [];
+    if (roots.length === 0) {
+      console.error(
+        '❌ TELEGRAM_API_LOCAL_FILE_ROOTS is empty. Set TELEGRAM_API_LOCAL_FILE_ROOTS (e.g. /var/lib/telegram-bot-api) in .env so pruning stays strictly confined.'
+      );
+      process.exitCode = 1;
+      return;
+    }
+    const res = pruneLocalBotApiCache({
+      localFileRoots: roots,
+      maxAgeHours,
+      dryRun,
+    });
+    if (asJson) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    const prefix = dryRun ? '🧪 [Dry Run] Would prune' : '🧹 Pruned';
+    console.log(
+      `${prefix} ${res.deleted} of ${res.scanned} cached media file(s) older than ${res.maxAgeHours}h ` +
+      `(${formatBytesCompact(res.freedBytes)} ${dryRun ? 'reclaimable' : 'freed'}, ${res.skipped} fresh kept).`
+    );
+    if (res.errors.length > 0) {
+      console.error(`⚠️ ${res.errors.length} error(s): ${res.errors.join('; ')}`);
+    }
+    return;
+  }
+
   if (sub === 'generate-compose' || sub === 'compose') {
     const port = Number.parseInt(readFlagValue(rest, ['--port', '-p'], '8081'), 10) || 8081;
-    const dataDir = readFlagValue(rest, ['--data-dir'], './.state/telegram-bot-api');
+    const dataDir = readFlagValue(rest, ['--data-dir'], DEFAULT_LOCAL_BOT_API_DATA_DIR);
     const writePath = readFlagValue(rest, ['--write', '-o'], '');
     const compose = generateLocalBotApiCompose({ port, dataDir });
     if (writePath) {
@@ -1106,6 +1171,12 @@ async function runLocalApi(args = []) {
     console.log(`Local Mode     : ${report.localMode ? '✅ Enabled (--local zero-copy)' : 'Disabled (HTTP streaming)'}`);
     if (report.localFileRoots.length > 0) {
       console.log(`Local Roots    : ${report.localFileRoots.join(', ')}`);
+      const pruneTag = report.cache.pruneEnabled
+        ? `auto-prune >${report.cache.maxAgeHours}h`
+        : 'auto-prune off';
+      console.log(
+        `Local Cache    : ${report.cache.fileCount} media file(s) · ${formatBytesCompact(report.cache.totalBytes)} (${pruneTag})`
+      );
     }
     console.log(
       `Inbound Caps   : voice=${formatBytesCompact(report.limits.voiceMaxBytes)}, ` +
@@ -1124,7 +1195,7 @@ async function runLocalApi(args = []) {
   }
 
   console.error(
-    `❌ Unknown local-api subcommand "${sub}". Use: status [--json] | logout [--confirm] | generate-compose [--port 8081] [--write <file>] | generate-service [--port 8081]`
+    `❌ Unknown local-api subcommand "${sub}". Use: status [--json] | up | down | restart | logs [--tail N] | prune [--max-age-hours N] [--dry-run] | logout [--confirm] | generate-compose [--port 8081] [--write <file>] | generate-service [--port 8081]`
   );
   process.exitCode = 1;
 }

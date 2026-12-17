@@ -48,7 +48,12 @@ import {
   formatToolUpdateHtml,
   formatVoiceTranscriptHtml,
 } from './telegram.mjs';
-import { formatTelegramApiSummary } from './local-bot-api.mjs';
+import {
+  DEFAULT_LOCAL_CACHE_PRUNE_INTERVAL_MS,
+  formatTelegramApiSummary,
+  pruneLocalBotApiCache,
+  waitForLocalBotApiReady,
+} from './local-bot-api.mjs';
 import {
   DEFAULT_BLOCKED_DOCUMENT_EXTENSIONS,
   DEFAULT_DOCUMENT_MAX_BYTES,
@@ -3163,11 +3168,62 @@ export async function runAcpDaemon(
     `(mode=${config.acp?.defaultMode || 'default'}, verbosity=${config.acp?.verbosity || 'compact'})`
   );
 
+  // Reboot-safe readiness wait when connected to a loopback Local Telegram Bot API Server (REQ-ACP-017)
+  if (
+    !providedTgClient &&
+    config.telegram?.isCustomApiBase &&
+    config.telegram?.isLoopback &&
+    (config.telegram?.readyWaitMs ?? 15_000) > 0
+  ) {
+    const waitRes = await waitForLocalBotApiReady({
+      apiBase: config.telegram.apiBase,
+      timeoutMs: config.telegram.readyWaitMs,
+    });
+    if (waitRes.ready && waitRes.attempts > 1) {
+      console.error(
+        `[tgsync] Local Bot API Server (${config.telegram.apiBase}) became ready after ${waitRes.elapsedMs}ms.`
+      );
+    } else if (!waitRes.ready) {
+      console.error(
+        `[tgsync] Local Bot API Server (${config.telegram.apiBase}) not ready after ${waitRes.elapsedMs}ms (${waitRes.error || 'timeout'}) — continuing with poll retries.`
+      );
+    }
+  }
+
   // Register Telegram slash-command autocomplete menu (best-effort)
   if (typeof tgClient.setMyCommands === 'function') {
     await tgClient.setMyCommands({ commands: BOT_COMMANDS }).catch((err) => {
       console.error('[tgsync] Could not register Telegram bot commands:', err?.message || err);
     });
+  }
+
+  // Automatic fail-closed pruning of stale cached media in Local Bot API Server storage (REQ-ACP-017)
+  let cachePruneTimer = null;
+  const runCachePrune = () => {
+    try {
+      const res = pruneLocalBotApiCache({
+        localFileRoots: config.telegram?.localFileRoots ?? [],
+        maxAgeHours: config.telegram?.cacheMaxAgeHours ?? 24,
+      });
+      if (res.deleted > 0) {
+        console.error(
+          `[tgsync] Pruned ${res.deleted} stale Local Bot API media file(s) (freed ${formatBytesCompact(res.freedBytes)}).`
+        );
+      }
+    } catch (err) {
+      console.error('[tgsync] Local Bot API cache prune error:', err?.message || err);
+    }
+  };
+  if (
+    config.telegram?.localMode &&
+    config.telegram?.cachePruneEnabled &&
+    Array.isArray(config.telegram?.localFileRoots) &&
+    config.telegram.localFileRoots.length > 0 &&
+    (config.telegram?.cacheMaxAgeHours ?? 24) > 0
+  ) {
+    runCachePrune();
+    cachePruneTimer = setInterval(runCachePrune, DEFAULT_LOCAL_CACHE_PRUNE_INTERVAL_MS);
+    cachePruneTimer.unref?.();
   }
 
   writeDaemonPid(
@@ -3263,6 +3319,7 @@ export async function runAcpDaemon(
       }
     }
   } finally {
+    if (cachePruneTimer) clearInterval(cachePruneTimer);
     process.removeListener('SIGINT', onStop);
     process.removeListener('SIGTERM', onStop);
     if (signal) signal.removeEventListener('abort', onStop);

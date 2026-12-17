@@ -24,7 +24,11 @@ import {
   formatTelegramApiSummary,
   generateLocalBotApiCompose,
   generateLocalBotApiSystemdUnit,
+  inspectLocalBotApiCacheStats,
   inspectLocalBotApiStatus,
+  pruneLocalBotApiCache,
+  runLocalBotApiComposeAction,
+  waitForLocalBotApiReady,
 } from '../src/local-bot-api.mjs';
 import { validateOutboundFile } from '../src/outbound.mjs';
 import { classifyDocumentTypeFromFile, prepareDocumentStagingTarget } from '../src/document.mjs';
@@ -602,4 +606,211 @@ test('REQ-ACP-015 (#30): local-bot-api templates bind loopback only, contain zer
     env: { ...process.env, TELEGRAM_BOT_TOKEN: '123:DUMMY' },
   });
   assert.match(logoutDry.stdout, /--confirm/);
+});
+
+test('REQ-ACP-017 (#34): pruneLocalBotApiCache & inspectLocalBotApiCacheStats prune only stale media files and preserve TDLib DB & symlinks', async () => {
+  const tmpDir = makeTmpDir();
+  const botApiRoot = path.join(tmpDir, 'telegram-bot-api');
+  const outsideDir = path.join(tmpDir, 'outside');
+  const botTokenDir = path.join(botApiRoot, '123456:FAKE_TOKEN');
+  const docsDir = path.join(botTokenDir, 'documents');
+  const videosDir = path.join(botTokenDir, 'videos');
+  const tmpSubDir = path.join(botApiRoot, '.tmp');
+  fs.mkdirSync(docsDir, { recursive: true });
+  fs.mkdirSync(videosDir, { recursive: true });
+  fs.mkdirSync(tmpSubDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const nowMs = Date.now();
+  const oldTime = new Date(nowMs - 48 * 60 * 60 * 1000);
+  const freshTime = new Date(nowMs - 10 * 60 * 1000);
+
+  const tdBinlog = path.join(botTokenDir, 'td.binlog');
+  const dbSqlite = path.join(botTokenDir, 'db.sqlite');
+  const oldDoc = path.join(docsDir, 'file_old.pdf');
+  const freshVideo = path.join(videosDir, 'file_fresh.mp4');
+  const oldTmp = path.join(tmpSubDir, 'upload_stale.part');
+  const outsideSecret = path.join(outsideDir, 'keep.txt');
+  const symlinkInDocs = path.join(docsDir, 'sym_escape.txt');
+
+  fs.writeFileSync(tdBinlog, 'tdlib-binlog-state');
+  fs.writeFileSync(dbSqlite, 'sqlite-state');
+  fs.writeFileSync(oldDoc, Buffer.alloc(10_000, 0x41));
+  fs.writeFileSync(freshVideo, Buffer.alloc(25_000, 0x42));
+  fs.writeFileSync(oldTmp, Buffer.alloc(5_000, 0x43));
+  fs.writeFileSync(outsideSecret, 'never delete outside target');
+  fs.symlinkSync(outsideSecret, symlinkInDocs);
+
+  fs.utimesSync(tdBinlog, oldTime, oldTime);
+  fs.utimesSync(dbSqlite, oldTime, oldTime);
+  fs.utimesSync(oldDoc, oldTime, oldTime);
+  fs.utimesSync(oldTmp, oldTime, oldTime);
+  fs.utimesSync(freshVideo, freshTime, freshTime);
+
+  try {
+    // Empty roots -> safe fail-closed no-op
+    const emptyRes = pruneLocalBotApiCache({ localFileRoots: [], maxAgeHours: 0 });
+    assert.equal(emptyRes.scanned, 0);
+    assert.equal(emptyRes.deleted, 0);
+
+    // Inspect stats counts ONLY media/temp files (excludes td.binlog, db.sqlite & symlinks)
+    const stats = inspectLocalBotApiCacheStats({ localFileRoots: [botApiRoot] });
+    assert.equal(stats.fileCount, 3);
+    assert.equal(stats.totalBytes, 40_000);
+
+    // Dry run identifies stale media without deleting anything
+    const dryRes = pruneLocalBotApiCache({
+      localFileRoots: [botApiRoot],
+      maxAgeHours: 24,
+      dryRun: true,
+      nowMs,
+    });
+    assert.equal(dryRes.scanned, 3);
+    assert.equal(dryRes.deleted, 2);
+    assert.equal(dryRes.skipped, 1);
+    assert.equal(dryRes.freedBytes, 15_000);
+    assert.equal(fs.existsSync(oldDoc), true);
+    assert.equal(fs.existsSync(oldTmp), true);
+
+    // Live prune deletes oldDoc + oldTmp, preserves freshVideo, td.binlog, db.sqlite & outside target
+    const liveRes = pruneLocalBotApiCache({
+      localFileRoots: [botApiRoot],
+      maxAgeHours: 24,
+      dryRun: false,
+      nowMs,
+    });
+    assert.equal(liveRes.deleted, 2);
+    assert.equal(liveRes.freedBytes, 15_000);
+    assert.equal(liveRes.errors.length, 0);
+    assert.equal(fs.existsSync(oldDoc), false);
+    assert.equal(fs.existsSync(oldTmp), false);
+    assert.equal(fs.existsSync(freshVideo), true);
+    assert.equal(fs.existsSync(tdBinlog), true);
+    assert.equal(fs.existsSync(dbSqlite), true);
+    assert.equal(fs.existsSync(outsideSecret), true);
+    assert.equal(fs.lstatSync(symlinkInDocs).isSymbolicLink(), true);
+
+    // CLI `local-api prune --dry-run --json` works cleanly
+    const binPath = path.resolve('bin/tgsync.mjs');
+    const cliOut = await execFileAsync(process.execPath, [binPath, 'local-api', 'prune', '--dry-run', '--json', '--max-age-hours', '0'], {
+      env: {
+        ...process.env,
+        TELEGRAM_API_BASE: 'http://127.0.0.1:8081',
+        TELEGRAM_API_LOCAL_MODE: 'true',
+        TELEGRAM_API_LOCAL_FILE_ROOTS: botApiRoot,
+      },
+    });
+    const parsed = JSON.parse(cliOut.stdout);
+    assert.equal(parsed.dryRun, true);
+    assert.equal(parsed.scanned, 1);
+    assert.equal(parsed.deleted, 1);
+    assert.equal(fs.existsSync(freshVideo), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-017 (#34): waitForLocalBotApiReady retries boot ECONNREFUSED, runLocalBotApiComposeAction orchestrates docker compose & loadConfig parses ops vars', async () => {
+  const tmpDir = makeTmpDir();
+  const emptyEnv = path.join(tmpDir, '.env');
+  const emptyLocal = path.join(tmpDir, 'local.json');
+  fs.writeFileSync(emptyEnv, 'TELEGRAM_API_ID=123\nTELEGRAM_API_HASH=abc\n');
+  fs.writeFileSync(emptyLocal, '{}');
+
+  try {
+    // 1. waitForLocalBotApiReady skips cloud API immediately
+    const cloudWait = await waitForLocalBotApiReady({ apiBase: DEFAULT_TELEGRAM_API_BASE });
+    assert.equal(cloudWait.ready, true);
+    assert.equal(cloudWait.skipped, true);
+
+    // 2. Retries connection refused until server responds with HTTP 404 JSON
+    let calls = 0;
+    const readyRes = await waitForLocalBotApiReady({
+      apiBase: 'http://127.0.0.1:8081',
+      timeoutMs: 2000,
+      intervalMs: 50,
+      fetchImpl: async () => {
+        calls += 1;
+        if (calls < 3) throw new Error('fetch failed: ECONNREFUSED');
+        return { ok: false, status: 404 };
+      },
+    });
+    assert.equal(readyRes.ready, true);
+    assert.equal(readyRes.attempts, 3);
+
+    // 3. Times out cleanly when unreachable
+    const timeoutRes = await waitForLocalBotApiReady({
+      apiBase: 'http://127.0.0.1:8081',
+      timeoutMs: 120,
+      intervalMs: 50,
+      fetchImpl: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    });
+    assert.equal(timeoutRes.ready, false);
+    assert.match(timeoutRes.error, /ECONNREFUSED/);
+
+    // 4. runLocalBotApiComposeAction auto-generates compose file on `up` & passes exact argv without shell
+    const execCalls = [];
+    const upRes = runLocalBotApiComposeAction('up', {
+      rootDir: tmpDir,
+      envFile: emptyEnv,
+      execImpl: (bin, args) => {
+        execCalls.push({ bin, args });
+        return 'Container tgsync-telegram-bot-api Started\n';
+      },
+    });
+    assert.equal(upRes.generated, true);
+    assert.equal(fs.existsSync(upRes.composeFile), true);
+    assert.equal(execCalls.length, 1);
+    assert.equal(execCalls[0].bin, 'docker');
+    assert.deepEqual(execCalls[0].args, [
+      'compose',
+      '--env-file',
+      emptyEnv,
+      '-f',
+      upRes.composeFile,
+      'up',
+      '-d',
+    ]);
+
+    // Falls back to `sudo -n docker` when docker socket denies permission
+    const sudoCalls = [];
+    const logsRes = runLocalBotApiComposeAction('logs', {
+      rootDir: tmpDir,
+      envFile: emptyEnv,
+      tail: 25,
+      execImpl: (bin, args) => {
+        sudoCalls.push({ bin, args });
+        if (bin === 'docker') {
+          const e = new Error('permission denied while trying to connect to the Docker daemon socket');
+          throw e;
+        }
+        return 'bot-api log line\n';
+      },
+    });
+    assert.equal(logsRes.usedSudo, true);
+    assert.equal(logsRes.output, 'bot-api log line');
+    assert.equal(sudoCalls[1].bin, 'sudo');
+    assert.deepEqual(sudoCalls[1].args.slice(-3), ['logs', '--tail', '25']);
+
+    // 5. loadConfig parses new ops env variables deterministically
+    const cfg = loadConfig({
+      envFile: emptyEnv,
+      localConfigFile: emptyLocal,
+      env: {
+        TELEGRAM_API_BASE: 'http://127.0.0.1:8081',
+        TELEGRAM_API_LOCAL_MODE: 'true',
+        TELEGRAM_API_LOCAL_FILE_ROOTS: '/var/lib/telegram-bot-api',
+        TGSYNC_LOCAL_API_WAIT_MS: '25000',
+        TELEGRAM_API_CACHE_PRUNE_ENABLED: 'true',
+        TELEGRAM_API_CACHE_MAX_AGE_HOURS: '12',
+      },
+    });
+    assert.equal(cfg.telegram.readyWaitMs, 25_000);
+    assert.equal(cfg.telegram.cachePruneEnabled, true);
+    assert.equal(cfg.telegram.cacheMaxAgeHours, 12);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
