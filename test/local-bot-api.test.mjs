@@ -396,6 +396,32 @@ test('REQ-ACP-015 (#30): --local uploads use zero-copy file:// URI with automati
     assert.equal(dockerFallbackCalls[0].isFormData, false);
     assert.equal(dockerFallbackCalls[1].isFormData, true);
 
+    // 2c. sendVideo forwards explicit width, height, duration & supports_streaming for 9:16 playback
+    const vidCalls = [];
+    const vidClient = createTelegramClient('123:ABC', {
+      apiBase: 'https://api.telegram.org',
+      fetchImpl: async (url, init) => {
+        vidCalls.push({ url, form: init.body });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, result: { message_id: 904 } }),
+        };
+      },
+    });
+    const vidRes = await vidClient.sendVideo({
+      chatId: '42',
+      filePath: sampleFile,
+      width: 1080,
+      height: 1920,
+      duration: 129,
+    });
+    assert.equal(vidRes.message_id, 904);
+    assert.equal(vidCalls[0].form.get('width'), '1080');
+    assert.equal(vidCalls[0].form.get('height'), '1920');
+    assert.equal(vidCalls[0].form.get('duration'), '129');
+    assert.equal(vidCalls[0].form.get('supports_streaming'), 'true');
+
     // 3. logOut() & close() methods
     const lifecycleCalls = [];
     const lcClient = createTelegramClient('123:ABC', {
