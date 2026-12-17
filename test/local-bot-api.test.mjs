@@ -361,6 +361,41 @@ test('REQ-ACP-015 (#30): --local uploads use zero-copy file:// URI with automati
     assert.equal(fallbackCalls[0].isFormData, false);
     assert.equal(fallbackCalls[1].isFormData, true);
 
+    // 2b. Fallback on Docker Local Bot API Server "Bad Request: can't find real file path"
+    const dockerFallbackCalls = [];
+    const dockerFallbackClient = createTelegramClient('123:ABC', {
+      apiBase: 'http://127.0.0.1:8081',
+      localMode: true,
+      fetchImpl: async (url, init) => {
+        dockerFallbackCalls.push({ url, isFormData: init.body instanceof FormData });
+        if (dockerFallbackCalls.length === 1) {
+          return {
+            ok: false,
+            status: 400,
+            json: async () => ({
+              ok: false,
+              error_code: 400,
+              description: "Bad Request: can't find real file path",
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, result: { message_id: 903 } }),
+        };
+      },
+    });
+
+    const dockerFbRes = await dockerFallbackClient.sendDocument({
+      chatId: '42',
+      filePath: sampleFile,
+    });
+    assert.equal(dockerFbRes.message_id, 903);
+    assert.equal(dockerFallbackCalls.length, 2);
+    assert.equal(dockerFallbackCalls[0].isFormData, false);
+    assert.equal(dockerFallbackCalls[1].isFormData, true);
+
     // 3. logOut() & close() methods
     const lifecycleCalls = [];
     const lcClient = createTelegramClient('123:ABC', {

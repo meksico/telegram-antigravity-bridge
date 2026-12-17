@@ -666,7 +666,7 @@ export function formatVoiceTranscriptHtml({
 function isLocalUriFallbackError(err) {
   if (!err || err.statusCode !== 400) return false;
   const msg = String(err.message || '');
-  return /failed to get HTTP URL content|wrong file identifier|wrong remote file identifier|file not found|can't open|no such file|invalid file/i.test(
+  return /failed to get HTTP URL content|wrong file identifier|wrong remote file identifier|file not found|can't open|can't find real file path|can't find file|wrong file path|failed to get local file|no such file|invalid file/i.test(
     msg
   );
 }
