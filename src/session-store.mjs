@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ACP_SESSIONS_FILE, ROOT_DIR, STATE_DIR } from './config.mjs';
+import {
+  discoverRegistryWorkspaces,
+  findRegistryWorkspaceByAlias,
+} from './registry.mjs';
 import { makeTopicKey } from './runtime.mjs';
 
 function readJsonSafe(filePath, fallback) {
@@ -153,6 +157,12 @@ export function discoverWorkspaces(config = {}) {
     }
   }
 
+  if (config.registry?.enabled) {
+    for (const regWs of discoverRegistryWorkspaces(config)) {
+      addCandidate(regWs.path);
+    }
+  }
+
   return Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -180,6 +190,12 @@ export function resolveWorkspaceInput(input, config = {}) {
   const lower = trimmed.toLowerCase();
   const ci = workspaces.find((w) => w.name.toLowerCase() === lower);
   if (ci) return ci;
+
+  // 2b. Match global registry project_id / aliases / folder_hints
+  if (config.registry?.enabled) {
+    const byAlias = findRegistryWorkspaceByAlias(trimmed, config);
+    if (byAlias) return { name: byAlias.name, path: byAlias.path };
+  }
 
   // 3. Relative path under projectsRoot
   const projectsRoot = expandPath(config.acp?.projectsRoot || path.dirname(ROOT_DIR));

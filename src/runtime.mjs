@@ -4,6 +4,7 @@ import path from 'node:path';
 import { isLoopbackAddress, normalizeLsAddress } from './antigravity.mjs';
 import { STATE_DIR } from './config.mjs';
 import { extractProjectIdentity, loadTopicsState } from './routing.mjs';
+import { findTelegramTopicInRegistry } from './registry.mjs';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -328,6 +329,23 @@ export function resolveProjectForTelegramMessage({
   }
 
   if (messageThreadId != null) {
+    if (config?.registry?.enabled) {
+      const regHit = findTelegramTopicInRegistry({ chatId, messageThreadId }, config);
+      if (regHit?.active && regHit.workspacePath) {
+        const matchingRuntime = Object.values(runtime.projects).find(
+          (p) => p.workspacePath && p.workspacePath === regHit.workspacePath && p.projectId
+        );
+        return {
+          chatId: String(chatId),
+          messageThreadId: Number(messageThreadId),
+          workspacePath: regHit.workspacePath,
+          projectName: regHit.projectName || 'Project',
+          projectId: matchingRuntime?.projectId || '',
+          lastConversationId: matchingRuntime?.lastConversationId || '',
+        };
+      }
+    }
+
     const topicsState = loadTopicsState(path.join(stateDir, 'topics.json'));
     for (const topic of Object.values(topicsState.topics)) {
       if (

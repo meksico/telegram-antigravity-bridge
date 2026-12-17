@@ -13,6 +13,11 @@ import {
   OUTBOUND_MAX_FILES_CEILING,
 } from './outbound.mjs';
 import {
+  DEFAULT_MACHINE_LOCAL_FILE,
+  DEFAULT_REGISTRY_DIR,
+  VALID_REGISTRY_SYNC_MODES,
+} from './registry.mjs';
+import {
   DEFAULT_CLOUD_DOWNLOAD_TIMEOUT_MS,
   DEFAULT_CLOUD_UPLOAD_TIMEOUT_MS,
   DEFAULT_LOCAL_DOWNLOAD_TIMEOUT_MS,
@@ -29,7 +34,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.8.0';
+export const APP_VERSION = '2.9.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -277,6 +282,48 @@ export function loadConfig(overrides = {}) {
     const parsedThreadId = Number.parseInt(String(routing.defaultThreadId), 10);
     routing.defaultThreadId = Number.isInteger(parsedThreadId) && parsedThreadId > 0 ? parsedThreadId : null;
   }
+
+  const registry = {
+    enabled: true,
+    dir: DEFAULT_REGISTRY_DIR,
+    machineLocalFile: DEFAULT_MACHINE_LOCAL_FILE,
+    transportId: '',
+    syncMode: '',
+    syncRemote: '',
+    syncBranch: '',
+    ...(defaultCfg.registry ?? {}),
+    ...(localCfg.registry ?? {}),
+    ...(overrides.registry ?? {}),
+  };
+  const envRegEnabled = getEnv('TGSYNC_REGISTRY_ENABLED').trim().toLowerCase();
+  if (envRegEnabled === 'true' || envRegEnabled === '1') registry.enabled = true;
+  else if (envRegEnabled === 'false' || envRegEnabled === '0') registry.enabled = false;
+  else registry.enabled = registry.enabled !== false;
+
+  const envRegDir = (getEnv('TGSYNC_REGISTRY_DIR') || getEnv('AGENTIC_REGISTRY_DIR')).trim();
+  if (envRegDir) registry.dir = envRegDir;
+  if (!registry.dir) registry.dir = DEFAULT_REGISTRY_DIR;
+
+  const envMachineLocal = getEnv('TGSYNC_MACHINE_LOCAL_FILE').trim();
+  if (envMachineLocal) registry.machineLocalFile = envMachineLocal;
+  if (!registry.machineLocalFile) registry.machineLocalFile = DEFAULT_MACHINE_LOCAL_FILE;
+
+  const envTransportId = getEnv('TGSYNC_REGISTRY_TRANSPORT_ID').trim();
+  if (envTransportId) registry.transportId = envTransportId;
+
+  const envSyncMode = getEnv('TGSYNC_REGISTRY_SYNC_MODE').trim().toLowerCase();
+  if (VALID_REGISTRY_SYNC_MODES.has(envSyncMode)) {
+    registry.syncMode = envSyncMode;
+  } else {
+    const curMode = String(registry.syncMode ?? '').trim().toLowerCase();
+    registry.syncMode = VALID_REGISTRY_SYNC_MODES.has(curMode) ? curMode : '';
+  }
+
+  const envSyncRemote = getEnv('TGSYNC_REGISTRY_SYNC_REMOTE').trim();
+  if (envSyncRemote) registry.syncRemote = envSyncRemote;
+
+  const envSyncBranch = getEnv('TGSYNC_REGISTRY_SYNC_BRANCH').trim();
+  if (envSyncBranch) registry.syncBranch = envSyncBranch;
 
   const daemon = {
     engine: 'acp',
@@ -589,6 +636,7 @@ export function loadConfig(overrides = {}) {
     outbound,
     daemon,
     routing,
+    registry,
     stream,
     triggers,
     riskyCommandPatterns: localCfg.riskyCommandPatterns ?? defaultCfg.riskyCommandPatterns ?? [],

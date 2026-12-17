@@ -85,6 +85,15 @@
     "topicNamePrefix": "",
     "projects": {}
   },
+  "registry": {
+    "enabled": true,
+    "dir": "~/.gemini/config/registry",
+    "machineLocalFile": "~/.gemini/config/machine.local.json",
+    "transportId": "",
+    "syncMode": "",
+    "syncRemote": "",
+    "syncBranch": ""
+  },
   "stream": {
     "enabled": true,
     "backfillOnAttach": "latest_turn",
