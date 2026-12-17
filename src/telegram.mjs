@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -671,6 +673,56 @@ function isLocalUriFallbackError(err) {
   );
 }
 
+/**
+ * Best-effort local video metadata probe (`width`, `height`, `duration`) via `ffprobe`
+ * so Telegram Bot API `sendVideo` preserves native vertical (`9:16`) / horizontal aspect ratios
+ * instead of collapsing vertical clips into a square `1:1` preview box (`REQ-ACP-014`).
+ */
+export function probeVideoMetadata(filePath = '') {
+  if (!filePath) return {};
+  const candidates = ['ffprobe', path.join(os.homedir(), '.local', 'bin', 'ffprobe')];
+  for (const bin of candidates) {
+    try {
+      const raw = execFileSync(
+        bin,
+        [
+          '-v',
+          'error',
+          '-select_streams',
+          'v:0',
+          '-show_entries',
+          'stream=width,height:stream_tags=rotate:stream_side_data=rotation:format=duration',
+          '-of',
+          'json',
+          filePath,
+        ],
+        { encoding: 'utf8', timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      const parsed = JSON.parse(raw || '{}');
+      const stream = Array.isArray(parsed.streams) ? parsed.streams[0] : null;
+      let width = Number(stream?.width || 0);
+      let height = Number(stream?.height || 0);
+      const rotTag = Number(stream?.tags?.rotate ?? 0);
+      const rotSide = Array.isArray(stream?.side_data_list)
+        ? Number(stream.side_data_list.find((d) => d?.rotation != null)?.rotation ?? 0)
+        : 0;
+      const rotation = Math.abs(rotTag || rotSide) % 360;
+      if ((rotation === 90 || rotation === 270) && width > 0 && height > 0) {
+        [width, height] = [height, width];
+      }
+      const duration = Math.round(Number(parsed?.format?.duration || 0));
+      const out = {};
+      if (Number.isFinite(width) && width > 0) out.width = width;
+      if (Number.isFinite(height) && height > 0) out.height = height;
+      if (Number.isFinite(duration) && duration > 0) out.duration = duration;
+      return out;
+    } catch {
+      // Try next candidate or fail-soft when ffprobe is unavailable / mock file
+    }
+  }
+  return {};
+}
+
 export function createTelegramClient(
   botToken,
   {
@@ -1159,11 +1211,29 @@ export function createTelegramClient(
       mimeType = 'video/mp4',
       caption = '',
       parseMode = 'HTML',
+      width = null,
+      height = null,
+      duration = null,
       supportsStreaming = true,
       disableNotification = false,
       timeoutMs = 120_000,
       maxBytes = clientMaxUploadBytes,
     }) {
+      const probed =
+        filePath && (width == null || height == null || duration == null)
+          ? probeVideoMetadata(filePath)
+          : {};
+      const finalWidth = Number(width ?? probed.width ?? 0);
+      const finalHeight = Number(height ?? probed.height ?? 0);
+      const finalDuration = Math.round(Number(duration ?? probed.duration ?? 0));
+      const extraFields = {
+        ...(supportsStreaming ? { supports_streaming: 'true' } : {}),
+        ...(Number.isFinite(finalWidth) && finalWidth > 0 ? { width: String(finalWidth) } : {}),
+        ...(Number.isFinite(finalHeight) && finalHeight > 0 ? { height: String(finalHeight) } : {}),
+        ...(Number.isFinite(finalDuration) && finalDuration > 0
+          ? { duration: String(finalDuration) }
+          : {}),
+      };
       return sendMultipartMedia('sendVideo', 'video', {
         chatId,
         messageThreadId,
@@ -1174,7 +1244,7 @@ export function createTelegramClient(
         caption,
         parseMode,
         disableNotification,
-        extraFields: supportsStreaming ? { supports_streaming: 'true' } : {},
+        extraFields,
         timeoutMs,
         maxBytes,
       });

@@ -6,6 +6,13 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.10.2] — 2026-12-17
+
+### Fixed
+- **Vertical `9:16` Video Aspect Ratio in Telegram `sendVideo` (`REQ-ACP-014`):**
+  - Added rotation-aware `probeVideoMetadata()` (`ffprobe`, fail-soft) and optional `width`, `height`, `duration` parameters to `sendVideo()` in `src/telegram.mjs` so Telegram clients render vertical `9:16` videos at their exact native dimensions instead of squashing them into a default `1:1` square box.
+  - Added unit test verification in `test/local-bot-api.test.mjs`.
+
 ## [2.10.1] — 2026-12-17
 
 ### Fixed
