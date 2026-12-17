@@ -6,6 +6,13 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.10.1] — 2026-12-17
+
+### Fixed
+- **Docker Local Bot API `file://` Upload Fallback (`REQ-ACP-015`):**
+  - Extended `isLocalUriFallbackError()` in `src/telegram.mjs` to catch `Bad Request: can't find real file path` (returned by containerized `tdlib/telegram-bot-api` when a host workspace file is outside the container bind mount) and related local-path `400` responses, automatically falling back to streaming multipart `FormData` upload.
+  - Added regression test coverage in `test/local-bot-api.test.mjs`.
+
 ## [2.10.0] — 2026-12-17
 
 ### Added

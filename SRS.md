@@ -1,8 +1,8 @@
 # Software Requirements Specification (SRS) — TgSync
 
 - **Project:** TgSync (`meksico/TgSync`)
-- **Version:** `2.10.0`
-- **Status:** Active (`v2.10.0` ACP-First Telegram-Only Engine + Unified Local Bot API Ops & Cache Pruning)
+- **Version:** `2.10.1`
+- **Status:** Active (`v2.10.1` ACP-First Telegram-Only Engine + Unified Local Bot API Ops & Multipart Upload Fallback Fix)
 - **Architecture:** ACP-First Native Client Daemon ([ARCHITECTURE.md](ARCHITECTURE.md))
 - **WBS & Delivery Ledger:** [WBS.md](WBS.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -73,6 +73,7 @@ Legacy lifecycle hooks (`src/hook.mjs`) are disabled by default to guarantee zer
 
 | Version | Date | Author | Summary |
 | :--- | :--- | :--- | :--- |
+| `2.10.1` | `2026-12-17` | `meksico` | Hardened `REQ-ACP-015` local-mode `file://` upload fallback (`isLocalUriFallbackError` in `src/telegram.mjs`) to match Docker Local Bot API Server `Bad Request: can't find real file path` (and related local-path 400 errors), seamlessly falling back to streaming multipart `FormData` upload when host workspace paths are outside the container's bind mount. |
 | `2.10.0` | `2026-12-17` | `meksico` | Added `REQ-ACP-017` (`#34`): Unified Local Bot API lifecycle CLI (`up`, `down`, `restart`, `logs`, `prune`), non-root loopback compose template (`user: uid:gid`), reboot-safe `waitForLocalBotApiReady` startup wait (`TGSYNC_LOCAL_API_WAIT_MS`), and fail-closed auto-pruning of cached Telegram media files (`pruneLocalBotApiCache`, `inspectLocalBotApiCacheStats`, `TELEGRAM_API_CACHE_PRUNE_ENABLED`, `TELEGRAM_API_CACHE_MAX_AGE_HOURS`) strictly preserving TDLib database files and surfacing cache usage in `local-api status`. |
 | `2.9.0` | `2026-12-17` | `meksico` | Added `REQ-ACP-016` (`#32`): Global Multi-Messenger Workspace & Channel Registry Adapter (`src/registry.mjs`) reading/writing `~/.gemini/config/registry/` (`transports.json`, `projects.json`, `history.jsonl`) with dynamic local path resolution (`machine.local.json` → `workspace_roots` + `.git/config` `repo_slug` / `folder_hints`), multi-messenger preservation, archival thread migration history, opt-in fail-soft git sync (`manual` \| `auto_commit` \| `auto_push`), `/project` alias resolution & rebind persistence, CLI `topics [list|bind|migrate]` + `/status`/`npm run status` visibility, and `.state/topics.json` fallback (`90/90` tests passing). |
 | `2.8.0` | `2026-12-16` | `meksico` | Added `REQ-ACP-015` (`#30`): Local Telegram Bot API Server support (up to 2 GiB files) — fail-closed `TELEGRAM_API_BASE` validation (`validateTelegramApiBase`), dynamic cloud (`20 MiB`/`50 MiB`) vs. local (`2000 MiB` upload / `4000 MiB` download) limits, streaming `downloadFileToPath` with `--local` direct copy & live byte-cap abort, `fs.openAsBlob` streaming multipart + `--local` zero-copy `file://` uploads with fallback, `logOut()`/`close()` helpers, streaming video/document staging (`src/video.mjs`, `src/document.mjs`), CLI `local-api [status|logout|generate-compose|generate-service]` (`src/local-bot-api.mjs`), and Telegram `/status` + CLI `npm run status` visibility. |
