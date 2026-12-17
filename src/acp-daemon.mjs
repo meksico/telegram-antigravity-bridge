@@ -23,6 +23,11 @@ import {
   evaluateThreeZoneCommandEligibility,
   evaluateThreeZoneReadEligibility,
 } from './policy.mjs';
+import {
+  bindTelegramTopicInRegistry,
+  findTelegramTopicInRegistry,
+  formatRegistrySummary,
+} from './registry.mjs';
 import { loadTopicsState } from './routing.mjs';
 import { makeTopicKey, removeDaemonPid, writeDaemonPid } from './runtime.mjs';
 import {
@@ -446,6 +451,13 @@ export function createAcpTelegramController({
     }
 
     if (messageThreadId != null) {
+      if (config.registry?.enabled) {
+        const regHit = findTelegramTopicInRegistry({ chatId, messageThreadId }, config);
+        if (regHit?.active && regHit.workspacePath && fs.existsSync(regHit.workspacePath)) {
+          return regHit.workspacePath;
+        }
+      }
+
       const topics = loadTopicsState(path.join(stateDir, 'topics.json'));
       for (const topic of Object.values(topics.topics)) {
         if (
@@ -461,6 +473,32 @@ export function createAcpTelegramController({
 
     const fallback = config.acp?.defaultWorkspace || config.rootDir || process.cwd();
     return fs.existsSync(fallback) ? fallback : process.cwd();
+  }
+
+  function persistProjectSwitchToRegistry(chatId, messageThreadId, cwd, projectName) {
+    if (messageThreadId == null || !config.registry?.enabled) return '';
+    const res = bindTelegramTopicInRegistry(
+      {
+        chatId,
+        messageThreadId,
+        workspacePath: cwd,
+        projectName,
+        source: 'tgsync-project-switch',
+      },
+      config
+    );
+    if (!res?.ok) return '';
+    if (res.sync?.pushed) {
+      return `\n<b>Registry:</b> <code>${escapeHtml(res.bindingId)}</code> (synced → <code>${escapeHtml(res.sync.remote)}/${escapeHtml(res.sync.branch)}</code>)`;
+    }
+    if (res.sync?.committed) {
+      const note = res.sync.error ? 'committed locally; push failed' : 'committed locally';
+      return `\n<b>Registry:</b> <code>${escapeHtml(res.bindingId)}</code> (${note})`;
+    }
+    if (res.changed) {
+      return `\n<b>Registry:</b> <code>${escapeHtml(res.bindingId)}</code> (updated · sync=${escapeHtml(res.sync?.mode || 'manual')})`;
+    }
+    return `\n<b>Registry:</b> <code>${escapeHtml(res.bindingId)}</code> (in sync)`;
   }
 
   function getVerbosity(topicKey, binding) {
@@ -1467,11 +1505,20 @@ export function createAcpTelegramController({
         const outboundSummary = !outboundCfg.enabled
           ? 'disabled'
           : `enabled · max ${formatBytesCompact(outboundCfg.maxBytes)} · ${outboundCfg.maxFilesPerTurn}/turn`;
+        const regHit =
+          messageThreadId != null && config.registry?.enabled
+            ? findTelegramTopicInRegistry({ chatId, messageThreadId }, config)
+            : null;
+        const regSummary = formatRegistrySummary(config);
+        const regTopicTag = regHit?.active
+          ? ` · topic=<code>${escapeHtml(regHit.bindingId)}</code>`
+          : '';
         const lines = [
           `📊 <b>TgSync Status</b> <code>v${escapeHtml(APP_VERSION)}</code>`,
           '',
           `<b>ACP Engine:</b> ${diag.alive ? `✅ Running (PID ${diag.pid})` : '⏸ Idle (starts on demand)'}${diag.serverInfo?.version ? ` · <code>agy acp ${escapeHtml(diag.serverInfo.version)}</code>` : ''}`,
           `<b>Telegram API:</b> <code>${escapeHtml(formatTelegramApiSummary(config))}</code>`,
+          `<b>Registry:</b> <code>${escapeHtml(regSummary)}</code>${regTopicTag}`,
           `<b>Runtime:</b> <code>Node ${escapeHtml(process.version)}</code> · <code>${escapeHtml(process.platform)}</code>`,
           `<b>Workspace:</b> <code>${escapeHtml(projectName)}</code> (<code>${escapeHtml(cwd)}</code>)`,
           `<b>Session:</b> <code>#${escapeHtml(shortId(binding?.sessionId))}</code>${binding?.title ? ` — ${escapeHtml(binding.title)}` : ''}`,
@@ -1600,13 +1647,19 @@ export function createAcpTelegramController({
             forceNew: true,
             overrideCwd: resolved.path,
           });
+          const regLine = persistProjectSwitchToRegistry(
+            chatId,
+            messageThreadId,
+            info.cwd,
+            info.projectName
+          );
           await tgClient.sendMessage({
             chatId,
             messageThreadId,
             html:
               `📂 <b>Switched Workspace</b> → <code>${escapeHtml(info.projectName)}</code>\n` +
               `<b>Path:</b> <code>${escapeHtml(info.cwd)}</code>\n` +
-              `<b>Session:</b> <code>#${escapeHtml(shortId(info.sessionId))}</code>`,
+              `<b>Session:</b> <code>#${escapeHtml(shortId(info.sessionId))}</code>${regLine}`,
             disableNotification: true,
           });
           return { handled: true, command: 'project' };
@@ -2241,6 +2294,12 @@ export function createAcpTelegramController({
             forceNew: true,
             overrideCwd: ws.path,
           });
+          const regLine = persistProjectSwitchToRegistry(
+            chatId,
+            messageThreadId,
+            info.cwd,
+            info.projectName
+          );
           if (messageId) {
             await tgClient.editMessageText({
               chatId,
@@ -2248,7 +2307,7 @@ export function createAcpTelegramController({
               html:
                 `📂 <b>Active Workspace:</b> <code>${escapeHtml(info.projectName)}</code>\n` +
                 `<b>Path:</b> <code>${escapeHtml(info.cwd)}</code>\n` +
-                `<b>Session:</b> <code>#${escapeHtml(shortId(info.sessionId))}</code>`,
+                `<b>Session:</b> <code>#${escapeHtml(shortId(info.sessionId))}</code>${regLine}`,
               replyMarkup: { inline_keyboard: [] },
             }).catch(() => {});
           }

@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { STATE_DIR } from './config.mjs';
+import {
+  bindTelegramTopicInRegistry,
+  findTelegramTargetForWorkspace,
+} from './registry.mjs';
 
 export const TOPIC_ICON_COLORS = [
   7322096,
@@ -244,15 +248,40 @@ export async function resolveTelegramTarget(payload, config, tgClient, { forceRe
     if (forceRecreate) {
       delete state.topics[cacheKey];
       delete state.unsupportedChats[chatKey];
-    } else if (state.topics[cacheKey]?.messageThreadId != null) {
-      return {
-        chatId: chatKey,
-        messageThreadId: state.topics[cacheKey].messageThreadId,
-        projectName: identity.projectName,
-        projectKey: identity.projectKey,
-        source: 'auto_topic',
-        autoCreated: true,
-      };
+    } else {
+      if (config.registry?.enabled) {
+        const regTarget = findTelegramTargetForWorkspace(
+          {
+            chatId: chatKey,
+            workspacePath: identity.workspacePath,
+            projectName: identity.projectName,
+          },
+          config
+        );
+        if (regTarget?.messageThreadId != null) {
+          return {
+            chatId: chatKey,
+            messageThreadId: regTarget.messageThreadId,
+            projectName: regTarget.projectName || identity.projectName,
+            projectKey: identity.projectKey,
+            projectId: regTarget.projectId,
+            bindingId: regTarget.bindingId,
+            source: 'registry',
+            autoCreated: true,
+          };
+        }
+      }
+
+      if (state.topics[cacheKey]?.messageThreadId != null) {
+        return {
+          chatId: chatKey,
+          messageThreadId: state.topics[cacheKey].messageThreadId,
+          projectName: identity.projectName,
+          projectKey: identity.projectKey,
+          source: 'auto_topic',
+          autoCreated: true,
+        };
+      }
     }
 
     const unsupported = state.unsupportedChats[chatKey];
@@ -281,12 +310,30 @@ export async function resolveTelegramTarget(payload, config, tgClient, { forceRe
         };
         delete state.unsupportedChats[chatKey];
         writeJsonAtomic(topicsFile, state);
+
+        let registryResult = null;
+        if (config.registry?.enabled) {
+          registryResult = bindTelegramTopicInRegistry(
+            {
+              chatId: chatKey,
+              messageThreadId,
+              workspacePath: identity.workspacePath,
+              projectName: identity.projectName,
+              iconColor,
+              source: 'tgsync-auto-topic',
+              event: forceRecreate ? 'rebound' : 'bound',
+            },
+            config
+          );
+        }
+
         return {
           chatId: chatKey,
           messageThreadId,
           projectName: identity.projectName,
           projectKey: identity.projectKey,
-          source: 'auto_topic',
+          ...(registryResult?.ok ? { projectId: registryResult.projectId, bindingId: registryResult.bindingId } : {}),
+          source: registryResult?.ok ? 'registry' : 'auto_topic',
           autoCreated: true,
         };
       }

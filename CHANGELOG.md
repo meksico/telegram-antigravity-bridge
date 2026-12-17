@@ -6,6 +6,16 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.9.0] — 2026-12-17
+
+### Added
+- **Global Multi-Messenger Workspace & Channel Registry Adapter (`REQ-ACP-016`, `#32`):**
+  - Added `src/registry.mjs` port/adapter integrating with `~/.gemini/config/registry/` (`transports.json`, `projects.json`, `history.jsonl`, synced via `agentic-library`) and untracked machine-local overrides (`~/.gemini/config/machine.local.json`), eliminating project-local `.state/topics.json` as primary truth and storing zero OS absolute paths or secrets inside shared registry files.
+  - Added dynamic portable path resolution (`machine.local.json` `project_paths` → `workspace_roots` + `.git/config` `repo_slug` matching → `folder_hints`/`name`/`project_id`), reverse `workspacePath` → `project_id` resolution, and registry `aliases` support in `src/session-store.mjs` (`discoverWorkspaces`, `resolveWorkspaceInput`).
+  - Wired global registry into `src/routing.mjs` (`resolveTelegramTarget`, `sendMessageWithTopicRecovery`), `src/runtime.mjs` (`resolveProjectForTelegramMessage`), and `src/acp-daemon.mjs` (`resolveInitialCwd`, `/project` & `ac:proj:` thread rebinding, `/status` registry indicator) while preserving backward-compatible fallback to `.state/topics.json`.
+  - Implemented multi-messenger preservation (Telegram rebinds never disturb Discord/Slack channels), unique active `(transport, provider, target)` enforcement with automatic archival (`status: "archived"`, `unbound_at`, `superseded_by`) + `history.jsonl` event logging, and opt-in fail-soft git sync (`TGSYNC_REGISTRY_SYNC_MODE` / `machine.local.json`: `manual` | `auto_commit` | `auto_push`) that validates with `scripts/validate_registry.py` and stages strictly `config/registry/*`.
+  - Extended `src/config.mjs`, `config.default.json`, `.env.example`, and CLI `bin/tgsync.mjs` (`status`, `topics [list|bind|migrate|setup|clear]`), and added comprehensive unit & integration tests (`test/registry.test.mjs`) (`90/90` tests passing).
+
 ## [2.8.0] — 2026-12-16
 
 ### Added

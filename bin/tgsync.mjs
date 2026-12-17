@@ -39,6 +39,13 @@ import {
   formatLimitsCliText,
   probeAntigravityLimits,
 } from '../src/limits.mjs';
+import {
+  bindTelegramTopicInRegistry,
+  formatRegistrySummary,
+  listTelegramRegistryTopics,
+  loadGlobalRegistry,
+  migrateLegacyTopicsToRegistry,
+} from '../src/registry.mjs';
 import { clearTopicsState, loadTopicsState } from '../src/routing.mjs';
 import { runDaemon } from '../src/daemon.mjs';
 import {
@@ -46,7 +53,7 @@ import {
   loadRuntimeState,
   readDaemonStatus,
 } from '../src/runtime.mjs';
-import { listTopicBindings } from '../src/session-store.mjs';
+import { listTopicBindings, resolveWorkspaceInput } from '../src/session-store.mjs';
 import {
   inspectSystemdService,
   installSystemdService,
@@ -89,7 +96,7 @@ Primary Commands (v2.8 ACP-First, Zero-SSH):
   local-api <subcommand>        Local Bot API Server ops (status, logout, generate-compose, generate-service)
   install-service               Install & enable reboot-safe systemd --user service (Linux)
   uninstall-service             Stop & remove systemd --user service
-  topics [list|setup|clear]     Configure Forum Group / Threaded Mode or inspect topic cache
+  topics [list|bind|migrate|setup|clear]  Manage global registry & Telegram topic routing
   --version                     Print TgSync version
 
 Legacy Hook Commands (Optional / Deprecated in v2.0):
@@ -523,6 +530,7 @@ async function runStatus() {
   console.log(`.env present   : ${fs.existsSync(ENV_FILE) ? 'Yes' : 'No'}`);
   console.log(`Bot Token      : ${cfg.botToken ? `${cfg.botToken.slice(0, 6)}… (configured)` : '❌ Missing'}`);
   console.log(`Telegram API   : ${formatTelegramApiSummary(cfg)}`);
+  console.log(`Registry       : ${formatRegistrySummary(cfg)}`);
   console.log(`Chat ID        : ${cfg.chatId || '❌ Missing'}`);
   console.log(`Allowed Users  : ${cfg.allowedUserIds.length > 0 ? cfg.allowedUserIds.join(', ') : '(open in DM; required for groups)'}`);
 
@@ -618,12 +626,79 @@ async function runStatus() {
   );
 }
 
-async function runTopics(subcommand = 'list') {
+async function runTopics(args = []) {
+  const subcommand = Array.isArray(args) ? (args[0] || 'list') : String(args || 'list');
+  const restArgs = Array.isArray(args) ? args.slice(1) : [];
   const cfg = loadConfig();
 
   if (subcommand === 'clear') {
     clearTopicsState(TOPICS_FILE);
     console.log(`✅ Cleared cached topics & unsupported chat state (${TOPICS_FILE}).`);
+    return;
+  }
+
+  if (subcommand === 'migrate') {
+    const legacy = loadTopicsState(TOPICS_FILE);
+    const res = migrateLegacyTopicsToRegistry(legacy.topics, cfg);
+    const updated = res.migrated.filter((m) => m.changed).length;
+    console.log(
+      `✅ Migrated ${res.migrated.length} binding(s) (${updated} newly written, ${res.skipped.length} skipped).`
+    );
+    if (res.sync?.committed) {
+      console.log(
+        `   Git sync: committed${res.sync.pushed ? ` & pushed to ${res.sync.remote}/${res.sync.branch}` : ''}`
+      );
+    }
+    return;
+  }
+
+  if (subcommand === 'bind') {
+    let targetInput = '';
+    let threadId = null;
+    let chatId = cfg.chatId;
+    for (let i = 0; i < restArgs.length; i += 1) {
+      const token = restArgs[i];
+      if ((token === '--thread' || token === '-t') && restArgs[i + 1]) {
+        threadId = Number.parseInt(restArgs[++i], 10);
+      } else if ((token === '--chat' || token === '-c') && restArgs[i + 1]) {
+        chatId = String(restArgs[++i]).trim();
+      } else if (!token.startsWith('-') && !targetInput) {
+        targetInput = token;
+      }
+    }
+    if (!targetInput || !Number.isInteger(threadId) || threadId <= 0 || !chatId) {
+      console.error(
+        'Usage: node bin/tgsync.mjs topics bind <project-name|path> --thread <id> [--chat <chat_id>]'
+      );
+      process.exitCode = 1;
+      return;
+    }
+    const resolved = resolveWorkspaceInput(targetInput, cfg);
+    const res = bindTelegramTopicInRegistry(
+      {
+        chatId,
+        messageThreadId: threadId,
+        workspacePath: resolved?.path || '',
+        projectId: resolved ? '' : targetInput,
+        projectName: resolved?.name || targetInput,
+        source: 'tgsync-cli-bind',
+      },
+      cfg
+    );
+    if (!res.ok) {
+      console.error(`❌ Failed to bind topic in global registry (${res.reason || 'unknown'}).`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(
+      `✅ Bound ${res.projectName} (${res.projectId}) -> ${res.bindingId}` +
+        (res.changed ? ' (updated)' : ' (already in sync)')
+    );
+    if (res.sync?.committed) {
+      console.log(
+        `   Git sync: committed${res.sync.pushed ? ` & pushed to ${res.sync.remote}/${res.sync.branch}` : ''}`
+      );
+    }
     return;
   }
 
@@ -736,10 +811,25 @@ async function runTopics(subcommand = 'list') {
 
   // Default: list
   const state = loadTopicsState(TOPICS_FILE);
+  const reg = loadGlobalRegistry(cfg);
+  const regTopics = listTelegramRegistryTopics(cfg);
   console.log('=== TgSync Topic Routing ===\n');
   console.log(`Mode           : ${cfg.routing?.mode ?? 'auto_topics'}`);
   console.log(`Default Chat   : ${cfg.chatId || '❌ Missing'}`);
   console.log(`Default Thread : ${cfg.routing?.defaultThreadId ?? 'none'}`);
+  console.log(`Global Registry: ${formatRegistrySummary(cfg)} (${reg.registryDir})`);
+
+  console.log(`\nGlobal Registry Telegram Bindings (${regTopics.length}):`);
+  if (regTopics.length === 0) {
+    console.log('  (none)');
+  } else {
+    for (const entry of regTopics) {
+      const localLabel = entry.workspacePath || 'unmapped on this machine';
+      console.log(
+        `  • ${entry.projectId} (${entry.projectName}) -> ${entry.bindingId} [chat ${entry.chatId}, thread #${entry.messageThreadId}] · local: ${localLabel}`
+      );
+    }
+  }
 
   const overrides = Object.entries(cfg.routing?.projects ?? {});
   console.log(`\nManual Overrides (${overrides.length}):`);
@@ -752,9 +842,9 @@ async function runTopics(subcommand = 'list') {
   }
 
   const cached = Object.values(state.topics);
-  console.log(`\nCached Auto-Topics (${cached.length}):`);
+  console.log(`\nLegacy Local Cache (${cached.length}, ${TOPICS_FILE}):`);
   if (cached.length === 0) {
-    console.log('  (none yet — created automatically when a project session starts)');
+    console.log('  (none)');
   } else {
     for (const entry of cached) {
       console.log(`  • ${entry.projectName} (${entry.projectKey}) -> chat ${entry.chatId}, thread #${entry.messageThreadId}`);
@@ -1109,7 +1199,7 @@ async function main() {
       break;
 
     case 'topics':
-      await runTopics(args[0] || 'list');
+      await runTopics(args);
       break;
 
     case '--version':
