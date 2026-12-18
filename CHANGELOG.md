@@ -4,8 +4,17 @@ All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are
 
 ## [Unreleased]
 
-- Documentation rebranded from **TgSync** to **telegram-antigravity-bridge** (backward-compatible `tgsync` / `TGSYNC_*` runtime identifiers retained).
 - Future ACP enhancements and mobile workflow ergonomics.
+
+## [2.16.0] — 2026-12-18
+
+### Added
+- **`/files` Copy-Path Mode & 1-Tap Folder Path Copy (`REQ-ACP-022`):**
+  - Added a persistent per-session toolbar toggle (`⬇️ Tap: Download` ↔ `📋 Tap: Copy`) in `/files` (`src/file-navigator.mjs`, `src/acp-daemon.mjs`) so users can switch between 1-tap file downloads and 1-tap full absolute VPS path copying (for pointing Antigravity to exact files without downloading them).
+  - Uses native Telegram Bot API `CopyTextButton` (`copy_text: { text: canonicalAbsPath }`) on unlocked file buttons in Copy mode, on a dedicated `📋 Copy folder` toolbar button, and on large-file confirmation cards (`📋 Copy path`), keeping full-width filenames intact and working even for 0-byte or oversized files.
+  - Enforces fail-closed security parity: locked `🔒` sensitive/protected files and escaped symlinks stay strictly locked in Copy mode and never expose `copy_text` payloads.
+  - Automatically falls back to compact `<= 64`-byte callbacks (`ac:fs:<navId>:cp:<i>` / `ac:fs:<navId>:cpd`) that send a zero-LLM tap-to-copy `<code>` message whenever a canonical path exceeds Telegram's 256-character `copy_text` limit.
+  - Added unit and end-to-end controller tests in `test/file-navigator.test.mjs`.
 
 ## [2.15.0] — 2026-12-18
 

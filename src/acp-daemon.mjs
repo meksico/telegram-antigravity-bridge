@@ -35,11 +35,14 @@ import {
   extractTelegramUploadAttachment,
   formatDisplayBreadcrumb,
   moveStagedFileToDest,
+  normalizeTapMode,
   readDirectoryPage,
   resolveConfiguredFileRoots,
   resolveNavigatorShortcut,
   resolveParentNavigation,
+  validateNavDirectory,
   validateNavFileForDownload,
+  validateNavFileForPathCopy,
   validateUploadTarget,
 } from './file-navigator.mjs';
 import {
@@ -140,7 +143,7 @@ const BOT_COMMANDS = [
   { command: 'status', description: 'Show ACP engine, workspace, model, mode & quotas' },
   { command: 'limits', description: 'Show live Antigravity model quotas & reset timers' },
   { command: 'project', description: 'Switch project workspace directory' },
-  { command: 'files', description: 'Browse, download & upload VPS files (zero LLM)' },
+  { command: 'files', description: 'Browse, download, upload & copy VPS file paths (zero LLM)' },
   { command: 'role', description: 'Switch active role & isolated MCP profile' },
   { command: 'sessions', description: 'List & resume recent Antigravity sessions' },
   { command: 'new', description: 'Start a fresh session in the current workspace' },
@@ -692,11 +695,13 @@ export function createAcpTelegramController({
     page = 0,
     showHidden = nav.showHidden,
     sortBy = nav.sortBy,
+    tapMode = nav.tapMode,
     editMessageId = null,
     chatId = nav.chatId,
     messageThreadId = nav.messageThreadId,
   }) {
     const filesCfg = getFilesConfig();
+    const effectiveTapMode = normalizeTapMode(tapMode);
     const listing = readDirectoryPage(dirPath, roots, config, {
       showHidden,
       sortBy,
@@ -727,6 +732,7 @@ export function createAcpTelegramController({
       roots,
       showHidden,
       sortBy,
+      tapMode: effectiveTapMode,
       armedUpload: armedUpload && armedUpload.navId === nav.navId ? armedUpload : null,
     });
 
@@ -736,6 +742,7 @@ export function createAcpTelegramController({
       page: listing.page,
       showHidden,
       sortBy,
+      tapMode: effectiveTapMode,
       pageEntries: view.pageEntries.map((e) => ({
         name: e.name,
         kind: e.kind,
@@ -1384,6 +1391,108 @@ export function createAcpTelegramController({
         editMessageId: messageId,
       });
       return { handled: true, kind: 'file_nav', action: 'toggle_sort', sortBy: nextSort };
+    }
+
+    if (action === 'm') {
+      if (nav.view !== 'dir' || !nav.currentDir) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: 'Open a folder first to switch tap mode',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'toggle_tap_mode', reason: 'not_in_dir' };
+      }
+      const nextTapMode = normalizeTapMode(nav.tapMode) === 'copy' ? 'download' : 'copy';
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text:
+          nextTapMode === 'copy'
+            ? '📋 Copy Path mode — tap any file to copy its full VPS path'
+            : '⬇️ Download mode — tap any file to download',
+      }).catch(() => {});
+      await renderNavDirectoryMessage({
+        nav,
+        dirPath: nav.currentDir,
+        roots,
+        page: nav.page ?? 0,
+        tapMode: nextTapMode,
+        editMessageId: messageId,
+      });
+      return { handled: true, kind: 'file_nav', action: 'toggle_tap_mode', tapMode: nextTapMode };
+    }
+
+    if (action === 'cp') {
+      let rawFilePath = '';
+      if (arg === 'direct') {
+        rawFilePath = nav.pendingConfirmPath || '';
+      } else {
+        const idx = Number.parseInt(arg, 10);
+        const entry = Number.isInteger(idx) ? nav.pageEntries?.[idx] : null;
+        if (entry && nav.currentDir) {
+          rawFilePath = path.join(nav.currentDir, entry.name);
+        }
+      }
+      if (!rawFilePath) {
+        await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '⚠️ Entry changed — refreshing' }).catch(() => {});
+        if (nav.currentDir) {
+          await renderNavDirectoryMessage({ nav, dirPath: nav.currentDir, roots, page: nav.page ?? 0, editMessageId: messageId });
+        }
+        return { handled: true, kind: 'file_nav', action: 'copy_path_fallback', reason: 'stale_entry' };
+      }
+
+      const check = validateNavFileForPathCopy(rawFilePath, roots, config);
+      if (!check.ok) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: check.message.slice(0, 190),
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'copy_path_fallback', reason: check.reason };
+      }
+
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: '📋 Full path sent — tap code block to copy',
+      }).catch(() => {});
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: `📋 <b>File path</b> (tap to copy):\n<code>${escapeHtml(check.canonicalPath)}</code>`,
+        disableNotification: true,
+      });
+      return { handled: true, kind: 'file_nav', action: 'copy_path_fallback', filePath: check.canonicalPath };
+    }
+
+    if (action === 'cpd') {
+      if (!nav.currentDir) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: 'Open a folder first',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'copy_dir_fallback', reason: 'not_in_dir' };
+      }
+      const check = validateNavDirectory(nav.currentDir, roots, config);
+      if (!check.ok) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: check.message.slice(0, 190),
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'copy_dir_fallback', reason: check.reason };
+      }
+
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: '📋 Folder path sent — tap code block to copy',
+      }).catch(() => {});
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: `📋 <b>Folder path</b> (tap to copy):\n<code>${escapeHtml(check.canonicalPath)}</code>`,
+        disableNotification: true,
+      });
+      return { handled: true, kind: 'file_nav', action: 'copy_dir_fallback', dirPath: check.canonicalPath };
     }
 
     if (action === 'r') {
@@ -2819,7 +2928,7 @@ export function createAcpTelegramController({
           '• /status — live diagnostics, workspace, model, mode, context &amp; quotas',
           '• /limits — live Gemini &amp; Claude/GPT quotas &amp; reset timers (zero tokens)',
           '• /project [name|path] — list or switch workspace directory',
-          '• /files [subpath] — browse, download &amp; upload VPS files with buttons (zero LLM)',
+          '• /files [subpath] — browse, download, upload &amp; copy VPS file paths (zero LLM)',
           '• /role [role_id] — view or switch active role &amp; isolated MCP profile',
           '• /sessions — list &amp; resume recent Antigravity sessions',
           '• /new — start a fresh session in the current workspace',

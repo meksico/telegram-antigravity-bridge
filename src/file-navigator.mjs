@@ -20,8 +20,28 @@ export const DEFAULT_FILES_UPLOAD_TTL_SECONDS = 300; // 5 minutes
 export const DEFAULT_FILES_MAX_STATE_ENTRIES = 100;
 export const PENDING_UPLOAD_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const TELEGRAM_MAX_CALLBACK_BYTES = 64;
+export const TELEGRAM_MAX_COPY_TEXT_CHARS = 256;
 
 const MAX_BUTTON_LABEL_CHARS = 48;
+
+/**
+ * Normalizes the per-session file-tap mode (`'download'` default | `'copy'`).
+ */
+export function normalizeTapMode(mode) {
+  return mode === 'copy' ? 'copy' : 'download';
+}
+
+/**
+ * Builds a native Telegram `CopyTextButton` when `copyText` fits within Telegram's
+ * 256-character `copy_text.text` limit, falling back to `callback_data` for ultra-long paths.
+ */
+export function buildCopyTextOrFallbackButton({ text, copyText, fallbackCallbackData }) {
+  const value = String(copyText ?? '');
+  if (value.length >= 1 && value.length <= TELEGRAM_MAX_COPY_TEXT_CHARS) {
+    return { text, copy_text: { text: value } };
+  }
+  return { text, callback_data: fallbackCallbackData };
+}
 
 function expandHome(rawPath) {
   const s = String(rawPath ?? '').trim();
@@ -356,6 +376,71 @@ export function validateNavFileForDownload(rawFilePath, roots = [], config = {})
 }
 
 /**
+ * Fail-closed validator for copying a VPS file's full canonical path (`REQ-ACP-022`).
+ * Enforces the same `allowedRoots` `realpath` jail and sensitive/protected file blocks
+ * as downloads, while permitting 0-byte and oversized files (since no file transfer occurs).
+ */
+export function validateNavFileForPathCopy(rawFilePath, roots = [], config = {}) {
+  const expanded = expandHome(rawFilePath);
+  if (!expanded) {
+    return { ok: false, reason: 'missing_path', message: 'File path is empty.' };
+  }
+  const rawAbs = path.resolve(expanded);
+  let canonical;
+  let stat;
+  try {
+    canonical = fs.realpathSync(rawAbs);
+    stat = fs.statSync(canonical);
+  } catch (err) {
+    const code = err?.code === 'EACCES' ? 'permission_denied' : 'not_found';
+    return {
+      ok: false,
+      reason: code,
+      message: code === 'permission_denied'
+        ? 'Permission denied accessing file.'
+        : 'File no longer exists on disk.',
+    };
+  }
+
+  const root = matchAllowedRoot(canonical, roots);
+  if (!root) {
+    return {
+      ok: false,
+      reason: 'outside_roots',
+      canonicalPath: canonical,
+      message: 'Blocked: file or symlink target escapes configured allowedRoots.',
+    };
+  }
+
+  const sec = isSensitiveOrProtectedNavPath(rawAbs, canonical, config);
+  if (sec.blocked) {
+    return {
+      ok: false,
+      reason: sec.reason,
+      canonicalPath: canonical,
+      message: `Blocked by security policy: cannot expose sensitive file (${path.basename(canonical)}).`,
+    };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      reason: 'not_regular_file',
+      canonicalPath: canonical,
+      message: 'Target is not a regular file.',
+    };
+  }
+
+  return {
+    ok: true,
+    canonicalPath: canonical,
+    fileName: path.basename(canonical),
+    sizeBytes: stat.size,
+    root,
+  };
+}
+
+/**
  * Resolves a `/files [subpath]` argument against configured allowed roots (`REQ-ACP-022`).
  */
 export function resolveNavigatorShortcut(rawArg = '', roots = [], config = {}) {
@@ -559,6 +644,7 @@ export function readDirectoryPage(
       kind,
       locked,
       lockReason,
+      canonicalPath: locked ? '' : canonicalTarget,
       size: kind === 'file' && stat ? stat.size : 0,
       mtimeMs: stat ? stat.mtimeMs : 0,
     };
@@ -651,15 +737,19 @@ export function buildDirectoryView({
   roots = [],
   showHidden = false,
   sortBy = 'name',
+  tapMode = 'download',
   armedUpload = null,
 }) {
   const breadcrumb = formatDisplayBreadcrumb(listing.dirPath, roots);
   const sortLabel = sortBy === 'mtime' ? 'Newest' : 'A-Z';
   const hiddenLabel = showHidden ? 'On' : 'Off';
+  const mode = normalizeTapMode(tapMode);
+  const isCopyMode = mode === 'copy';
+  const tapLabel = isCopyMode ? 'Copy path' : 'Download';
 
   const lines = [
     `🗂 <b>${escapeHtml(breadcrumb)}</b>`,
-    `<i>${listing.totalDirs} folders · ${listing.totalFiles} files · Page ${listing.page + 1}/${listing.totalPages} · Sort: ${sortLabel} · Hidden: ${hiddenLabel}</i>`,
+    `<i>${listing.totalDirs} folders · ${listing.totalFiles} files · Page ${listing.page + 1}/${listing.totalPages} · Tap: ${tapLabel} · Sort: ${sortLabel} · Hidden: ${hiddenLabel}</i>`,
   ];
 
   const isArmedHere = Boolean(armedUpload && armedUpload.expiresAt > Date.now());
@@ -668,8 +758,16 @@ export function buildDirectoryView({
     lines.push(
       `📤 <b>Upload Mode Active</b> — send any file/photo/video here to save into this folder (zero LLM · ~${minsLeft}m left).`
     );
-  } else {
-    lines.push('<i>Tap a folder to open, tap a file to download, or reply to this message with a file to upload here.</i>');
+  }
+  if (isCopyMode) {
+    lines.push(
+      '📋 <b>Copy Path Mode Active</b> — tap any file to copy its full VPS path to your clipboard (zero LLM).'
+    );
+  }
+  if (!isArmedHere && !isCopyMode) {
+    lines.push(
+      '<i>Tap a folder to open, tap a file to download, switch to Copy mode for full paths, or reply with a file to upload here.</i>'
+    );
   }
 
   if (listing.pageEntries.length === 0) {
@@ -689,7 +787,18 @@ export function buildDirectoryView({
       const sizeStr = formatBytesCompact(entry.size);
       const maxNameChars = Math.max(14, MAX_BUTTON_LABEL_CHARS - sizeStr.length - 7);
       const display = truncateButtonName(entry.name, maxNameChars);
-      rows.push([{ text: `📄 ${display} · ${sizeStr}`, callback_data: `ac:fs:${navId}:f:${i}` }]);
+      if (isCopyMode) {
+        const fullPath = entry.canonicalPath || path.join(listing.dirPath, entry.name);
+        rows.push([
+          buildCopyTextOrFallbackButton({
+            text: `📋 ${display} · ${sizeStr}`,
+            copyText: fullPath,
+            fallbackCallbackData: `ac:fs:${navId}:cp:${i}`,
+          }),
+        ]);
+      } else {
+        rows.push([{ text: `📄 ${display} · ${sizeStr}`, callback_data: `ac:fs:${navId}:f:${i}` }]);
+      }
     }
   }
 
@@ -724,6 +833,19 @@ export function buildDirectoryView({
   navRow.push({ text: '🔄 Refresh', callback_data: `ac:fs:${navId}:r` });
   rows.push(navRow);
 
+  // Tap mode + Copy current folder path row
+  rows.push([
+    {
+      text: isCopyMode ? '📋 Tap: Copy' : '⬇️ Tap: Download',
+      callback_data: `ac:fs:${navId}:m`,
+    },
+    buildCopyTextOrFallbackButton({
+      text: '📋 Copy folder',
+      copyText: listing.dirPath,
+      fallbackCallbackData: `ac:fs:${navId}:cpd`,
+    }),
+  ]);
+
   // Filter / Sort toolbar row
   const ctrlRow = [
     { text: `👁 Hidden: ${hiddenLabel}`, callback_data: `ac:fs:${navId}:h` },
@@ -745,16 +867,15 @@ export function buildDirectoryView({
  * Renders the 1-tap confirmation card for files exceeding `files.largeFileConfirmBytes`.
  */
 export function buildLargeFileConfirmView({ navId, entryIdx, fileName, canonicalPath, sizeBytes, roots = [] }) {
-  const breadcrumb = formatDisplayBreadcrumb(canonicalPath, roots);
   const sizeStr = formatBytesCompact(sizeBytes);
   const html = [
     '📦 <b>Confirm Large File Download</b>',
     '',
     `<b>File:</b> <code>${escapeHtml(fileName)}</code>`,
-    `<b>Path:</b> <code>${escapeHtml(breadcrumb)}</code>`,
+    `<b>Path:</b> <code>${escapeHtml(canonicalPath)}</code>`,
     `<b>Size:</b> <code>${escapeHtml(sizeStr)}</code> (uncompressed Document)`,
     '',
-    '<i>Tap Download to send this file to Telegram, or Back to return to the folder.</i>',
+    '<i>Tap Download to send this file, Copy path to copy its full VPS path, or Back to return to the folder.</i>',
   ].join('\n');
 
   return {
@@ -763,8 +884,13 @@ export function buildLargeFileConfirmView({ navId, entryIdx, fileName, canonical
       inline_keyboard: [
         [
           { text: `⬇️ Download (${sizeStr})`, callback_data: `ac:fs:${navId}:cf:${entryIdx}` },
-          { text: '⬅️ Back', callback_data: `ac:fs:${navId}:cx` },
+          buildCopyTextOrFallbackButton({
+            text: '📋 Copy path',
+            copyText: canonicalPath,
+            fallbackCallbackData: `ac:fs:${navId}:cp:${entryIdx}`,
+          }),
         ],
+        [{ text: '⬅️ Back', callback_data: `ac:fs:${navId}:cx` }],
       ],
     },
   };
@@ -1117,6 +1243,7 @@ export function createFileNavigatorStore({
     page = 0,
     showHidden = false,
     sortBy = 'name',
+    tapMode = 'download',
     pageEntries = [],
   }) {
     const data = loadRaw();
@@ -1131,6 +1258,7 @@ export function createFileNavigatorStore({
       page,
       showHidden: Boolean(showHidden),
       sortBy: sortBy === 'mtime' ? 'mtime' : 'name',
+      tapMode: normalizeTapMode(tapMode),
       pageEntries: Array.isArray(pageEntries) ? pageEntries : [],
       updatedAt: Date.now(),
     };

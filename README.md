@@ -1,4 +1,4 @@
-# telegram-antigravity-bridge (`v2.15.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# telegram-antigravity-bridge (`v2.16.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)  
 > **Naming Note:** Formerly known as **TgSync**. Runtime identifiers (`bin/tgsync.mjs`, `tgsync.service`, `TGSYNC_*` env vars, `[tgsync:send-file ...]`, and `/tmp/tgsync-media-*`) keep the `tgsync` prefix for backward compatibility.
@@ -51,7 +51,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/status` | Live ACP engine health, Node/`agy` info, active workspace, session ID, model, mode, verbosity, context window & compact quota summary |
 | `/limits` | Live Antigravity model quota informer (Gemini & Claude/GPT 5h + weekly limits, progress bars, reset timers & inline **🔄 Refresh** button; zero LLM tokens spent) |
 | `/project [name\|path]` | Interactive workspace picker (scans `TGSYNC_PROJECTS_ROOT`) or direct path switch |
-| `/files [subpath]` | Programmatic zero-LLM VPS file navigator: browse configured allowed roots with inline buttons, download uncompressed files (1-tap confirm >20 MiB), and upload files directly into the browsed folder (armed `📤 Upload here` mode or reply-to-navigator with Overwrite/Rename/Cancel) |
+| `/files [subpath]` | Programmatic zero-LLM VPS file navigator: browse configured allowed roots with inline buttons, toggle between 1-tap uncompressed file downloads (`>20 MiB` confirm) and 1-tap full absolute path copying (`📋 Tap: Copy` + `📋 Copy folder`), and upload files directly into the browsed folder (armed `📤 Upload here` mode or reply-to-navigator with Overwrite/Rename/Cancel) |
 | `/sessions` | List recent `agy` sessions with inline buttons to resume any session in the current chat/topic |
 | `/new` | Start a fresh Antigravity session in the current workspace |
 | `/fork [note]` | Branch a new chat (`🔥<Topic>-<ID>`) with full cloned conversation history, same role/MCP profile, and bidirectional deep links (`/branch` alias, `/fork here` for in-place) |
