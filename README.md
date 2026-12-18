@@ -1,4 +1,4 @@
-# TgSync (`v2.10.2`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# TgSync (`v2.14.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -52,6 +52,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/project [name\|path]` | Interactive workspace picker (scans `TGSYNC_PROJECTS_ROOT`) or direct path switch |
 | `/sessions` | List recent `agy` sessions with inline buttons to resume any session in the current chat/topic |
 | `/new` | Start a fresh Antigravity session in the current workspace |
+| `/fork [note]` | Branch a new chat (`🔥<Topic>-<ID>`) with full cloned conversation history, same role/MCP profile, and bidirectional deep links (`/branch` alias, `/fork here` for in-place) |
 | `/cancel` | Abort an in-flight turn and cancel any pending permission cards |
 | `/model` | Inline picker for available Antigravity models |
 | `/mode` | Inline picker for permission mode (`default` / `accept-edits` / `auto` / `plan`); selecting `default` or `plan` also revokes active temporary session grants |

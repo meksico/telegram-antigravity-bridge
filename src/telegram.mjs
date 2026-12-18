@@ -1069,11 +1069,26 @@ export function createTelegramClient(
       }, 10_000);
     },
 
-    async sendMessage({ chatId, messageThreadId = null, html, replyMarkup, disableNotification = false }) {
+    async sendMessage({
+      chatId,
+      messageThreadId = null,
+      html,
+      replyMarkup,
+      replyToMessageId = null,
+      disableNotification = false,
+    }) {
       const threadField = messageThreadId != null ? { message_thread_id: Number(messageThreadId) } : {};
+      const replyField =
+        replyToMessageId != null && Number.isFinite(Number(replyToMessageId))
+          ? {
+              reply_to_message_id: Number(replyToMessageId),
+              allow_sending_without_reply: true,
+            }
+          : {};
       const baseBody = {
         chat_id: chatId,
         ...threadField,
+        ...replyField,
         text: html,
         parse_mode: 'HTML',
         disable_web_page_preview: true,
@@ -1088,6 +1103,7 @@ export function createTelegramClient(
           return callApi('sendMessage', {
             chat_id: chatId,
             ...threadField,
+            ...replyField,
             text: truncateText(stripHtmlTags(html), 4090),
             disable_web_page_preview: true,
             ...(disableNotification ? { disable_notification: true } : {}),

@@ -21,6 +21,15 @@ import {
 } from './commands.mjs';
 import { APP_VERSION, ensureStateDirs } from './config.mjs';
 import {
+  buildForkTopicName,
+  buildTelegramMessageDeepLink,
+  extractLiveTopicNameFromMessage,
+  generateForkShortId,
+  parseForkCommandArgs,
+  resolveForkAnchorMessageId,
+  stripForkDecorations,
+} from './fork.mjs';
+import {
   buildLimitsKeyboard,
   createLimitsProvider,
   formatLimitsCompactSummary,
@@ -112,6 +121,7 @@ const BOT_COMMANDS = [
   { command: 'role', description: 'Switch active role & isolated MCP profile' },
   { command: 'sessions', description: 'List & resume recent Antigravity sessions' },
   { command: 'new', description: 'Start a fresh session in the current workspace' },
+  { command: 'fork', description: 'Branch a new chat with full cloned conversation history' },
   { command: 'cancel', description: 'Cancel the currently running turn' },
   { command: 'model', description: 'Switch AI model for this chat/topic' },
   { command: 'mode', description: 'Switch permission mode (default / accept-edits / auto / plan)' },
@@ -308,6 +318,7 @@ export function createAcpTelegramController({
   const liveSessions = new Set(); // sessionIds currently loaded in live acpClient
   const resumingSessions = new Set(); // sessionIds currently replaying during resume
   const sessionToTopic = new Map(); // sessionId -> topicKey
+  const topicNames = new Map(); // topicKey -> latest known Telegram topic title
   const topicConfigOptions = new Map(); // topicKey -> latest ACP configOptions[]
   const activeTurns = new Map(); // topicKey -> turn state
   const pendingPermissions = new Map(); // reqId -> permission record
@@ -681,7 +692,10 @@ export function createAcpTelegramController({
     }
 
     const fromRegistry = resolveSessionRole({ chatId, messageThreadId, cwd }, config);
-    if (binding?.roleOverride && fromRegistry.source === 'fallback') {
+    if (
+      binding?.roleOverride &&
+      (fromRegistry.source === 'fallback' || Boolean(binding?.parentSessionId))
+    ) {
       const hit = findRole(binding.roleOverride);
       return {
         roleId: binding.roleOverride,
@@ -1671,7 +1685,7 @@ export function createAcpTelegramController({
 
   // ---- Slash Command Handlers ----
 
-  async function handleCommand(cmd, { chatId, messageThreadId }) {
+  async function handleCommand(cmd, { chatId, messageThreadId, msg = null }) {
     const topicKey = makeTopicKey(chatId, messageThreadId);
 
     switch (cmd.command) {
@@ -1691,6 +1705,7 @@ export function createAcpTelegramController({
           '• /role [role_id] — view or switch active role &amp; isolated MCP profile',
           '• /sessions — list &amp; resume recent Antigravity sessions',
           '• /new — start a fresh session in the current workspace',
+          '• /fork [note] — branch a new chat with full cloned history (alias: /branch, /fork here)',
           '• /cancel — abort the running turn &amp; pending prompts',
           '',
           '<b>Controls:</b>',
@@ -1800,6 +1815,15 @@ export function createAcpTelegramController({
           `<b>Workspace:</b> <code>${escapeHtml(projectName)}</code> (<code>${escapeHtml(cwd)}</code>)`,
           `<b>Role:</b> ${roleSummaryLine}`,
           `<b>Session:</b> <code>#${escapeHtml(shortId(binding?.sessionId))}</code>${binding?.title ? ` — ${escapeHtml(binding.title)}` : ''}`,
+          ...(binding?.parentSessionId
+            ? [
+                `<b>Branched From:</b> <code>#${escapeHtml(shortId(binding.parentSessionId))}</code>${
+                  binding.parentDeepLink
+                    ? ` · <a href="${escapeHtml(binding.parentDeepLink)}">Jump to fork point</a>`
+                    : ''
+                }`,
+              ]
+            : []),
           `<b>State:</b> ${turn ? `⏳ Running (${Math.floor((Date.now() - turn.startedAt) / 1000)}s)` : '🟢 Idle'}${topicPerms.length > 0 ? ` · 🛡 ${topicPerms.length} pending approval` : ''}`,
           `<b>Model:</b> <code>${escapeHtml(binding?.model || config.acp?.defaultModel || 'server default')}</code> · <b>Effort:</b> <code>${escapeHtml(binding?.thoughtLevel || 'default')}</code>`,
           `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${grantSuffix} · <b>Autonomy:</b> <code>${escapeHtml(autonomyPolicy)}</code> · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
@@ -1907,6 +1931,330 @@ export function createAcpTelegramController({
           });
         }
         return { handled: true, command: 'new' };
+      }
+
+      case 'fork':
+      case 'branch': {
+        if (activeTurns.has(topicKey)) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '⏳ <b>Cannot fork while a turn is running.</b> Wait for it to finish or run /cancel first.',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'fork', reason: 'active_turn' };
+        }
+
+        const parentBinding = getTopicBinding(chatId, messageThreadId, stateDir);
+        const parentSessionId = String(parentBinding?.sessionId ?? '').trim();
+        if (!parentSessionId) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: 'ℹ️ <b>No active session in this chat yet.</b> Send a message first, then run /fork to branch from it.',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'fork', reason: 'no_session' };
+        }
+
+        if (typeof acpClient.forkSession !== 'function') {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '❌ <b>Session forking is not supported by the active ACP client.</b>',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'fork', reason: 'unsupported' };
+        }
+
+        const { mode: forkMode, note: forkNote } = parseForkCommandArgs(cmd.args);
+        const cwd = parentBinding.cwd || resolveInitialCwd(chatId, messageThreadId);
+        const projectName = parentBinding.projectName || path.basename(cwd) || cwd;
+
+        // Preserve exact active role & isolated MCP profile from parent chat (REQ-ACP-021)
+        const parentRoleInfo = resolveEffectiveRole(
+          chatId,
+          messageThreadId,
+          cwd,
+          parentBinding,
+          parentBinding.roleId || parentBinding.roleOverride || ''
+        );
+        const mcpServers = parentRoleInfo.profileName
+          ? loadRoleMcpServers(parentRoleInfo.profileName, config)
+          : [];
+
+        const liveTopicName = extractLiveTopicNameFromMessage(msg);
+        const rawParentName =
+          liveTopicName || topicNames.get(topicKey) || parentBinding.topicName || projectName || 'Chat';
+        const parentBaseName = stripForkDecorations(rawParentName) || projectName || 'Chat';
+        const forkShortId = generateForkShortId();
+        const branchTitle = buildForkTopicName({
+          baseName: rawParentName,
+          shortId: forkShortId,
+          note: forkNote,
+        });
+
+        const chatUsername = String(msg?.chat?.username ?? '').trim();
+        const { messageId: anchorMessageId, isExplicitReply } = resolveForkAnchorMessageId(
+          msg,
+          messageThreadId
+        );
+        const parentDeepLink = buildTelegramMessageDeepLink({
+          chatId,
+          chatUsername,
+          messageThreadId,
+          messageId: anchorMessageId,
+        });
+
+        let forkedSessionId = '';
+        let forkedResult = null;
+        try {
+          if (parentRoleInfo.roleId) {
+            syncSessionRoleOverride({ cwd, roleId: parentRoleInfo.roleId }, config);
+          }
+          forkedResult = await acpClient.forkSession({
+            sessionId: parentSessionId,
+            cwd,
+            ...(mcpServers.length > 0 ? { mcpServers } : {}),
+          });
+          forkedSessionId = String(forkedResult?.sessionId ?? '').trim();
+          if (!forkedSessionId) {
+            throw new Error('ACP session/fork did not return a sessionId');
+          }
+          if (parentRoleInfo.roleId) {
+            syncSessionRoleOverride(
+              { sessionId: forkedSessionId, roleId: parentRoleInfo.roleId, cwd, clearCwd: true },
+              config
+            );
+          }
+        } catch (err) {
+          if (parentRoleInfo.roleId) {
+            syncSessionRoleOverride({ cwd, clearCwd: true }, config);
+          }
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            replyToMessageId: msg?.message_id ?? null,
+            html: `❌ <b>Failed to fork session:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+            disableNotification: true,
+          });
+          return { handled: true, command: 'fork', reason: 'fork_error' };
+        }
+
+        // Try creating a dedicated Telegram Forum Topic unless `/fork here` or chat explicitly disables forums
+        let newThreadId = null;
+        let topicFallbackReason = '';
+        const shouldAttemptNewTopic =
+          forkMode !== 'inplace' &&
+          typeof tgClient.createForumTopic === 'function' &&
+          msg?.chat?.is_forum !== false;
+
+        if (shouldAttemptNewTopic) {
+          try {
+            const createdTopic = await tgClient.createForumTopic({
+              chatId,
+              name: branchTitle,
+            });
+            if (createdTopic?.message_thread_id != null) {
+              newThreadId = Number(createdTopic.message_thread_id);
+            }
+          } catch (err) {
+            topicFallbackReason = String(err?.message || err || 'topics_unavailable');
+          }
+        }
+
+        const inheritedPatch = {
+          sessionId: forkedSessionId,
+          cwd,
+          projectName,
+          model: parentBinding.model || '',
+          thoughtLevel: parentBinding.thoughtLevel || '',
+          mode: parentBinding.mode || '',
+          autonomyPolicy: parentBinding.autonomyPolicy || '',
+          verbosity: parentBinding.verbosity || '',
+          voiceProvider: parentBinding.voiceProvider || '',
+          voiceEchoTranscript: parentBinding.voiceEchoTranscript ?? null,
+          ...(parentRoleInfo.roleId
+            ? { roleId: parentRoleInfo.roleId, roleOverride: parentRoleInfo.roleId }
+            : {}),
+          // Always reset temporary session grants fail-closed on a new branch
+          editGrantSessionId: '',
+          zoneAGrantSessionId: '',
+          parentSessionId,
+          parentTopicKey: topicKey,
+          parentThreadId: messageThreadId,
+          parentMessageId: anchorMessageId,
+          parentDeepLink,
+          forkShortId,
+          title: branchTitle,
+          usage: parentBinding.usage ?? null,
+        };
+
+        const roleLabel = parentRoleInfo.roleId || 'default';
+        const modelLabel =
+          parentBinding.model || config.acp?.defaultModel || 'server default';
+
+        if (newThreadId != null) {
+          const targetTopicKey = makeTopicKey(chatId, newThreadId);
+          liveSessions.add(forkedSessionId);
+          sessionToTopic.set(forkedSessionId, targetTopicKey);
+          topicNames.set(targetTopicKey, branchTitle);
+
+          const savedFork = upsertTopicBinding(
+            chatId,
+            newThreadId,
+            {
+              ...inheritedPatch,
+              topicName: branchTitle,
+            },
+            stateDir
+          );
+
+          if (Array.isArray(forkedResult?.configOptions)) {
+            await applySessionPreferences(
+              forkedSessionId,
+              targetTopicKey,
+              chatId,
+              newThreadId,
+              savedFork,
+              forkedResult.configOptions
+            );
+          }
+
+          const welcomeLines = [
+            `🌿 <b>Forked from</b> <code>${escapeHtml(parentBaseName)}</code> (<code>${escapeHtml(forkShortId)}</code>)`,
+            ...(forkNote ? [`<b>Note:</b> ${escapeHtml(forkNote)}`] : []),
+            `<b>Role:</b> <code>${escapeHtml(roleLabel)}</code> · <b>Model:</b> <code>${escapeHtml(modelLabel)}</code> · <b>Workspace:</b> <code>${escapeHtml(projectName)}</code>`,
+            '<i>Full parent dialogue cloned in session memory — continue directly below.</i>',
+          ];
+          const welcomeMarkup = parentDeepLink
+            ? {
+                inline_keyboard: [
+                  [
+                    {
+                      text: isExplicitReply
+                        ? `↩️ Jump to referenced message in ${parentBaseName}`
+                        : `↩️ Jump to fork point in ${parentBaseName}`,
+                      url: parentDeepLink,
+                    },
+                  ],
+                ],
+              }
+            : undefined;
+
+          const welcomeSent = await tgClient.sendMessage({
+            chatId,
+            messageThreadId: newThreadId,
+            html: welcomeLines.join('\n'),
+            replyMarkup: welcomeMarkup,
+            disableNotification: true,
+          });
+
+          const branchDeepLink = buildTelegramMessageDeepLink({
+            chatId,
+            chatUsername,
+            messageThreadId: newThreadId,
+            messageId: welcomeSent?.message_id ?? null,
+          });
+          const parentReplyMarkup = branchDeepLink
+            ? {
+                inline_keyboard: [
+                  [
+                    {
+                      text: `Open ${branchTitle}`,
+                      url: branchDeepLink,
+                    },
+                  ],
+                ],
+              }
+            : undefined;
+
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            replyToMessageId: msg?.message_id ?? null,
+            html:
+              `🌿 <b>Branch created:</b> <code>${escapeHtml(branchTitle)}</code>\n` +
+              `<i>Cloned full history</i> (<code>${escapeHtml(roleLabel)}</code> · <code>${escapeHtml(projectName)}</code> · <code>#${escapeHtml(shortId(forkedSessionId))}</code>)`,
+            replyMarkup: parentReplyMarkup,
+            disableNotification: true,
+          });
+
+          return {
+            handled: true,
+            command: 'fork',
+            mode: 'topic',
+            sessionId: forkedSessionId,
+            messageThreadId: newThreadId,
+            branchTitle,
+            parentDeepLink,
+            branchDeepLink,
+          };
+        }
+
+        // In-place fallback (`/fork here` or non-forum chats without topic permissions)
+        sessionEditGrants.delete(parentSessionId);
+        sessionZoneAGrants.delete(parentSessionId);
+        seenAskIdsBySession.delete(parentSessionId);
+        liveSessions.add(forkedSessionId);
+        sessionToTopic.set(forkedSessionId, topicKey);
+
+        const savedInPlace = upsertTopicBinding(
+          chatId,
+          messageThreadId,
+          inheritedPatch,
+          stateDir
+        );
+
+        if (Array.isArray(forkedResult?.configOptions)) {
+          await applySessionPreferences(
+            forkedSessionId,
+            topicKey,
+            chatId,
+            messageThreadId,
+            savedInPlace,
+            forkedResult.configOptions
+          );
+        }
+
+        const inPlaceLines = [
+          `🌿 <b>Branched in-place:</b> <code>${escapeHtml(branchTitle)}</code>`,
+          ...(forkNote ? [`<b>Note:</b> ${escapeHtml(forkNote)}`] : []),
+          `<b>Session:</b> <code>#${escapeHtml(shortId(forkedSessionId))}</code> · <b>Role:</b> <code>${escapeHtml(roleLabel)}</code> · <b>Workspace:</b> <code>${escapeHtml(projectName)}</code>`,
+          topicFallbackReason
+            ? '<i>Forum topics unavailable here — switched in-place. Parent session remains resumable via /sessions.</i>'
+            : '<i>Switched in-place with full cloned history. Parent session remains resumable via /sessions.</i>',
+        ];
+        const inPlaceMarkup = parentDeepLink
+          ? {
+              inline_keyboard: [
+                [
+                  {
+                    text: isExplicitReply ? '↩️ Jump to referenced message' : '↩️ Jump to fork point',
+                    url: parentDeepLink,
+                  },
+                ],
+              ],
+            }
+          : undefined;
+
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          replyToMessageId: msg?.message_id ?? null,
+          html: inPlaceLines.join('\n'),
+          replyMarkup: inPlaceMarkup,
+          disableNotification: true,
+        });
+
+        return {
+          handled: true,
+          command: 'fork',
+          mode: 'inplace',
+          sessionId: forkedSessionId,
+          branchTitle,
+          parentDeepLink,
+        };
       }
 
       case 'project': {
@@ -2848,6 +3196,16 @@ export function createAcpTelegramController({
     let text = String(msg.text ?? msg.caption ?? '').trim();
     const replyToId = msg.reply_to_message?.message_id ?? null;
 
+    // Passively cache live Telegram Forum Topic names (handles creation & renames cleanly)
+    const liveTopicName = extractLiveTopicNameFromMessage(msg);
+    if (liveTopicName && messageThreadId != null) {
+      topicNames.set(topicKey, liveTopicName);
+      const existingForName = getTopicBinding(chatId, messageThreadId, stateDir);
+      if (existingForName && existingForName.topicName !== liveTopicName) {
+        upsertTopicBinding(chatId, messageThreadId, { topicName: liveTopicName }, stateDir);
+      }
+    }
+
     // 0. Hybrid Voice-Note / Audio ingestion (REQ-ACP-011)
     const audioMeta = extractTelegramAudio(msg);
     if (audioMeta) {
@@ -3425,8 +3783,11 @@ export function createAcpTelegramController({
 
     // 2. Built-in TgSync slash commands (only when typed directly, never triggered accidentally by voice)
     const slash = !audioMeta ? parseSlashCommand(text) : null;
-    if (slash && (slash.command === 'start' || BUILTIN_COMMANDS.has(slash.command))) {
-      return handleCommand(slash, { chatId, messageThreadId });
+    if (
+      slash &&
+      (slash.command === 'start' || slash.command === 'branch' || BUILTIN_COMMANDS.has(slash.command))
+    ) {
+      return handleCommand(slash, { chatId, messageThreadId, msg });
     }
 
     // 3. Free-text answer to an active ask_question wizard (either direct reply or normal chat message)

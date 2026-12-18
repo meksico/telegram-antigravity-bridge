@@ -6,6 +6,15 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.14.0] — 2026-12-18
+
+### Added
+- **Native ACP Session Forking & Telegram Topic Branching (`/fork`, `/branch`) (`REQ-ACP-021`):**
+  - Added dedicated domain module `src/fork.mjs` with unbiased 5-char short IDs (`generateForkShortId`), compact topic naming (`🔥<Topic>-<ID>`, e.g., `🔥AL-AS2Rs`, plus optional `· <note>`), nested-fork decoration stripping (`stripForkDecorations`), live Telegram topic-name extraction (`forum_topic_created` / `forum_topic_edited`), explicit-reply anchor resolution, and Telegram deep-link URL generation (`https://t.me/c/<internalId>/<threadId>/<messageId>` & public `https://t.me/<username>/...`).
+  - Added `AcpClient.forkSession()` (`session/fork`) in `src/acp-client.mjs` and optional `replyToMessageId` support in `src/telegram.mjs`.
+  - Registered `/fork` in `BOT_COMMANDS` (`setMyCommands`) and `/help`, wired `/fork [note]`, `/fork here`, and `/branch` alias in `src/acp-daemon.mjs` with full role & isolated MCP parity (including `.session_role_overrides.json` `by_session` hook sync), fail-closed temporary grant resets, zero-spam bidirectional deep-link cards between parent and branch topics, graceful in-place fallback on non-forum chats, and branch provenance in `/status`.
+  - Added unit and controller test suite in `test/fork.test.mjs`.
+
 ## [2.13.0] — 2026-12-18
 
 ### Added
