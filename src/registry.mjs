@@ -1211,6 +1211,108 @@ export function resolveSessionRole({ chatId = null, messageThreadId = null, cwd 
 }
 
 /**
+ * Lists all registered roles from `~/.gemini/config/registry/roles.json` (N >= 2, zero hardcoding).
+ */
+export function listRegisteredRoles(config = {}) {
+  const reg = loadGlobalRegistry(config);
+  const rolesObj = reg.roles && typeof reg.roles === 'object' ? reg.roles : {};
+  const list = [];
+  for (const [roleId, spec] of Object.entries(rolesObj)) {
+    if (!VALID_ROLE_PROFILE_RE.test(roleId) || !spec || typeof spec !== 'object') continue;
+    const mcpProfile =
+      typeof spec.mcp_profile === 'string' && VALID_ROLE_PROFILE_RE.test(spec.mcp_profile.trim())
+        ? spec.mcp_profile.trim()
+        : roleId;
+    list.push({
+      roleId,
+      label: typeof spec.label === 'string' && spec.label.trim() ? spec.label.trim() : roleId,
+      summary: typeof spec.summary === 'string' ? spec.summary.trim() : '',
+      mcpProfile,
+    });
+  }
+  return list;
+}
+
+/**
+ * Persists `default_role` for the active topic/workspace project in global `projects.json`
+ * (and runs optional fail-soft `registry_sync`). Rejects unknown or unsafe role IDs.
+ */
+export function setProjectDefaultRole(
+  { chatId = null, messageThreadId = null, cwd = '', roleId = '', skipGitSync = false } = {},
+  config = {}
+) {
+  const cleanRole = typeof roleId === 'string' ? roleId.trim() : '';
+  if (!cleanRole || !VALID_ROLE_PROFILE_RE.test(cleanRole)) {
+    return { ok: false, reason: 'invalid_role_id', roleId: cleanRole };
+  }
+
+  const reg = loadGlobalRegistry(config);
+  if (!reg.roles || !Object.prototype.hasOwnProperty.call(reg.roles, cleanRole)) {
+    return { ok: false, reason: 'unknown_role', roleId: cleanRole };
+  }
+
+  if (!reg.available) {
+    return {
+      ok: true,
+      roleId: cleanRole,
+      projectId: '',
+      persistedToRegistry: false,
+      sync: { mode: 'manual', committed: false, pushed: false, skipped: true },
+    };
+  }
+
+  let projectId = '';
+  if (chatId != null && messageThreadId != null) {
+    const topicHit = findTelegramTopicInRegistry({ chatId, messageThreadId }, config);
+    if (topicHit?.active && topicHit.projectId) {
+      projectId = topicHit.projectId;
+    }
+  }
+  if (!projectId && cwd) {
+    const mapped = resolveProjectIdForWorkspace(cwd, reg);
+    if (mapped && reg.projects?.[mapped]) {
+      projectId = mapped;
+    }
+  }
+
+  if (!projectId || !reg.projectsDoc?.projects?.[projectId]) {
+    return {
+      ok: true,
+      roleId: cleanRole,
+      projectId: '',
+      persistedToRegistry: false,
+      sync: { mode: 'manual', committed: false, pushed: false, skipped: true },
+    };
+  }
+
+  const projectsDoc = reg.projectsDoc;
+  const project = projectsDoc.projects[projectId];
+  const prevRole = project.default_role ?? '';
+  const changed = prevRole !== cleanRole;
+  if (changed) {
+    project.default_role = cleanRole;
+    writeJsonAtomic(reg.projectsFile, projectsDoc);
+  }
+
+  let sync = { mode: reg.effectiveSync.mode, committed: false, pushed: false, skipped: true };
+  if (changed && !skipGitSync) {
+    sync = syncRegistryToGit(reg.registryDir, {
+      ...reg.effectiveSync,
+      message: `chore(registry): set default_role=${cleanRole} for ${projectId}`,
+    });
+  }
+
+  return {
+    ok: true,
+    changed,
+    roleId: cleanRole,
+    projectId,
+    persistedToRegistry: true,
+    sync,
+  };
+}
+
+/**
  * Loads isolated per-role MCP server definitions from
  * `~/.gemini/config/profiles/<profileName>/mcp_config.json` and converts them
  * to ACP `session/new` / `session/resume` `mcpServers[]` format.

@@ -6,6 +6,14 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.12.0] — 2026-12-18
+
+### Added
+- **Telegram `/role` Command & Inline Role Switcher (`REQ-ACP-019`):**
+  - Added `listRegisteredRoles()` and `setProjectDefaultRole()` in `src/registry.mjs` driven declaratively by `roles.json` (`N >= 2` roles, zero hardcoding) with atomic `projects.json` persistence and fail-soft `registry_sync`.
+  - Registered `/role` in `BOT_COMMANDS` (`setMyCommands`) and `/help`, implemented `/role` inline menu (`ac:role:<role_id>`) and `/role <role_id>` direct switching in `src/acp-daemon.mjs` (starting a fresh ACP session mounted strictly with the selected role's isolated `mcpServers`), and surfaced `Role:` + mounted MCP count in `/status`.
+  - Added unit/controller tests in `test/registry.test.mjs`.
+
 ## [2.11.0] — 2026-12-18
 
 ### Added
