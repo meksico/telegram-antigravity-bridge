@@ -1,6 +1,6 @@
 # Software Requirements Specification (SRS) — TgSync
 
-- **Project:** TgSync (`meksico/TgSync`)
+- **Project:** TgSync (`meksico/telegram-antigravity-bridge`)
 - **Version:** `2.14.1`
 - **Status:** Active (`v2.14.1` ACP-First Telegram-Only Engine + Native `/fork` Session Branching & Deep Links)
 - **Architecture:** ACP-First Native Client Daemon ([ARCHITECTURE.md](ARCHITECTURE.md))
