@@ -8,7 +8,10 @@ import { EventEmitter } from 'node:events';
 import { loadConfig } from '../src/config.mjs';
 import {
   TELEGRAM_MAX_CALLBACK_BYTES,
+  TELEGRAM_MAX_COPY_TEXT_CHARS,
+  buildCopyTextOrFallbackButton,
   buildDirectoryView,
+  buildLargeFileConfirmView,
   buildRootsHomeView,
   computeUniqueFileName,
   createFileNavigatorStore,
@@ -18,6 +21,7 @@ import {
   resolveNavigatorShortcut,
   sanitizeUploadFileName,
   validateNavFileForDownload,
+  validateNavFileForPathCopy,
   validateUploadTarget,
 } from '../src/file-navigator.mjs';
 import { BOT_COMMANDS, createAcpTelegramController } from '../src/acp-daemon.mjs';
@@ -269,13 +273,33 @@ test('REQ-ACP-022: security jail locks sensitive files & escaped symlinks, block
     assert.equal(byName.get('dangling-link.txt')?.locked, true);
     assert.equal(byName.get('dangling-link.txt')?.lockReason, 'broken_symlink');
 
-    // Every callback_data in rendered keyboard strictly <= 64 bytes
-    const view = buildDirectoryView({ navId: 'a1b2c3d4', listing: listingHidden, roots, showHidden: true, sortBy: 'name' });
-    for (const btn of allButtons(view.replyMarkup)) {
-      assert.ok(
-        Buffer.byteLength(btn.callback_data, 'utf8') <= TELEGRAM_MAX_CALLBACK_BYTES,
-        `callback_data exceeds 64 bytes: ${btn.callback_data}`
-      );
+    // Every button in rendered keyboards strictly respects Telegram callback_data (<=64 B) & copy_text (<=256 chars) limits
+    for (const tapMode of ['download', 'copy']) {
+      const view = buildDirectoryView({
+        navId: 'a1b2c3d4',
+        listing: listingHidden,
+        roots,
+        showHidden: true,
+        sortBy: 'name',
+        tapMode,
+      });
+      for (const btn of allButtons(view.replyMarkup)) {
+        const hasCb = btn.callback_data !== undefined;
+        const hasCopy = btn.copy_text !== undefined;
+        assert.notEqual(hasCb, hasCopy, `button must have exactly one of callback_data or copy_text: ${JSON.stringify(btn)}`);
+        if (hasCb) {
+          assert.ok(
+            Buffer.byteLength(btn.callback_data, 'utf8') <= TELEGRAM_MAX_CALLBACK_BYTES,
+            `callback_data exceeds 64 bytes: ${btn.callback_data}`
+          );
+        }
+        if (hasCopy) {
+          assert.ok(
+            btn.copy_text.text.length >= 1 && btn.copy_text.text.length <= TELEGRAM_MAX_COPY_TEXT_CHARS,
+            `copy_text exceeds 256 chars: ${btn.copy_text.text.length}`
+          );
+        }
+      }
     }
 
     // Direct download validations
@@ -746,6 +770,285 @@ test('REQ-ACP-022: persistent LRU store enforces maxEntries cap and prunes expir
     store.armUpload('100:main', { navId: ids[ids.length - 1], targetDir: '/tmp', chatId: '100', ttlMs: 30_000 });
     const nowPlus = Date.now() + 60_000;
     assert.equal(store.getArmedUpload('100:main', nowPlus), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-022 (v2.16.0): Copy-Path mode unit checks, 256-char fallback, 0-byte/oversize allowance, and locked-file parity', () => {
+  const tmpDir = makeTempDir('tgsync-files-copy-unit-');
+  try {
+    const allowedRoot = path.join(tmpDir, 'root');
+    const outsideDir = path.join(tmpDir, 'outside');
+    const deepDir = path.join(allowedRoot, 'a'.repeat(80), 'b'.repeat(80), 'c'.repeat(80));
+    fs.mkdirSync(deepDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const zeroFile = path.join(allowedRoot, 'empty.log');
+    const bigFile = path.join(allowedRoot, 'huge.bin');
+    const envFile = path.join(allowedRoot, '.env');
+    const deepFile = path.join(deepDir, 'very_deep_spec_document.md');
+    const outsideFile = path.join(outsideDir, 'secret.txt');
+
+    fs.writeFileSync(zeroFile, '');
+    fs.writeFileSync(bigFile, Buffer.alloc(2048, 0x42));
+    fs.writeFileSync(envFile, 'TOKEN=123\n');
+    fs.writeFileSync(deepFile, '# deep\n');
+    fs.writeFileSync(outsideFile, 'nope\n');
+    fs.symlinkSync(outsideFile, path.join(allowedRoot, 'escape.txt'));
+
+    const config = {
+      rootDir: tmpDir,
+      files: {
+        allowedRoots: [allowedRoot],
+        pageSize: 10,
+        largeFileConfirmBytes: 512,
+        maxDownloadBytes: 1024, // smaller than huge.bin (2048 B)
+      },
+      sensitiveFilePatterns: [],
+    };
+    const { roots } = resolveConfiguredFileRoots(config);
+
+    // validateNavFileForPathCopy allows 0-byte & oversized files, but still hard-blocks secrets & escaped symlinks
+    const zeroOk = validateNavFileForPathCopy(zeroFile, roots, config);
+    assert.equal(zeroOk.ok, true);
+    assert.equal(zeroOk.canonicalPath, fs.realpathSync(zeroFile));
+
+    const bigOk = validateNavFileForPathCopy(bigFile, roots, config);
+    assert.equal(bigOk.ok, true);
+    assert.equal(bigOk.canonicalPath, fs.realpathSync(bigFile));
+
+    assert.equal(validateNavFileForPathCopy(envFile, roots, config).reason, 'sensitive_file');
+    assert.equal(validateNavFileForPathCopy(path.join(allowedRoot, 'escape.txt'), roots, config).reason, 'outside_roots');
+
+    // buildCopyTextOrFallbackButton respects 256-char Telegram limit
+    const shortBtn = buildCopyTextOrFallbackButton({
+      text: '📋 Copy',
+      copyText: '/tmp/a.txt',
+      fallbackCallbackData: 'ac:fs:12345678:cp:0',
+    });
+    assert.deepEqual(shortBtn, { text: '📋 Copy', copy_text: { text: '/tmp/a.txt' } });
+
+    const longPath = `/${'x'.repeat(260)}.txt`;
+    const fallbackBtn = buildCopyTextOrFallbackButton({
+      text: '📋 Copy',
+      copyText: longPath,
+      fallbackCallbackData: 'ac:fs:12345678:cp:0',
+    });
+    assert.deepEqual(fallbackBtn, { text: '📋 Copy', callback_data: 'ac:fs:12345678:cp:0' });
+
+    // Copy-mode directory view: unlocked files get native copy_text; locked files stay locked; folders stay navigable
+    const listing = readDirectoryPage(allowedRoot, roots, config, { showHidden: true, sortBy: 'name', page: 0, pageSize: 20 });
+    const copyView = buildDirectoryView({
+      navId: 'abcd1234',
+      listing,
+      roots,
+      showHidden: true,
+      sortBy: 'name',
+      tapMode: 'copy',
+    });
+    assert.match(copyView.html, /Copy Path Mode Active/);
+
+    const zeroBtn = findButton(copyView.replyMarkup, 'empty.log');
+    assert.ok(zeroBtn?.copy_text);
+    assert.equal(zeroBtn.copy_text.text, fs.realpathSync(zeroFile));
+    assert.equal(zeroBtn.callback_data, undefined);
+
+    const bigBtn = findButton(copyView.replyMarkup, 'huge.bin');
+    assert.ok(bigBtn?.copy_text);
+    assert.equal(bigBtn.copy_text.text, fs.realpathSync(bigFile));
+
+    const envBtn = findButton(copyView.replyMarkup, '🔒 .env');
+    assert.ok(envBtn?.callback_data?.includes(':lk:'));
+    assert.equal(envBtn.copy_text, undefined, 'Sensitive files must NEVER expose copy_text');
+
+    const escBtn = findButton(copyView.replyMarkup, '🔒 escape.txt');
+    assert.ok(escBtn?.callback_data?.includes(':lk:'));
+    assert.equal(escBtn.copy_text, undefined, 'Escaped symlinks must NEVER expose copy_text');
+
+    const copyDirBtn = findButton(copyView.replyMarkup, '📋 Copy folder');
+    assert.ok(copyDirBtn?.copy_text);
+    assert.equal(copyDirBtn.copy_text.text, fs.realpathSync(allowedRoot));
+
+    // Ultra-deep path (> 256 chars) falls back to callback_data (:cp: and :cpd)
+    const deepListing = readDirectoryPage(deepDir, roots, config, { showHidden: false, sortBy: 'name', page: 0, pageSize: 10 });
+    assert.ok(fs.realpathSync(deepFile).length > TELEGRAM_MAX_COPY_TEXT_CHARS);
+    const deepCopyView = buildDirectoryView({
+      navId: 'abcd1234',
+      listing: deepListing,
+      roots,
+      tapMode: 'copy',
+    });
+    const deepFileBtn = findButton(deepCopyView.replyMarkup, 'very_deep_spec_document.md');
+    assert.equal(deepFileBtn.copy_text, undefined);
+    assert.equal(deepFileBtn.callback_data, 'ac:fs:abcd1234:cp:0');
+
+    const deepDirBtn = findButton(deepCopyView.replyMarkup, '📋 Copy folder');
+    assert.equal(deepDirBtn.copy_text, undefined);
+    assert.equal(deepDirBtn.callback_data, 'ac:fs:abcd1234:cpd');
+
+    // Large file confirm card includes 📋 Copy path with full canonical path
+    const confirmCard = buildLargeFileConfirmView({
+      navId: 'abcd1234',
+      entryIdx: 0,
+      fileName: 'huge.bin',
+      canonicalPath: fs.realpathSync(bigFile),
+      sizeBytes: 2048,
+      roots,
+    });
+    const confirmCopyBtn = findButton(confirmCard.replyMarkup, '📋 Copy path');
+    assert.ok(confirmCopyBtn?.copy_text);
+    assert.equal(confirmCopyBtn.copy_text.text, fs.realpathSync(bigFile));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-022 (v2.16.0): end-to-end /files Copy-Path mode toggle, folder persistence across restart, >256-char fallback, and ZERO LLM calls', async () => {
+  const tmpDir = makeTempDir('tgsync-files-copy-e2e-');
+  try {
+    const stateDir = path.join(tmpDir, '.state');
+    const rootA = path.join(tmpDir, 'projects');
+    const nestedDir = path.join(rootA, 'nested');
+    const deepDir = path.join(rootA, 'p'.repeat(90), 'q'.repeat(90), 'r'.repeat(90));
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.mkdirSync(deepDir, { recursive: true });
+
+    const readmePath = path.join(rootA, 'README.md');
+    const nestedSpecPath = path.join(nestedDir, 'spec.md');
+    const deepFilePath = path.join(deepDir, 'target.txt');
+    fs.writeFileSync(readmePath, '# hi\n');
+    fs.writeFileSync(path.join(rootA, 'zero.txt'), '');
+    fs.writeFileSync(path.join(rootA, '.env'), 'SECRET=1\n');
+    fs.writeFileSync(nestedSpecPath, '# nested\n');
+    fs.writeFileSync(deepFilePath, 'deep content\n');
+
+    const config = {
+      rootDir: tmpDir,
+      stateDir,
+      chatId: '-100999',
+      allowedUserIds: ['42'],
+      acp: { defaultWorkspace: rootA, projectsRoot: rootA },
+      files: {
+        enabled: true,
+        allowedRoots: [rootA],
+        pageSize: 10,
+        largeFileConfirmBytes: 20 * 1024 * 1024,
+        uploadArmedTtlSeconds: 300,
+        maxDownloadBytes: 50 * 1024 * 1024,
+        maxUploadBytes: 20 * 1024 * 1024,
+      },
+      sensitiveFilePatterns: [],
+    };
+
+    const tg = makeFakeTgClient();
+    const acp = new ZeroLlmSpyAcpClient();
+    const controller = createAcpTelegramController({ config, tgClient: tg, acpClient: acp });
+    const baseChat = { id: -100999, type: 'supergroup' };
+    const baseUser = { id: 42, is_bot: false };
+
+    // 1. Open /files -> starts in Download mode with Tap: Download & Copy folder buttons
+    await controller.handleMessage({
+      message_id: 1,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 30,
+      text: '/files',
+    });
+    const navMsg = tg.sentMessages[tg.sentMessages.length - 1];
+    const modeBtn = findButton(navMsg.replyMarkup, '⬇️ Tap: Download');
+    assert.ok(modeBtn);
+    const copyFolderBtn = findButton(navMsg.replyMarkup, '📋 Copy folder');
+    assert.equal(copyFolderBtn?.copy_text?.text, fs.realpathSync(rootA));
+
+    // 2. Toggle Copy-Path mode ON
+    await controller.handleCallbackQuery({
+      id: 'cq-m1',
+      data: modeBtn.callback_data,
+      from: baseUser,
+      message: { message_id: navMsg.message_id, chat: baseChat, message_thread_id: 30 },
+    });
+    const copyEdit = tg.editedMessages[tg.editedMessages.length - 1];
+    assert.match(copyEdit.html, /Copy Path Mode Active/);
+    assert.ok(findButton(copyEdit.replyMarkup, '📋 Tap: Copy'));
+    const readmeBtn = findButton(copyEdit.replyMarkup, 'README.md');
+    assert.equal(readmeBtn?.copy_text?.text, fs.realpathSync(readmePath));
+    const zeroBtn = findButton(copyEdit.replyMarkup, 'zero.txt');
+    assert.equal(zeroBtn?.copy_text?.text, fs.realpathSync(path.join(rootA, 'zero.txt')));
+
+    // 3. Navigate into nested/ while in Copy mode -> mode persists!
+    const nestedBtn = findButton(copyEdit.replyMarkup, 'nested/');
+    assert.ok(nestedBtn?.callback_data);
+    await controller.handleCallbackQuery({
+      id: 'cq-d1',
+      data: nestedBtn.callback_data,
+      from: baseUser,
+      message: { message_id: navMsg.message_id, chat: baseChat, message_thread_id: 30 },
+    });
+    const nestedEdit = tg.editedMessages[tg.editedMessages.length - 1];
+    assert.ok(findButton(nestedEdit.replyMarkup, '📋 Tap: Copy'));
+    const specBtn = findButton(nestedEdit.replyMarkup, 'spec.md');
+    assert.equal(specBtn?.copy_text?.text, fs.realpathSync(nestedSpecPath));
+
+    // 4. Simulate daemon restart -> Copy mode still persisted in .state/file_nav.json, and toggles cleanly back to Download
+    const tg2 = makeFakeTgClient();
+    const acp2 = new ZeroLlmSpyAcpClient();
+    const controller2 = createAcpTelegramController({ config, tgClient: tg2, acpClient: acp2 });
+    const copyModeToggleBtn = findButton(nestedEdit.replyMarkup, '📋 Tap: Copy');
+    await controller2.handleCallbackQuery({
+      id: 'cq-m2',
+      data: copyModeToggleBtn.callback_data,
+      from: baseUser,
+      message: { message_id: navMsg.message_id, chat: baseChat, message_thread_id: 30 },
+    });
+    const downloadEdit = tg2.editedMessages[tg2.editedMessages.length - 1];
+    assert.ok(findButton(downloadEdit.replyMarkup, '⬇️ Tap: Download'));
+    const specDlBtn = findButton(downloadEdit.replyMarkup, 'spec.md');
+    assert.ok(specDlBtn?.callback_data?.includes(':f:'));
+    assert.equal(specDlBtn.copy_text, undefined);
+
+    // 5. Open ultra-deep folder (>256-char path), switch to Copy mode, trigger fallback :cp: & :cpd callbacks
+    await controller2.handleMessage({
+      message_id: 2,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 30,
+      text: `/files ${deepDir}`,
+    });
+    const deepNavMsg = tg2.sentMessages[tg2.sentMessages.length - 1];
+    const deepModeBtn = findButton(deepNavMsg.replyMarkup, '⬇️ Tap: Download');
+    await controller2.handleCallbackQuery({
+      id: 'cq-deep-m',
+      data: deepModeBtn.callback_data,
+      from: baseUser,
+      message: { message_id: deepNavMsg.message_id, chat: baseChat, message_thread_id: 30 },
+    });
+    const deepCopyEdit = tg2.editedMessages[tg2.editedMessages.length - 1];
+    const deepTargetBtn = findButton(deepCopyEdit.replyMarkup, 'target.txt');
+    assert.ok(deepTargetBtn?.callback_data?.includes(':cp:'));
+    const deepFolderBtn = findButton(deepCopyEdit.replyMarkup, '📋 Copy folder');
+    assert.ok(deepFolderBtn?.callback_data?.endsWith(':cpd'));
+
+    await controller2.handleCallbackQuery({
+      id: 'cq-deep-cp',
+      data: deepTargetBtn.callback_data,
+      from: baseUser,
+      message: { message_id: deepNavMsg.message_id, chat: baseChat, message_thread_id: 30 },
+    });
+    const cpMsg = tg2.sentMessages[tg2.sentMessages.length - 1];
+    assert.ok(cpMsg.html.includes(fs.realpathSync(deepFilePath)));
+
+    await controller2.handleCallbackQuery({
+      id: 'cq-deep-cpd',
+      data: deepFolderBtn.callback_data,
+      from: baseUser,
+      message: { message_id: deepNavMsg.message_id, chat: baseChat, message_thread_id: 30 },
+    });
+    const cpdMsg = tg2.sentMessages[tg2.sentMessages.length - 1];
+    assert.ok(cpdMsg.html.includes(fs.realpathSync(deepDir)));
+
+    assert.equal(acp.calls.length, 0, 'Controller 1 made zero ACP/LLM calls');
+    assert.equal(acp2.calls.length, 0, 'Controller 2 made zero ACP/LLM calls');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
