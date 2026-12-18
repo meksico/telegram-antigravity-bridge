@@ -6,6 +6,15 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.13.0] — 2026-12-18
+
+### Added
+- **Scalable Dynamic ACP Slash Command & Skill Sync (`REQ-ACP-020`):**
+  - Added dedicated domain module `src/commands.mjs` with zero hardcoded skill names: dynamically merges TgSync's built-in `BOT_COMMANDS` with ACP `available_commands_update` notifications into Telegram-compliant `setMyCommands` menus (`[a-z0-9_]{1,32}`, `-` → `_`, deduplicated, 100-command cap, SHA-256 fingerprint diffing).
+  - Added atomic `.state/acp_commands.json` (`0o600`) caching plus shared-only (`~/.gemini/config/skills/*/SKILL.md`) cold-start fallback seeding so Telegram `/` autocomplete works immediately on daemon boot without violating `RULE-ROLE-GATE` isolation.
+  - Added transparent inbound command rewriting (`rewriteInboundSlashCommand`) mapping canonical Telegram commands (`/grill_me`, `/academic_pptx`), unambiguous separator-stripped aliases (`/grillme`), and group `@BotUsername` mentions (`/grill_me@Bot`, `/plan@Bot`) to exact canonical ACP `/<name>` commands before forwarding to `agy acp`.
+  - Captured `available_commands_update` in `src/acp-daemon.mjs` across both `session/new` and `session/resume`, surfaced synced Antigravity commands in `/help`, and added full unit & controller test coverage in `test/commands.test.mjs`.
+
 ## [2.12.2] — 2026-12-18
 
 ### Fixed

@@ -11,6 +11,14 @@ import {
   saveOffset,
   tryAcquirePollerLock,
 } from './broker.mjs';
+import {
+  DEFAULT_SHARED_SKILLS_DIR,
+  buildMergedTelegramCommands,
+  discoverSharedSkillCommands,
+  loadCachedAcpCommands,
+  rewriteInboundSlashCommand,
+  saveCachedAcpCommands,
+} from './commands.mjs';
 import { APP_VERSION, ensureStateDirs } from './config.mjs';
 import {
   buildLimitsKeyboard,
@@ -285,6 +293,7 @@ export function createAcpTelegramController({
   limitsProvider = null,
   transcribeVoice = transcribeWithLocalStt,
   detectWhisperBinary = detectLocalWhisperBinary,
+  sharedSkillsDir = DEFAULT_SHARED_SKILLS_DIR,
 }) {
   const stateDir = config.stateDir;
   ensureStateDirs(stateDir);
@@ -308,6 +317,70 @@ export function createAcpTelegramController({
   const topicActiveQuestion = new Map(); // topicKey -> questionId
   const seenAskIdsBySession = new Map(); // sessionId -> Set<toolCallId> already handled/resolved
   const menuCache = new Map(); // menuId -> { createdAt, chatId, messageThreadId, items }
+
+  // REQ-ACP-020: Dynamic ACP slash command & skill registry (zero hardcoded skill names)
+  const cachedAcpCommands = loadCachedAcpCommands(stateDir);
+  const initialAcpCommands =
+    cachedAcpCommands.length > 0
+      ? cachedAcpCommands
+      : discoverSharedSkillCommands(sharedSkillsDir);
+  let commandRegistry = buildMergedTelegramCommands({
+    builtinCommands: BOT_COMMANDS,
+    acpCommands: initialAcpCommands,
+  });
+  let lastSyncedCommandsFingerprint = '';
+  let commandSyncChain = Promise.resolve();
+
+  function syncTelegramCommands({ force = false } = {}) {
+    if (typeof tgClient.setMyCommands !== 'function') {
+      return Promise.resolve({ synced: false, reason: 'unsupported' });
+    }
+    const snapshot = commandRegistry;
+    if (!force && snapshot.fingerprint === lastSyncedCommandsFingerprint) {
+      return Promise.resolve({
+        synced: false,
+        reason: 'unchanged',
+        count: snapshot.commands.length,
+      });
+    }
+    const run = async () => {
+      const current = commandRegistry;
+      if (!force && current.fingerprint === lastSyncedCommandsFingerprint) {
+        return {
+          synced: false,
+          reason: 'unchanged',
+          count: current.commands.length,
+        };
+      }
+      await tgClient.setMyCommands({ commands: current.commands });
+      lastSyncedCommandsFingerprint = current.fingerprint;
+      return {
+        synced: true,
+        count: current.commands.length,
+        fingerprint: current.fingerprint,
+      };
+    };
+    commandSyncChain = commandSyncChain.then(run, run);
+    return commandSyncChain;
+  }
+
+  function updateAvailableCommands(rawAvailableCommands) {
+    if (!Array.isArray(rawAvailableCommands)) return;
+    let normalized;
+    try {
+      normalized = saveCachedAcpCommands(rawAvailableCommands, stateDir);
+    } catch (err) {
+      console.error('[tgsync] Could not cache ACP commands:', err?.message || err);
+      normalized = rawAvailableCommands;
+    }
+    commandRegistry = buildMergedTelegramCommands({
+      builtinCommands: BOT_COMMANDS,
+      acpCommands: normalized,
+    });
+    syncTelegramCommands().catch((err) => {
+      console.error('[tgsync] Could not sync ACP commands to Telegram:', err?.message || err);
+    });
+  }
 
   function getSessionSeenAskIds(sessionId) {
     let set = seenAskIdsBySession.get(sessionId);
@@ -983,13 +1056,21 @@ export function createAcpTelegramController({
 
   // Handle incoming ACP session/update notifications
   function handleSessionUpdate(params) {
+    const update = params?.update ?? {};
+    const kind = update.sessionUpdate;
+
+    // REQ-ACP-020: Capture ACP available_commands_update before session/resume filtering
+    // so both session/new and session/resume keep Telegram's `/` menu synchronized.
+    if (kind === 'available_commands_update' && Array.isArray(update.availableCommands)) {
+      updateAvailableCommands(update.availableCommands);
+      return;
+    }
+
     const sessionId = String(params?.sessionId ?? '');
     if (!sessionId || resumingSessions.has(sessionId)) return;
     const topicKey = sessionToTopic.get(sessionId);
     if (!topicKey) return;
 
-    const update = params?.update ?? {};
-    const kind = update.sessionUpdate;
     const turn = activeTurns.get(topicKey);
 
     if (kind === 'session_info_update' && update.title) {
@@ -1620,7 +1701,22 @@ export function createAcpTelegramController({
           '• /verbose — set tool updates (<code>compact</code> / <code>quiet</code> / <code>verbose</code>)',
           '• /voice — configure voice notes (<code>auto</code> / <code>acp</code> / <code>stt</code> &amp; transcript echo)',
           '',
-          '<i>Native Antigravity commands like /plan, /compact, /goal, /grill-me pass straight through to the agent.</i>',
+          ...(commandRegistry.acpEntries.length > 0
+            ? [
+                `<b>Antigravity Commands &amp; Skills (${commandRegistry.acpEntries.length} synced):</b>`,
+                `<i>${commandRegistry.acpEntries
+                  .slice(0, 12)
+                  .map((entry) => `/${escapeHtml(entry.tgCommand)}`)
+                  .join(', ')}${
+                  commandRegistry.acpEntries.length > 12
+                    ? ` (+${commandRegistry.acpEntries.length - 12} more)`
+                    : ''
+                }</i>`,
+                '<i>Hyphenated commands use underscores in Telegram (e.g. /grill_me or /grillme → /grill-me).</i>',
+              ]
+            : [
+                '<i>Native Antigravity commands like /plan, /compact, /goal, /grill-me pass straight through to the agent.</i>',
+              ]),
         ];
         await tgClient.sendMessage({
           chatId,
@@ -3370,7 +3466,8 @@ export function createAcpTelegramController({
     }
 
     if (text) {
-      promptBlocks.push({ type: 'text', text });
+      const promptText = !audioMeta ? rewriteInboundSlashCommand(text, commandRegistry) : text;
+      promptBlocks.push({ type: 'text', text: promptText });
     } else if (promptBlocks.length > 0) {
       promptBlocks.push({ type: 'text', text: 'Analyze this image and help me with it.' });
     } else {
@@ -3413,6 +3510,8 @@ export function createAcpTelegramController({
     handleSessionUpdate,
     handlePermissionRequest,
     ensureSession,
+    syncTelegramCommands,
+    getCommandRegistry: () => commandRegistry,
     shutdown,
     _internal: {
       activeTurns,
@@ -3487,13 +3586,6 @@ export async function runAcpDaemon(
     }
   }
 
-  // Register Telegram slash-command autocomplete menu (best-effort)
-  if (typeof tgClient.setMyCommands === 'function') {
-    await tgClient.setMyCommands({ commands: BOT_COMMANDS }).catch((err) => {
-      console.error('[tgsync] Could not register Telegram bot commands:', err?.message || err);
-    });
-  }
-
   // Automatic fail-closed pruning of stale cached media in Local Bot API Server storage (REQ-ACP-017)
   let cachePruneTimer = null;
   const runCachePrune = () => {
@@ -3538,6 +3630,11 @@ export async function runAcpDaemon(
     tgClient,
     acpClient,
     limitsProvider: providedLimitsProvider,
+  });
+
+  // Register Telegram slash-command autocomplete menu (built-ins + cached/discovered ACP commands, REQ-ACP-020)
+  await controller.syncTelegramCommands({ force: true }).catch((err) => {
+    console.error('[tgsync] Could not register Telegram bot commands:', err?.message || err);
   });
 
   let stopping = Boolean(signal?.aborted);
