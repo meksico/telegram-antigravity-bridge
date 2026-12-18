@@ -9,6 +9,7 @@ import {
   BOT_COMMANDS,
   createAcpTelegramController,
   extractAskQuestions,
+  isTerminalToolStatus,
   stripDuplicateAskQuestionText,
 } from '../src/acp-daemon.mjs';
 import { normalizeQuotaPayload } from '../src/limits.mjs';
@@ -1744,5 +1745,192 @@ test('REQ-ACP-014 (#26): agent outbound directives deliver docs, photos, videos 
   } finally {
     fs.rmSync(tmpState, { recursive: true, force: true });
     fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-004: completed/resolved ask_question updates never re-trigger stale option cards', async () => {
+  assert.equal(isTerminalToolStatus('completed'), true);
+  assert.equal(isTerminalToolStatus('COMPLETED'), true);
+  assert.equal(isTerminalToolStatus('failed'), true);
+  assert.equal(isTerminalToolStatus('cancelled'), true);
+  assert.equal(isTerminalToolStatus('canceled'), true);
+  assert.equal(isTerminalToolStatus('in_progress'), false);
+  assert.equal(isTerminalToolStatus('pending'), false);
+  assert.equal(isTerminalToolStatus(''), false);
+  assert.equal(isTerminalToolStatus(undefined), false);
+
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-ask-dedupe-'));
+  try {
+    const tg = createMockTgClient();
+    const acp = createMockAcpClient();
+    const config = {
+      version: '2.12.2',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '777',
+      allowedUserIds: ['777'],
+      acp: { defaultMode: 'default', verbosity: 'quiet', defaultWorkspace: process.cwd() },
+    };
+
+    const ctrl = createAcpTelegramController({ config, tgClient: tg, acpClient: acp });
+    const q1 = [{ question: 'Run dev auditor now?', options: ['Yes', 'Audit only'], is_multi_select: false }];
+    const q2 = [{ question: 'Next task?', options: ['Contacts', 'Ledger'], is_multi_select: false }];
+
+    // 1. Turn 1: agy acp emits tool_call (in_progress) + tool_call_update (pending)
+    const turn1 = await ctrl.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: 'Validate library',
+    });
+    acp.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_ask_1',
+        name: 'ask_question',
+        status: 'in_progress',
+        rawInput: { questions: q1 },
+      },
+    });
+    acp.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_ask_1',
+        name: 'ask_question',
+        status: 'pending',
+        rawInput: { questions: q1 },
+      },
+    });
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await turn1.turnPromise;
+
+    const q1CardsAfterTurn1 = tg.sent.filter((m) => m.html.includes('Run dev auditor now?'));
+    assert.equal(q1CardsAfterTurn1.length, 1, 'Turn 1 must send exactly one option card');
+
+    // 2. User taps option 0 -> Turn 2 starts -> agy acp emits tool_call_update (status="completed")
+    //    for call_ask_1 with the original rawInput.questions before emitting the final reply.
+    const q1Opt0 = q1CardsAfterTurn1[0].replyMarkup.inline_keyboard[0][0].callback_data;
+    await ctrl.handleCallbackQuery({
+      id: 'cq-dedupe-1',
+      from: { id: 777 },
+      message: { message_id: q1CardsAfterTurn1[0].message_id, chat: { id: 777, type: 'private' } },
+      data: q1Opt0,
+    });
+    acp.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_ask_1',
+        name: 'ask_question',
+        status: 'completed',
+        rawInput: { questions: q1 },
+      },
+    });
+    acp.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Audit merged cleanly!' },
+      },
+    });
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const q1CardsAfterTurn2 = tg.sent.filter((m) => m.html.includes('Run dev auditor now?'));
+    assert.equal(
+      q1CardsAfterTurn2.length,
+      1,
+      'Completed ask_question update in Turn 2 must NOT re-send the stale option card'
+    );
+    assert.equal(ctrl._internal.pendingQuestions.size, 0);
+    assert.ok(tg.sent.some((m) => m.html.includes('Audit merged cleanly!')));
+
+    // 3. Mid-turn resolved/failed ask_question is dropped & new ask_question in same turn still renders
+    const turn3 = await ctrl.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: 'What next?',
+    });
+    acp.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_ask_failed',
+        name: 'ask_question',
+        status: 'in_progress',
+        rawInput: { questions: [{ question: 'Aborted question?', options: ['A'] }] },
+      },
+    });
+    acp.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_ask_failed',
+        status: 'failed',
+      },
+    });
+    acp.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_ask_2',
+        name: 'ask_question',
+        status: 'pending',
+        rawInput: { questions: q2 },
+      },
+    });
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await turn3.turnPromise;
+
+    assert.equal(
+      tg.sent.filter((m) => m.html.includes('Aborted question?')).length,
+      0,
+      'Mid-turn failed ask_question must not render a card'
+    );
+    assert.equal(
+      tg.sent.filter((m) => m.html.includes('Next task?')).length,
+      1,
+      'Brand new ask_question in a follow-up turn must still render its card'
+    );
+
+    // 4. Cold-restart guard: even with empty seenAskIdsBySession (fresh controller),
+    //    a terminal status="completed" ask_question update must be ignored.
+    const tgCold = createMockTgClient();
+    const acpCold = createMockAcpClient();
+    const ctrlCold = createAcpTelegramController({ config, tgClient: tgCold, acpClient: acpCold });
+    const coldTurn = await ctrlCold.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: 'Yes',
+    });
+    acpCold.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_ask_from_before_restart',
+        name: 'ask_question',
+        status: 'completed',
+        rawInput: { questions: q1 },
+      },
+    });
+    acpCold.emit('session_update', {
+      sessionId: 'sess-1',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Resumed and done.' },
+      },
+    });
+    acpCold.resolveNextPrompt({ stopReason: 'end_turn' });
+    await coldTurn.turnPromise;
+
+    assert.equal(
+      tgCold.sent.filter((m) => m.html.includes('Run dev auditor now?')).length,
+      0,
+      'Completed ask_question update after daemon restart must not emit a duplicate card'
+    );
+    assert.ok(tgCold.sent.some((m) => m.html.includes('Resumed and done.')));
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
   }
 });

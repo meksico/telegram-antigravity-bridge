@@ -6,6 +6,14 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.12.2] — 2026-12-18
+
+### Fixed
+- **Duplicate `Next Action / Question` Cards After Answering `ask_question` (`REQ-ACP-004`):**
+  - Added `isTerminalToolStatus()` (`completed` / `failed` / `cancelled` / `canceled`) and per-session `seenAskIdsBySession` + per-turn `askedQuestionEntries` tracking in `src/acp-daemon.mjs`.
+  - Prevents `agy acp`'s follow-up `tool_call_update` (`status: "completed"`, carrying the original `rawInput.questions`) at the start of Turn 2 — as well as mid-turn resolved/failed updates or cold-restart replays — from re-queuing stale `ask_question` interactive cards after the final assistant reply.
+  - Added unit & multi-turn regression coverage in `test/acp-daemon.test.mjs`.
+
 ## [2.12.1] — 2026-12-18
 
 ### Fixed
