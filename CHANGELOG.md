@@ -6,6 +6,14 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.14.1] — 2026-12-18
+
+### Fixed
+- **`/fork <t.me-url>` Topic Title Hygiene & Direct URL Anchoring (`REQ-ACP-021`):**
+  - Updated `parseForkCommandArgs()` in `src/fork.mjs` to detect Telegram message links (`https://t.me/c/...`, `https://t.me/<username>/...`, or bare `t.me/...`), strip them completely out of the branch `note` / Telegram topic title (preventing raw URLs like `🔥AL-fBDVH · https://t.me/...` in topic tabs), and return `anchorUrl` + `anchorMessageId`.
+  - Updated `/fork` in `src/acp-daemon.mjs` to wire an explicit `anchorUrl` straight into the branch welcome card's **`↩️ Jump to referenced message`** button (and `/status` `Branched From` link).
+  - Added regression tests in `test/fork.test.mjs`.
+
 ## [2.14.0] — 2026-12-18
 
 ### Added

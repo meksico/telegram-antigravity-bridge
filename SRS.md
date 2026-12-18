@@ -1,8 +1,8 @@
 # Software Requirements Specification (SRS) — TgSync
 
 - **Project:** TgSync (`meksico/TgSync`)
-- **Version:** `2.14.0`
-- **Status:** Active (`v2.14.0` ACP-First Telegram-Only Engine + Native `/fork` Session Branching & Deep Links)
+- **Version:** `2.14.1`
+- **Status:** Active (`v2.14.1` ACP-First Telegram-Only Engine + Native `/fork` Session Branching & Deep Links)
 - **Architecture:** ACP-First Native Client Daemon ([ARCHITECTURE.md](ARCHITECTURE.md))
 - **WBS & Delivery Ledger:** [WBS.md](WBS.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -77,6 +77,7 @@ Legacy lifecycle hooks (`src/hook.mjs`) are disabled by default to guarantee zer
 
 | Version | Date | Author | Summary |
 | :--- | :--- | :--- | :--- |
+| `2.14.1` | `2026-12-18` | `meksico` | Fixed `REQ-ACP-021` `/fork <t.me-url>` argument handling: extract Telegram message deep-link URLs (`https://t.me/c/...`, `https://t.me/<user>/...`, bare `t.me/...`) in `parseForkCommandArgs()` (`src/fork.mjs`) and wire them directly into the branch jump-back button (`src/acp-daemon.mjs`) instead of leaking raw URLs into the Telegram Forum Topic title or `Note:` line; added regression coverage in `test/fork.test.mjs`. |
 | `2.14.0` | `2026-12-18` | `meksico` | Added `REQ-ACP-021` (Native `/fork` & `/branch` Session Branching with Deep Links): added `src/fork.mjs` domain module (`generateForkShortId`, `stripForkDecorations`, `buildForkTopicName` using compact `🔥<Topic>-<5charID>` format, `parseForkCommandArgs`, `extractLiveTopicNameFromMessage`, `resolveForkAnchorMessageId`, `buildTelegramMessageDeepLink`), `AcpClient.forkSession()` (`session/fork`), `replyToMessageId` support in `src/telegram.mjs`, passive topic-name caching and `/fork` / `/branch` orchestration in `src/acp-daemon.mjs` with full role & MCP parity, fail-closed temporary grant reset, zero-spam bidirectional deep-link cards, graceful in-place fallback (`/fork here` or non-forum chats), `/status` branch provenance, and full unit/controller test coverage in `test/fork.test.mjs`. |
 | `2.13.0` | `2026-12-18` | `meksico` | Added `REQ-ACP-020` (Scalable Dynamic ACP Slash Command & Skill Sync): added dedicated domain module `src/commands.mjs` to normalize ACP `available_commands_update` catalogs into Telegram-safe `setMyCommands` entries (`-` → `_`, 32-char command cap, 100-command ceiling, built-in precedence, deduplication, SHA-256 fingerprint diffing), atomic `.state/acp_commands.json` caching (with shared-only `~/.gemini/config/skills/*/SKILL.md` cold-start seed), and inbound slash-command rewriting (`/grill_me`, `/grillme`, `/grill_me@Bot`, `/plan@Bot` → `/grill-me`, `/plan`); wired into `src/acp-daemon.mjs` (capturing `available_commands_update` during both `session/new` and `session/resume`, updating `/help`), and added unit & controller tests in `test/commands.test.mjs`. |
 | `2.12.2` | `2026-12-18` | `meksico` | Fixed `REQ-ACP-004` duplicate option cards after answering `ask_question`: added `isTerminalToolStatus()` and session-scoped `seenAskIdsBySession` + `askedQuestionEntries` tracking in `src/acp-daemon.mjs` so terminal `tool_call_update` events (`completed`/`failed`/`cancelled`) emitted by `agy acp` on the follow-up turn (or mid-turn) never re-queue already-answered `ask_question` cards; added regression tests in `test/acp-daemon.test.mjs`. |

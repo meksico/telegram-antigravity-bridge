@@ -306,10 +306,48 @@ test('REQ-ACP-021: generateForkShortId, stripForkDecorations & buildForkTopicNam
 });
 
 test('REQ-ACP-021: parseForkCommandArgs, live topic extraction, anchor resolution & deep links', () => {
-  assert.deepEqual(parseForkCommandArgs(''), { mode: 'auto', note: '' });
-  assert.deepEqual(parseForkCommandArgs('redis refactor'), { mode: 'auto', note: 'redis refactor' });
-  assert.deepEqual(parseForkCommandArgs('here'), { mode: 'inplace', note: '' });
-  assert.deepEqual(parseForkCommandArgs('--here fix bug'), { mode: 'inplace', note: 'fix bug' });
+  assert.deepEqual(parseForkCommandArgs(''), {
+    mode: 'auto',
+    note: '',
+    anchorUrl: '',
+    anchorMessageId: null,
+  });
+  assert.deepEqual(parseForkCommandArgs('redis refactor'), {
+    mode: 'auto',
+    note: 'redis refactor',
+    anchorUrl: '',
+    anchorMessageId: null,
+  });
+  assert.deepEqual(parseForkCommandArgs('here'), {
+    mode: 'inplace',
+    note: '',
+    anchorUrl: '',
+    anchorMessageId: null,
+  });
+  assert.deepEqual(parseForkCommandArgs('--here fix bug'), {
+    mode: 'inplace',
+    note: 'fix bug',
+    anchorUrl: '',
+    anchorMessageId: null,
+  });
+  assert.deepEqual(parseForkCommandArgs('https://t.me/c/5885874447/2580/2666'), {
+    mode: 'auto',
+    note: '',
+    anchorUrl: 'https://t.me/c/5885874447/2580/2666',
+    anchorMessageId: 2666,
+  });
+  assert.deepEqual(parseForkCommandArgs('https://t.me/c/5885874447/2580/2666 redis'), {
+    mode: 'auto',
+    note: 'redis',
+    anchorUrl: 'https://t.me/c/5885874447/2580/2666',
+    anchorMessageId: 2666,
+  });
+  assert.deepEqual(parseForkCommandArgs('here t.me/my_forum/2580/2666.'), {
+    mode: 'inplace',
+    note: '',
+    anchorUrl: 'https://t.me/my_forum/2580/2666',
+    anchorMessageId: 2666,
+  });
 
   // Live topic name extraction priority
   assert.equal(
@@ -548,6 +586,29 @@ test('REQ-ACP-021: /fork creates 🔥<Topic>-<ID> branch with full role/MCP pari
   assert.equal(nested.mode, 'topic');
   assert.match(nested.branchTitle, /^🔥AL-[A-Za-z0-9]{5} · redis$/);
   assert.equal(nested.parentDeepLink, `https://t.me/c/2345678901/${newThreadId}/4835`);
+
+  // 9. Passing a Telegram message URL to `/fork <url>` strips the URL from topic title & anchors button to it
+  const urlFork = await controller.handleMessage({
+    message_id: 4850,
+    chat: { id: -1002345678901, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 2580,
+    reply_to_message: {
+      message_id: 2580,
+      forum_topic_created: { name: 'AL' },
+    },
+    text: '/fork https://t.me/c/5885874447/2580/2666',
+  });
+  assert.equal(urlFork.mode, 'topic');
+  assert.match(urlFork.branchTitle, /^🔥AL-[A-Za-z0-9]{5}$/);
+  assert.ok(!urlFork.branchTitle.includes('t.me'), 'Topic title must never contain raw Telegram URLs');
+  assert.equal(urlFork.parentDeepLink, 'https://t.me/c/5885874447/2580/2666');
+  const urlForkWelcome = tgClient.sent[tgClient.sent.length - 2];
+  assert.equal(
+    urlForkWelcome.replyMarkup.inline_keyboard[0][0].url,
+    'https://t.me/c/5885874447/2580/2666'
+  );
+  assert.ok(!urlForkWelcome.html.includes('<b>Note:</b>'), 'URL should not appear as a literal Note');
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
