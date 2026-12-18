@@ -189,6 +189,27 @@ export function classifyToolKind(update = {}) {
   return 'other';
 }
 
+const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled']);
+
+/**
+ * Returns true when an ACP tool_call / tool_call_update status indicates that
+ * the tool invocation has already finished (resolved, failed, or cancelled)
+ * and is no longer awaiting user interaction.
+ */
+export function isTerminalToolStatus(status) {
+  return TERMINAL_TOOL_STATUSES.has(String(status ?? '').trim().toLowerCase());
+}
+
+function flattenAskedQuestionEntries(entries) {
+  const flattened = [];
+  for (const qs of entries.values()) {
+    if (Array.isArray(qs) && qs.length > 0) {
+      flattened.push(...qs);
+    }
+  }
+  return flattened;
+}
+
 export function extractAskQuestions(update = {}) {
   if (String(update?.name ?? '') !== 'ask_question') return [];
   const candidates = [update?.rawInput?.questions, update?.args?.questions];
@@ -285,7 +306,17 @@ export function createAcpTelegramController({
   const sessionZoneAGrants = new Set(); // sessionIds with one-time Zone A command approval
   const pendingQuestions = new Map(); // questionId -> question wizard record
   const topicActiveQuestion = new Map(); // topicKey -> questionId
+  const seenAskIdsBySession = new Map(); // sessionId -> Set<toolCallId> already handled/resolved
   const menuCache = new Map(); // menuId -> { createdAt, chatId, messageThreadId, items }
+
+  function getSessionSeenAskIds(sessionId) {
+    let set = seenAskIdsBySession.get(sessionId);
+    if (!set) {
+      set = new Set();
+      seenAskIdsBySession.set(sessionId, set);
+    }
+    return set;
+  }
 
   function findAllowOption(options = []) {
     const list = Array.isArray(options) ? options : [];
@@ -699,6 +730,7 @@ export function createAcpTelegramController({
     if (existing?.sessionId) {
       sessionEditGrants.delete(existing.sessionId);
       sessionZoneAGrants.delete(existing.sessionId);
+      seenAskIdsBySession.delete(existing.sessionId);
     }
     if (isRoleOverridden) {
       syncSessionRoleOverride({ cwd, roleId: roleInfo.roleId }, config);
@@ -1004,12 +1036,39 @@ export function createAcpTelegramController({
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       const toolCallId = String(update.toolCallId ?? '');
       const toolName = String(update.name ?? '');
+      const sessionSeenAskIds = getSessionSeenAskIds(sessionId);
+      const isAskQuestion =
+        toolName === 'ask_question' ||
+        (Boolean(toolCallId) &&
+          (turn.askedQuestionEntries.has(toolCallId) || sessionSeenAskIds.has(toolCallId)));
 
-      if (toolName === 'ask_question') {
+      if (isAskQuestion) {
+        // REQ-ACP-004: Ignore already-resolved ask_question updates — agy acp emits a
+        // tool_call_update (status="completed") carrying the original rawInput.questions
+        // at the start of the follow-up turn once the user answers. Also drop any entry
+        // that resolves or fails mid-turn so stale option cards are never re-sent.
+        if (isTerminalToolStatus(update.status)) {
+          if (toolCallId) {
+            sessionSeenAskIds.add(toolCallId);
+            if (turn.askedQuestionEntries.has(toolCallId)) {
+              turn.askedQuestionEntries.delete(toolCallId);
+              turn.askedQuestions = flattenAskedQuestionEntries(turn.askedQuestionEntries);
+            }
+          }
+          return;
+        }
         const qs = extractAskQuestions(update);
-        if (qs.length > 0 && !turn.seenAskIds.has(toolCallId)) {
-          if (toolCallId) turn.seenAskIds.add(toolCallId);
-          turn.askedQuestions.push(...qs);
+        const alreadySeen =
+          Boolean(toolCallId) &&
+          (turn.seenAskIds.has(toolCallId) || sessionSeenAskIds.has(toolCallId));
+        if (qs.length > 0 && !alreadySeen) {
+          const entryKey = toolCallId || `anon:${turn.askedQuestionEntries.size}`;
+          if (toolCallId) {
+            turn.seenAskIds.add(toolCallId);
+            sessionSeenAskIds.add(toolCallId);
+          }
+          turn.askedQuestionEntries.set(entryKey, qs);
+          turn.askedQuestions = flattenAskedQuestionEntries(turn.askedQuestionEntries);
         }
         return;
       }
@@ -1279,6 +1338,7 @@ export function createAcpTelegramController({
       statusTimer: null,
       typingTimer: null,
       seenAskIds: new Set(),
+      askedQuestionEntries: new Map(),
       askedQuestions: [],
       planEntries: [],
       pendingGuidance: null,
@@ -3361,6 +3421,7 @@ export function createAcpTelegramController({
       sessionZoneAGrants,
       pendingQuestions,
       topicActiveQuestion,
+      seenAskIdsBySession,
       liveSessions,
       sessionToTopic,
     },
