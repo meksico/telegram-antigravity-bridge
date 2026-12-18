@@ -14,9 +14,11 @@ import {
   formatRegistrySummary,
   listTelegramRegistryTopics,
   loadGlobalRegistry,
+  loadRoleMcpServers,
   migrateLegacyTopicsToRegistry,
   parseGitRemoteSlug,
   resolveProjectLocalPath,
+  resolveSessionRole,
 } from '../src/registry.mjs';
 import { resolveTelegramTarget, sendMessageWithTopicRecovery } from '../src/routing.mjs';
 import { resolveWorkspaceInput } from '../src/session-store.mjs';
@@ -608,6 +610,222 @@ test('REQ-ACP-016 (#32): ACP daemon resolves initial topic cwd from global regis
     const lookupAfter = findTelegramTopicInRegistry({ chatId: '-100500', messageThreadId: 900 }, config);
     assert.equal(lookupAfter.active, true);
     assert.equal(lookupAfter.projectId, 'beta');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-018: resolveSessionRole + loadRoleMcpServers mount isolated per-role MCP servers on ACP sessions', async () => {
+  const root = makeTmpDir('tgsync-role-mcp-');
+  const writeJson = (p, data) => fs.writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
+  try {
+    const cfgRoot = path.join(root, 'gemini-config');
+    const regDir = path.join(cfgRoot, 'registry');
+    const profilesDir = path.join(cfgRoot, 'profiles');
+    const wsRoot = path.join(root, 'projects');
+    const devDir = path.join(wsRoot, 'DevRepo');
+    const asstDir = path.join(wsRoot, 'personal-assistant');
+    const stateDir = path.join(root, 'state');
+
+    fs.mkdirSync(regDir, { recursive: true });
+    fs.mkdirSync(path.join(profilesDir, 'dev'), { recursive: true });
+    fs.mkdirSync(path.join(profilesDir, 'assistant'), { recursive: true });
+    fs.mkdirSync(devDir, { recursive: true });
+    fs.mkdirSync(asstDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+
+    writeJson(path.join(regDir, 'transports.json'), {
+      schema_version: '1.0',
+      transports: {
+        'tg-main': {
+          provider: 'telegram',
+          mode: 'forum_topics',
+          scope: { chat_id: '-100777' },
+          enabled: true,
+        },
+      },
+    });
+    writeJson(path.join(regDir, 'roles.json'), {
+      schema_version: '1.0',
+      settings: { default_fallback_role: 'dev' },
+      roles: {
+        dev: {
+          label: 'Dev',
+          summary: 'Software engineering.',
+          mcp_profile: 'dev',
+          triggers: { workspace_markers: ['.git'] },
+        },
+        assistant: {
+          label: 'Assistant',
+          summary: 'Google Workspace.',
+          mcp_profile: 'assistant',
+          triggers: { workspace_markers: ['.assistant-workspace'] },
+        },
+      },
+    });
+    writeJson(path.join(regDir, 'projects.json'), {
+      schema_version: '1.0',
+      defaults: {
+        default_role: 'dev',
+        workspace_roots: [wsRoot],
+        registry_sync: { mode: 'manual', remote: 'origin', branch: 'main' },
+      },
+      projects: {
+        devrepo: {
+          name: 'DevRepo',
+          repo_slug: 'org/devrepo',
+          default_role: 'dev',
+          folder_hints: ['DevRepo'],
+          status: 'active',
+          channels: [
+            {
+              binding_id: 'tg-main:101',
+              transport: 'tg-main',
+              provider: 'telegram',
+              target: { thread_id: 101 },
+              roles: ['interactive'],
+              status: 'active',
+            },
+          ],
+        },
+        assistant: {
+          name: 'Personal Assistant',
+          repo_slug: null,
+          default_role: 'assistant',
+          folder_hints: ['personal-assistant'],
+          status: 'active',
+          channels: [
+            {
+              binding_id: 'tg-main:202',
+              transport: 'tg-main',
+              provider: 'telegram',
+              target: { thread_id: 202 },
+              roles: ['interactive'],
+              status: 'active',
+            },
+          ],
+        },
+      },
+    });
+    fs.writeFileSync(path.join(regDir, 'history.jsonl'), '', 'utf8');
+
+    writeJson(path.join(profilesDir, 'dev', 'mcp_config.json'), {
+      mcpServers: {
+        github: {
+          command: 'npx',
+          args: ['-y', '@mcp/github'],
+          env: { GITHUB_TOKEN: 'dev-only' },
+        },
+        disabled_srv: {
+          command: 'npx',
+          args: ['skip'],
+          disabled: true,
+        },
+      },
+    });
+    writeJson(path.join(profilesDir, 'assistant', 'mcp_config.json'), {
+      mcpServers: {
+        'google-workspace': {
+          command: 'node',
+          args: ['gws-mcp.js'],
+          env: { GOOGLE_ACCOUNT: 'personal@example.com' },
+        },
+        'remote-cal': {
+          url: 'https://mcp.example.com/cal',
+          headers: { 'X-Profile': 'assistant' },
+        },
+      },
+    });
+
+    const config = {
+      stateDir,
+      rootDir: root,
+      chatId: '-100777',
+      allowedUserIds: ['42'],
+      acp: { projectsRoot: wsRoot, defaultWorkspace: devDir, defaultMode: 'default', verbosity: 'compact' },
+      registry: { enabled: true, dir: regDir, machineLocalFile: path.join(root, 'machine.local.json'), syncMode: 'manual' },
+    };
+
+    const devRole = resolveSessionRole({ chatId: '-100777', messageThreadId: 101, cwd: devDir }, config);
+    assert.equal(devRole.roleId, 'dev');
+    assert.equal(devRole.profileName, 'dev');
+    const devMcp = loadRoleMcpServers(devRole.profileName, config);
+    assert.equal(devMcp.length, 1);
+    assert.equal(devMcp[0].name, 'github');
+    assert.deepEqual(devMcp[0].env, [{ name: 'GITHUB_TOKEN', value: 'dev-only' }]);
+
+    const asstRole = resolveSessionRole({ chatId: '-100777', messageThreadId: 202, cwd: asstDir }, config);
+    assert.equal(asstRole.roleId, 'assistant');
+    const asstMcp = loadRoleMcpServers(asstRole.profileName, config);
+    assert.equal(asstMcp.length, 2);
+    assert.equal(asstMcp[0].name, 'google-workspace');
+    assert.equal(asstMcp[1].type, 'http');
+    assert.equal(asstMcp[1].name, 'remote-cal');
+
+    assert.deepEqual(loadRoleMcpServers('../dev', config), []);
+    assert.deepEqual(loadRoleMcpServers('nonexistent', config), []);
+
+    const newSessionCalls = [];
+    const acpClient = new EventEmitter();
+    acpClient.isAlive = () => true;
+    acpClient.getDiagnostics = () => ({ alive: true, pid: 1, initialized: true, serverInfo: { version: '1.0' } });
+    acpClient.ensureReady = async () => ({});
+    acpClient.onPermissionRequest = () => {};
+    acpClient.newSession = async (params) => {
+      newSessionCalls.push(params);
+      return { sessionId: `sess-${newSessionCalls.length}`, configOptions: [] };
+    };
+    const tgClient = {
+      async sendMessage() {
+        return { message_id: 1 };
+      },
+      async sendMessageHtml() {
+        return { message_id: 1 };
+      },
+      async editMessageText() {
+        return { message_id: 1 };
+      },
+      async sendChatAction() {
+        return true;
+      },
+    };
+    const controller = createAcpTelegramController({
+      config,
+      tgClient,
+      acpClient,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+    });
+
+    await controller.processTelegramUpdate({
+      update_id: 10,
+      message: {
+        message_id: 10,
+        from: { id: 42 },
+        chat: { id: -100777, type: 'supergroup' },
+        message_thread_id: 101,
+        text: '/new',
+      },
+    });
+    await controller.processTelegramUpdate({
+      update_id: 11,
+      message: {
+        message_id: 11,
+        from: { id: 42 },
+        chat: { id: -100777, type: 'supergroup' },
+        message_thread_id: 202,
+        text: '/new',
+      },
+    });
+
+    assert.equal(newSessionCalls.length, 2);
+    assert.deepEqual(
+      newSessionCalls[0].mcpServers.map((s) => s.name),
+      ['github']
+    );
+    assert.deepEqual(
+      newSessionCalls[1].mcpServers.map((s) => s.name),
+      ['google-workspace', 'remote-cal']
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

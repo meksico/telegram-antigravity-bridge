@@ -166,7 +166,8 @@
     "(?:^|/)\\.git/config$",
     "(?:^|/)hooks\\.json$",
     "(?:^|/)\\.gemini/antigravity-cli/(?:settings\\.json|antigravity-oauth-token)$",
-    "(?:^|/)\\.gemini/config/config\\.json$"
+    "(?:^|/)\\.gemini/config/config\\.json$",
+    "(?:^|/)\\.gemini/config/profiles/"
   ],
   "neverGrantCommandBinaries": [
     "rm",
