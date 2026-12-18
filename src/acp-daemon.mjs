@@ -31,6 +31,7 @@ import {
   loadRoleMcpServers,
   resolveSessionRole,
   setProjectDefaultRole,
+  syncSessionRoleOverride,
 } from './registry.mjs';
 import { loadTopicsState } from './routing.mjs';
 import { makeTopicKey, removeDaemonPid, writeDaemonPid } from './runtime.mjs';
@@ -636,6 +637,9 @@ export function createAcpTelegramController({
     const mcpServers = roleInfo.profileName
       ? loadRoleMcpServers(roleInfo.profileName, config)
       : [];
+    const isRoleOverridden =
+      Boolean(roleInfo.roleId) &&
+      (roleInfo.source === 'override' || roleInfo.source === 'topic_override');
 
     if (!forceNew && existing?.sessionId && existing.cwd === cwd) {
       if (existing.editGrantSessionId && existing.editGrantSessionId === existing.sessionId) {
@@ -651,6 +655,12 @@ export function createAcpTelegramController({
       // Resume persisted session across daemon restarts
       resumingSessions.add(existing.sessionId);
       try {
+        if (isRoleOverridden) {
+          syncSessionRoleOverride(
+            { sessionId: existing.sessionId, roleId: roleInfo.roleId },
+            config
+          );
+        }
         const res = await acpClient.resumeSession({
           sessionId: existing.sessionId,
           cwd,
@@ -690,6 +700,11 @@ export function createAcpTelegramController({
       sessionEditGrants.delete(existing.sessionId);
       sessionZoneAGrants.delete(existing.sessionId);
     }
+    if (isRoleOverridden) {
+      syncSessionRoleOverride({ cwd, roleId: roleInfo.roleId }, config);
+    } else {
+      syncSessionRoleOverride({ cwd, clearCwd: true }, config);
+    }
     const created = await acpClient.newSession({
       cwd,
       ...(mcpServers.length > 0 ? { mcpServers } : {}),
@@ -697,6 +712,12 @@ export function createAcpTelegramController({
     const sessionId = String(created?.sessionId ?? '');
     if (!sessionId) {
       throw new Error('ACP session/new did not return a sessionId');
+    }
+    if (isRoleOverridden) {
+      syncSessionRoleOverride(
+        { sessionId, roleId: roleInfo.roleId, cwd, clearCwd: true },
+        config
+      );
     }
     liveSessions.add(sessionId);
     sessionToTopic.set(sessionId, topicKey);

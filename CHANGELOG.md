@@ -6,6 +6,14 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.12.1] — 2026-12-18
+
+### Fixed
+- **Unbound Topic `/role` Sync with Antigravity Role Gate Hooks (`REQ-ACP-019`):**
+  - Added fail-soft `syncSessionRoleOverride()` in `src/registry.mjs` managing `~/.gemini/config/.session_role_overrides.json` (`0o600`): writes a short-lived `by_cwd` hint immediately before `acpClient.newSession()` so `SessionStart` (`role_gate_router.py`) resolves the overridden role instead of falling back to `default_fallback_role`, then replaces it with a durable `by_session[sessionId]` entry once `sessionId` is returned (and refreshes it before `acpClient.resumeSession()`).
+  - Prevents split-brain sessions where TgSync mounts one role's MCP servers while Antigravity hooks load a different fallback role.
+  - Added regression test coverage in `test/registry.test.mjs`.
+
 ## [2.12.0] — 2026-12-18
 
 ### Added

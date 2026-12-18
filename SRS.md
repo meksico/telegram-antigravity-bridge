@@ -1,8 +1,8 @@
 # Software Requirements Specification (SRS) — TgSync
 
 - **Project:** TgSync (`meksico/TgSync`)
-- **Version:** `2.12.0`
-- **Status:** Active (`v2.12.0` ACP-First Telegram-Only Engine + Per-Role Isolated MCP Mounting & Telegram `/role` Switcher)
+- **Version:** `2.12.1`
+- **Status:** Active (`v2.12.1` ACP-First Telegram-Only Engine + Per-Role Isolated MCP Mounting & Telegram `/role` Hook Sync)
 - **Architecture:** ACP-First Native Client Daemon ([ARCHITECTURE.md](ARCHITECTURE.md))
 - **WBS & Delivery Ledger:** [WBS.md](WBS.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -75,6 +75,7 @@ Legacy lifecycle hooks (`src/hook.mjs`) are disabled by default to guarantee zer
 
 | Version | Date | Author | Summary |
 | :--- | :--- | :--- | :--- |
+| `2.12.1` | `2026-12-18` | `meksico` | Hardened `REQ-ACP-019`: added fail-soft `syncSessionRoleOverride()` in `src/registry.mjs` writing `~/.gemini/config/.session_role_overrides.json` (`0o600`, ephemeral `by_cwd` TTL during `session/new` + durable `by_session` for `session/resume`) so unbound-topic `/role` overrides stay 100% synchronized with Antigravity `role_gate_router.py` and `role_tool_guard.py`; added regression test in `test/registry.test.mjs`. |
 | `2.12.0` | `2026-12-18` | `meksico` | Added `REQ-ACP-019` (Telegram `/role` Command & Inline Switcher): added `listRegisteredRoles()` and `setProjectDefaultRole()` in `src/registry.mjs`, registered `/role` in `BOT_COMMANDS`/`/help`, implemented `/role [role_id]` + `ac:role:<role_id>` inline buttons in `src/acp-daemon.mjs` (persisting `default_role` in `projects.json` and restarting the ACP session with the target role's isolated MCP profile), added `Role:` status line to `/status`, and added unit tests in `test/registry.test.mjs`. |
 | `2.11.0` | `2026-12-18` | `meksico` | Added `REQ-ACP-018` (Per-Role Isolated MCP Profile Mounting): added `resolveSessionRole()` and `loadRoleMcpServers()` in `src/registry.mjs` reading `roles.json` + `projects[].default_role` and converting `~/.gemini/config/profiles/<profile>/mcp_config.json` to ACP `mcpServers[]`, wired role-scoped `mcpServers` into `ensureSession()` (`session/new` & `session/resume`) in `src/acp-daemon.mjs`, protected `~/.gemini/config/profiles/` in `config.default.json` `sensitiveFilePatterns`, and added unit test coverage in `test/registry.test.mjs`. |
 | `2.10.2` | `2026-12-17` | `meksico` | Added best-effort `probeVideoMetadata()` (`ffprobe`, rotation-aware) and explicit `width`/`height`/`duration` fields to `sendVideo()` in `src/telegram.mjs` (`REQ-ACP-014`) so vertical `9:16` videos preserve native aspect ratio in Telegram clients instead of collapsing into a `1:1` square player box. |
