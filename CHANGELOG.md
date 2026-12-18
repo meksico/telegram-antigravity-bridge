@@ -1,9 +1,10 @@
 # Changelog
 
-All notable changes to **TgSync** are documented in this file following [Semantic Versioning](https://semver.org/).
+All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Documentation rebranded from **TgSync** to **telegram-antigravity-bridge** (backward-compatible `tgsync` / `TGSYNC_*` runtime identifiers retained).
 - Future ACP enhancements and mobile workflow ergonomics.
 
 ## [2.15.0] — 2026-12-18

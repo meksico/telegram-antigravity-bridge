@@ -1,6 +1,7 @@
-# TgSync (`v2.15.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# telegram-antigravity-bridge (`v2.15.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
-> **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
+> **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)  
+> **Naming Note:** Formerly known as **TgSync**. Runtime identifiers (`bin/tgsync.mjs`, `tgsync.service`, `TGSYNC_*` env vars, `[tgsync:send-file ...]`, and `/tmp/tgsync-media-*`) keep the `tgsync` prefix for backward compatibility.
 
 Run your **full Google Antigravity (`agy`) engineering workflow exclusively inside Telegram** — no laptop, no SSH, and zero split-brain between terminal and Telegram.
 
@@ -8,11 +9,11 @@ Built on **Google Antigravity's native Agent Client Protocol (`agy acp`)** with 
 
 ## Why `v2.0.0` (ACP-First)?
 
-- **100% Telegram-Only Permissions (Zero Split-Brain) + 3-Zone Autonomy:** TgSync acts as the native ACP host client. Permissions route to Telegram with inline buttons (`✅ Allow`, `🔓 Allow All Edits (This Session)`, `⚡ Allow Zone A Commands (This Session)`, `❌ Deny`) + reply-to-card instructions — with **no 300s hook timeout** and zero prompts leaking to an unreachable terminal. Enable **`/autonomy three-zone`** (or `TGSYNC_ACP_AUTONOMY_POLICY=three-zone`) to silently auto-approve Zone A/B dev commands, in-workspace edits, and non-sensitive reads while strictly prompting for **Zone C** guardrails (`sudo`, `rm -rf`, `git push --force`, direct push to `main`/`master`, `gh repo delete`, deletions, outside-workspace writes, `.env`/keys/`settings.json`/`hooks.json`, and TgSync secrets).
+- **100% Telegram-Only Permissions (Zero Split-Brain) + 3-Zone Autonomy:** `telegram-antigravity-bridge` acts as the native ACP host client. Permissions route to Telegram with inline buttons (`✅ Allow`, `🔓 Allow All Edits (This Session)`, `⚡ Allow Zone A Commands (This Session)`, `❌ Deny`) + reply-to-card instructions — with **no 300s hook timeout** and zero prompts leaking to an unreachable terminal. Enable **`/autonomy three-zone`** (or `TGSYNC_ACP_AUTONOMY_POLICY=three-zone`) to silently auto-approve Zone A/B dev commands, in-workspace edits, and non-sensitive reads while strictly prompting for **Zone C** guardrails (`sudo`, `rm -rf`, `git push --force`, direct push to `main`/`master`, `gh repo delete`, deletions, outside-workspace writes, `.env`/keys/`settings.json`/`hooks.json`, and bridge secrets).
 - **Interactive Next-Action Options (`ask_question`):** Multiple-choice questions and next-action options render as clickable Telegram inline keyboards (single-select instant submit, multi-select checkboxes + Submit, multi-question stepping, and free-text replies) feeding directly back into the **same active session**.
 - **True Multi-Turn Session Continuity:** Every chat or Forum Topic stays bound to a persistent ACP `sessionId` (`.state/acp_sessions.json`) that survives daemon restarts via `session/resume`.
 - **Signal Over Noise:** Full Markdown-to-Telegram HTML replies with balanced code-fence chunking, paired with a single updating **`⏳ Working…`** compact status line (automatically cleaned up when the reply arrives) — switchable anytime via `/verbose` (`compact` / `quiet` / `verbose`).
-- **Full Zero-SSH Session Control & Two-Way Media/Document Delivery:** Switch workspaces (`/project`), resume past sessions (`/sessions`), switch models/modes/effort (`/model`, `/mode`, `/effort`), abort turns (`/cancel`), send **photos**, **voice notes / audio files** (zero-dependency native ACP audio with verbatim transcript echo or optional local Whisper/STT CLI via `/voice`), **video files / round video notes (`video_note`) / video documents**, and **PDFs, uncompressed image documents, source code, logs, CSV/JSON/YAML/Markdown & other documents** (ephemerally staged privately in `/tmp/tgsync-media-*` up to Telegram's 20 MB cap with fail-closed executable blocking, exact-path `read_file` auto-approval, and automatic post-turn cleanup). **Outbound delivery (`v2.7.0`):** Antigravity can send generated documents, screenshots/images, audio, and videos (up to 50 MiB) directly back to your Telegram chat/topic via `[tgsync:send-file /abs/path caption="..."]` directives or `npm run send-file -- <path>`, strictly guarded against `.env`, private keys, credentials, TgSync `.state/`, symlinks, and outside-workspace exfiltration. Install as a reboot-safe `systemd --user` service (`npm run install-service`).
+- **Full Zero-SSH Session Control & Two-Way Media/Document Delivery:** Switch workspaces (`/project`), resume past sessions (`/sessions`), switch models/modes/effort (`/model`, `/mode`, `/effort`), abort turns (`/cancel`), send **photos**, **voice notes / audio files** (zero-dependency native ACP audio with verbatim transcript echo or optional local Whisper/STT CLI via `/voice`), **video files / round video notes (`video_note`) / video documents**, and **PDFs, uncompressed image documents, source code, logs, CSV/JSON/YAML/Markdown & other documents** (ephemerally staged privately in `/tmp/tgsync-media-*` up to Telegram's 20 MB cap with fail-closed executable blocking, exact-path `read_file` auto-approval, and automatic post-turn cleanup). **Outbound delivery (`v2.7.0`):** Antigravity can send generated documents, screenshots/images, audio, and videos (up to 50 MiB) directly back to your Telegram chat/topic via `[tgsync:send-file /abs/path caption="..."]` directives or `npm run send-file -- <path>`, strictly guarded against `.env`, private keys, credentials, bridge `.state/`, symlinks, and outside-workspace exfiltration. Install as a reboot-safe `systemd --user` service (`npm run install-service`).
 
 ---
 
@@ -82,8 +83,8 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_ACP_MODE` | `default` | Starting permission mode (`default`, `accept-edits`, `auto`, `plan`) |
 | `TGSYNC_ACP_AUTONOMY_POLICY` | `prompt` | Permission policy (`prompt` asks on commands; `three-zone` auto-approves Zone A/B commands, in-workspace edits & safe reads while prompting on Zone C) |
 | `TGSYNC_ACP_VERBOSITY` | `compact` | Tool display (`compact`, `quiet`, `verbose`) |
-| `TGSYNC_PROJECTS_ROOT` | parent of TgSync | Directory scanned by `/project` |
-| `TGSYNC_DEFAULT_WORKSPACE` | TgSync dir | Initial workspace for unbound chats |
+| `TGSYNC_PROJECTS_ROOT` | parent of repo | Directory scanned by `/project` |
+| `TGSYNC_DEFAULT_WORKSPACE` | repo root | Initial workspace for unbound chats |
 | `TGSYNC_ACP_MODEL` | server default | Optional default model ID |
 | `TGSYNC_ACP_THOUGHT_LEVEL` | server default | Optional default thinking effort (`low`, `medium`, `high`, `xhigh`) |
 | `TGSYNC_AGY_BIN` | `agy` | Path to `agy` CLI executable |
@@ -126,7 +127,7 @@ Standard cloud `https://api.telegram.org` enforces hard **20 MiB download** and 
    ```bash
    npm run local-api -- logout --confirm
    ```
-4. Add to `.env` and restart TgSync:
+4. Add to `.env` and restart `telegram-antigravity-bridge`:
    ```env
    TELEGRAM_API_BASE=http://127.0.0.1:8081
    TELEGRAM_API_LOCAL_MODE=true
@@ -134,7 +135,7 @@ Standard cloud `https://api.telegram.org` enforces hard **20 MiB download** and 
    TELEGRAM_API_CACHE_PRUNE_ENABLED=true
    TELEGRAM_API_CACHE_MAX_AGE_HOURS=24
    ```
-5. Manage lifecycle & cache anytime via TgSync CLI:
+5. Manage lifecycle & cache anytime via the CLI:
    ```bash
    npm run local-api -- status           # Endpoint, --local mode, cache usage & bot connectivity
    npm run local-api -- logs --tail 50   # Tail container logs
