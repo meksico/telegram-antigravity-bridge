@@ -27,8 +27,10 @@ import {
   bindTelegramTopicInRegistry,
   findTelegramTopicInRegistry,
   formatRegistrySummary,
+  listRegisteredRoles,
   loadRoleMcpServers,
   resolveSessionRole,
+  setProjectDefaultRole,
 } from './registry.mjs';
 import { loadTopicsState } from './routing.mjs';
 import { makeTopicKey, removeDaemonPid, writeDaemonPid } from './runtime.mjs';
@@ -98,6 +100,7 @@ const BOT_COMMANDS = [
   { command: 'status', description: 'Show ACP engine, workspace, model, mode & quotas' },
   { command: 'limits', description: 'Show live Antigravity model quotas & reset timers' },
   { command: 'project', description: 'Switch project workspace directory' },
+  { command: 'role', description: 'Switch active role & isolated MCP profile' },
   { command: 'sessions', description: 'List & resume recent Antigravity sessions' },
   { command: 'new', description: 'Start a fresh session in the current workspace' },
   { command: 'cancel', description: 'Cancel the currently running turn' },
@@ -558,13 +561,78 @@ export function createAcpTelegramController({
     updateConfigMetadata(topicKey, chatId, messageThreadId, currentOptions);
   }
 
-  async function ensureSession(chatId, messageThreadId, { forceNew = false, overrideCwd = '' } = {}) {
+  function resolveEffectiveRole(chatId, messageThreadId, cwd, binding, overrideRole = '') {
+    const cleanOverride = typeof overrideRole === 'string' ? overrideRole.trim() : '';
+    const roles = listRegisteredRoles(config);
+    const findRole = (id) => roles.find((r) => r.roleId === id);
+
+    if (cleanOverride) {
+      const hit = findRole(cleanOverride);
+      return {
+        roleId: cleanOverride,
+        profileName: hit?.mcpProfile || cleanOverride,
+        source: 'override',
+      };
+    }
+
+    const fromRegistry = resolveSessionRole({ chatId, messageThreadId, cwd }, config);
+    if (binding?.roleOverride && fromRegistry.source === 'fallback') {
+      const hit = findRole(binding.roleOverride);
+      return {
+        roleId: binding.roleOverride,
+        profileName: hit?.mcpProfile || binding.roleOverride,
+        source: 'topic_override',
+      };
+    }
+    return fromRegistry;
+  }
+
+  async function applyRoleSwitch(chatId, messageThreadId, targetRoleId) {
+    const roles = listRegisteredRoles(config);
+    const roleMeta = roles.find((r) => r.roleId === targetRoleId);
+    if (!roleMeta) {
+      return { ok: false, reason: 'unknown_role', roles };
+    }
+    const existing = getTopicBinding(chatId, messageThreadId, stateDir);
+    const cwd = existing?.cwd || resolveInitialCwd(chatId, messageThreadId);
+    const regRes = setProjectDefaultRole(
+      { chatId, messageThreadId, cwd, roleId: roleMeta.roleId },
+      config
+    );
+    const info = await ensureSession(chatId, messageThreadId, {
+      forceNew: true,
+      overrideCwd: cwd,
+      overrideRole: roleMeta.roleId,
+      persistRoleOverride: !regRes.persistedToRegistry,
+    });
+    const mcpServers = loadRoleMcpServers(roleMeta.mcpProfile, config);
+    return {
+      ok: true,
+      role: roleMeta,
+      info,
+      regRes,
+      mcpServers,
+    };
+  }
+
+  async function ensureSession(
+    chatId,
+    messageThreadId,
+    { forceNew = false, overrideCwd = '', overrideRole = '', persistRoleOverride = false } = {}
+  ) {
     await acpClient.ensureReady();
     const topicKey = makeTopicKey(chatId, messageThreadId);
     const existing = getTopicBinding(chatId, messageThreadId, stateDir);
     const cwd = overrideCwd || resolveInitialCwd(chatId, messageThreadId);
     const projectName = path.basename(cwd) || cwd;
-    const roleInfo = resolveSessionRole({ chatId, messageThreadId, cwd }, config);
+    const effectiveBinding = overrideCwd && existing?.cwd !== overrideCwd ? null : existing;
+    const roleInfo = resolveEffectiveRole(
+      chatId,
+      messageThreadId,
+      cwd,
+      effectiveBinding,
+      overrideRole
+    );
     const mcpServers = roleInfo.profileName
       ? loadRoleMcpServers(roleInfo.profileName, config)
       : [];
@@ -641,6 +709,11 @@ export function createAcpTelegramController({
         cwd,
         projectName,
         ...(roleInfo.roleId ? { roleId: roleInfo.roleId } : {}),
+        ...(overrideRole
+          ? { roleOverride: persistRoleOverride ? overrideRole : '' }
+          : overrideCwd && existing?.cwd !== overrideCwd
+            ? { roleOverride: '' }
+            : {}),
         editGrantSessionId: '',
         zoneAGrantSessionId: '',
         title: '',
@@ -1453,6 +1526,7 @@ export function createAcpTelegramController({
           '• /status — live diagnostics, workspace, model, mode, context &amp; quotas',
           '• /limits — live Gemini &amp; Claude/GPT quotas &amp; reset timers (zero tokens)',
           '• /project [name|path] — list or switch workspace directory',
+          '• /role [role_id] — view or switch active role &amp; isolated MCP profile',
           '• /sessions — list &amp; resume recent Antigravity sessions',
           '• /new — start a fresh session in the current workspace',
           '• /cancel — abort the running turn &amp; pending prompts',
@@ -1532,6 +1606,13 @@ export function createAcpTelegramController({
         const regTopicTag = regHit?.active
           ? ` · topic=<code>${escapeHtml(regHit.bindingId)}</code>`
           : '';
+        const statusRole = resolveEffectiveRole(chatId, messageThreadId, cwd, binding);
+        const statusMcpServers = statusRole.profileName
+          ? loadRoleMcpServers(statusRole.profileName, config)
+          : [];
+        const roleSummaryLine = statusRole.roleId
+          ? `<code>${escapeHtml(statusRole.roleId)}</code> (<code>${escapeHtml(statusRole.source)}</code> · <code>${statusMcpServers.length} MCP</code>)`
+          : '<code>none</code>';
         const lines = [
           `📊 <b>TgSync Status</b> <code>v${escapeHtml(APP_VERSION)}</code>`,
           '',
@@ -1540,6 +1621,7 @@ export function createAcpTelegramController({
           `<b>Registry:</b> <code>${escapeHtml(regSummary)}</code>${regTopicTag}`,
           `<b>Runtime:</b> <code>Node ${escapeHtml(process.version)}</code> · <code>${escapeHtml(process.platform)}</code>`,
           `<b>Workspace:</b> <code>${escapeHtml(projectName)}</code> (<code>${escapeHtml(cwd)}</code>)`,
+          `<b>Role:</b> ${roleSummaryLine}`,
           `<b>Session:</b> <code>#${escapeHtml(shortId(binding?.sessionId))}</code>${binding?.title ? ` — ${escapeHtml(binding.title)}` : ''}`,
           `<b>State:</b> ${turn ? `⏳ Running (${Math.floor((Date.now() - turn.startedAt) / 1000)}s)` : '🟢 Idle'}${topicPerms.length > 0 ? ` · 🛡 ${topicPerms.length} pending approval` : ''}`,
           `<b>Model:</b> <code>${escapeHtml(binding?.model || config.acp?.defaultModel || 'server default')}</code> · <b>Effort:</b> <code>${escapeHtml(binding?.thoughtLevel || 'default')}</code>`,
@@ -1875,6 +1957,80 @@ export function createAcpTelegramController({
           });
         }
         return { handled: true, command: cmd.command };
+      }
+
+      case 'role': {
+        const roles = listRegisteredRoles(config);
+        if (roles.length === 0) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '⚠️ <b>No roles registered</b> in <code>~/.gemini/config/registry/roles.json</code>.',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'role' };
+        }
+
+        const arg = cmd.args.trim().toLowerCase();
+        if (arg) {
+          const match = roles.find(
+            (r) => r.roleId.toLowerCase() === arg || r.label.toLowerCase() === arg
+          );
+          if (!match) {
+            const validIds = roles.map((r) => `<code>${escapeHtml(r.roleId)}</code>`).join(', ');
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `❌ <b>Unknown role:</b> <code>${escapeHtml(arg)}</code>\nAvailable roles: ${validIds}`,
+              disableNotification: true,
+            });
+            return { handled: true, command: 'role' };
+          }
+          const switched = await applyRoleSwitch(chatId, messageThreadId, match.roleId);
+          const mcpLabel =
+            switched.mcpServers.length > 0
+              ? switched.mcpServers.map((s) => s.name).join(', ')
+              : 'none (0)';
+          const persistNote = switched.regRes.persistedToRegistry
+            ? `\n<b>Registry:</b> saved <code>default_role=${escapeHtml(match.roleId)}</code> for <code>${escapeHtml(switched.regRes.projectId)}</code>`
+            : '\n<b>Scope:</b> saved as topic-level override';
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html:
+              `🎭 <b>Active Role</b> → <code>${escapeHtml(match.roleId)}</code> (${escapeHtml(match.label)})\n` +
+              `<b>Session:</b> <code>#${escapeHtml(shortId(switched.info.sessionId))}</code> (fresh)\n` +
+              `<b>MCP Profile:</b> <code>${escapeHtml(match.mcpProfile)}</code> · <code>${escapeHtml(mcpLabel)}</code>${persistNote}`,
+            disableNotification: true,
+          });
+          return { handled: true, command: 'role' };
+        }
+
+        const binding = getTopicBinding(chatId, messageThreadId, stateDir);
+        const cwd = binding?.cwd || resolveInitialCwd(chatId, messageThreadId);
+        const current = resolveEffectiveRole(chatId, messageThreadId, cwd, binding);
+        const currentMcp = current.profileName ? loadRoleMcpServers(current.profileName, config) : [];
+        const rows = roles.map((r) => [
+          {
+            text: `${r.roleId === current.roleId ? '✅ ' : '🎭 '}${r.label} (${r.roleId})`,
+            callback_data: `ac:role:${r.roleId}`,
+          },
+        ]);
+        const catalogLines = roles.map(
+          (r) => `• <code>${escapeHtml(r.roleId)}</code> — ${escapeHtml(r.summary || r.label)}`
+        );
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html:
+            `🎭 <b>Role Gate &amp; MCP Profile</b>\n` +
+            `<b>Current:</b> <code>${escapeHtml(current.roleId || 'none')}</code> (<code>${escapeHtml(current.source)}</code> · <code>${currentMcp.length} MCP</code>)\n\n` +
+            `${catalogLines.join('\n')}\n\n` +
+            `<i>Pick a role to update this topic's default role and start a fresh isolated session:</i>`,
+          replyMarkup: { inline_keyboard: rows },
+          disableNotification: true,
+        });
+        return { handled: true, command: 'role' };
       }
 
       case 'autonomy': {
@@ -2237,6 +2393,51 @@ export function createAcpTelegramController({
           }
         }
         return { handled: true, kind: 'autonomy' };
+      }
+
+      if (subkind === 'role') {
+        const targetRoleId = parts[2] || '';
+        const roles = listRegisteredRoles(config);
+        const match = roles.find((r) => r.roleId === targetRoleId);
+        if (!match) {
+          await tgClient.answerCallbackQuery({
+            callbackQueryId: cq.id,
+            text: '⚠️ Unknown role — run /role again',
+          }).catch(() => {});
+          return { handled: true, kind: 'role', reason: 'unknown' };
+        }
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: `Switching role to ${match.roleId}…`,
+        }).catch(() => {});
+        try {
+          const switched = await applyRoleSwitch(chatId, messageThreadId, match.roleId);
+          const mcpLabel =
+            switched.mcpServers.length > 0
+              ? switched.mcpServers.map((s) => s.name).join(', ')
+              : 'none (0)';
+          const persistNote = switched.regRes.persistedToRegistry
+            ? `\n<b>Registry:</b> saved <code>default_role=${escapeHtml(match.roleId)}</code> for <code>${escapeHtml(switched.regRes.projectId)}</code>`
+            : '\n<b>Scope:</b> saved as topic-level override';
+          if (messageId) {
+            await tgClient.editMessageText({
+              chatId,
+              messageId,
+              html:
+                `🎭 <b>Active Role:</b> <code>${escapeHtml(match.roleId)}</code> (${escapeHtml(match.label)})\n` +
+                `<b>Session:</b> <code>#${escapeHtml(shortId(switched.info.sessionId))}</code> (fresh)\n` +
+                `<b>MCP Profile:</b> <code>${escapeHtml(match.mcpProfile)}</code> · <code>${escapeHtml(mcpLabel)}</code>${persistNote}`,
+              replyMarkup: { inline_keyboard: [] },
+            }).catch(() => {});
+          }
+        } catch (err) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `❌ <b>Failed switching role:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+          }).catch(() => {});
+        }
+        return { handled: true, kind: 'role', value: match.roleId };
       }
 
       if (subkind === 'verb') {
