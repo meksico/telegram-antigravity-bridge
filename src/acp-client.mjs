@@ -295,6 +295,15 @@ export class AcpClient extends EventEmitter {
     );
   }
 
+  async forkSession({ sessionId, cwd, mcpServers = [] } = {}) {
+    await this.ensureReady();
+    return this.request(
+      'session/fork',
+      { sessionId, cwd, mcpServers },
+      30_000
+    );
+  }
+
   async listSessions() {
     await this.ensureReady();
     return this.request('session/list', {}, 20_000);

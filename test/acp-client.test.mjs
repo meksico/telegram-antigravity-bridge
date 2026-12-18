@@ -131,3 +131,49 @@ test('AcpClient rejects pending requests with stderr context when subprocess cra
 
   await assert.rejects(promptPromise, /exited unexpectedly.*fatal: auth expired/);
 });
+
+test('REQ-ACP-021: AcpClient.forkSession sends session/fork JSON-RPC payload and returns forked session', async () => {
+  const fakeProc = createFakeProc();
+  const client = new AcpClient({
+    spawnImpl: () => {
+      setTimeout(() => {
+        fakeProc.sendFromServer({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.6.0' },
+            agentCapabilities: { sessionCapabilities: { fork: {} } },
+          },
+        });
+      }, 5);
+      return fakeProc;
+    },
+  });
+
+  await client.ensureReady();
+  const forkPromise = client.forkSession({
+    sessionId: 'sess-parent-1',
+    cwd: '/tmp/repo',
+    mcpServers: [{ name: 'gws', command: 'node', args: ['server.mjs'] }],
+  });
+  await new Promise((r) => setImmediate(r));
+
+  const forkReq = fakeProc.written.find((m) => m.method === 'session/fork');
+  assert.ok(forkReq, 'Expected session/fork JSON-RPC request');
+  assert.deepEqual(forkReq.params, {
+    sessionId: 'sess-parent-1',
+    cwd: '/tmp/repo',
+    mcpServers: [{ name: 'gws', command: 'node', args: ['server.mjs'] }],
+  });
+
+  fakeProc.sendFromServer({
+    jsonrpc: '2.0',
+    id: forkReq.id,
+    result: { sessionId: 'sess-forked-1', configOptions: [] },
+  });
+
+  const res = await forkPromise;
+  assert.equal(res.sessionId, 'sess-forked-1');
+  await client.close();
+});
