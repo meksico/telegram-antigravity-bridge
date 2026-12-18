@@ -1967,7 +1967,12 @@ export function createAcpTelegramController({
           return { handled: true, command: 'fork', reason: 'unsupported' };
         }
 
-        const { mode: forkMode, note: forkNote } = parseForkCommandArgs(cmd.args);
+        const {
+          mode: forkMode,
+          note: forkNote,
+          anchorUrl: explicitAnchorUrl,
+          anchorMessageId: explicitUrlMessageId,
+        } = parseForkCommandArgs(cmd.args);
         const cwd = parentBinding.cwd || resolveInitialCwd(chatId, messageThreadId);
         const projectName = parentBinding.projectName || path.basename(cwd) || cwd;
 
@@ -1995,16 +2000,19 @@ export function createAcpTelegramController({
         });
 
         const chatUsername = String(msg?.chat?.username ?? '').trim();
-        const { messageId: anchorMessageId, isExplicitReply } = resolveForkAnchorMessageId(
-          msg,
-          messageThreadId
-        );
-        const parentDeepLink = buildTelegramMessageDeepLink({
-          chatId,
-          chatUsername,
-          messageThreadId,
-          messageId: anchorMessageId,
-        });
+        const resolvedAnchor = resolveForkAnchorMessageId(msg, messageThreadId);
+        const anchorMessageId = explicitAnchorUrl
+          ? explicitUrlMessageId ?? resolvedAnchor.messageId
+          : resolvedAnchor.messageId;
+        const isExplicitReply = Boolean(explicitAnchorUrl) || resolvedAnchor.isExplicitReply;
+        const parentDeepLink =
+          explicitAnchorUrl ||
+          buildTelegramMessageDeepLink({
+            chatId,
+            chatUsername,
+            messageThreadId,
+            messageId: anchorMessageId,
+          });
 
         let forkedSessionId = '';
         let forkedResult = null;

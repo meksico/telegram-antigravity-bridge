@@ -90,30 +90,67 @@ export function buildForkTopicName({
   return `${coreTitle}${sep}${cleanNote.slice(0, remaining - 1).trimEnd()}…`;
 }
 
+const TELEGRAM_LINK_RE =
+  /(?:https?:\/\/)?(?:t\.me|telegram\.me)\/(?:c\/\d+(?:\/\d+){1,2}|[a-zA-Z0-9_]{3,64}\/\d+(?:\/\d+)?)(?:\?[^\s<>]+)?/i;
+
+/**
+ * Extracts a Telegram message deep-link URL (if present) from raw `/fork` args,
+ * returning the normalized `https://` URL, trailing numeric `messageId` (if any),
+ * and the remaining text with the URL cleanly removed.
+ */
+export function extractTelegramLinkFromText(rawText = '') {
+  const input = String(rawText ?? '');
+  const match = TELEGRAM_LINK_RE.exec(input);
+  if (!match) {
+    return { url: '', messageId: null, remainder: input.replace(/\s+/g, ' ').trim() };
+  }
+
+  const rawMatch = match[0];
+  const cleaned = rawMatch.replace(/[),.;:!?]+$/, '');
+  const normalizedUrl = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+
+  const withoutQuery = normalizedUrl.split('?')[0].replace(/\/+$/, '');
+  const segments = withoutQuery.split('/');
+  const lastSeg = segments[segments.length - 1] ?? '';
+  const messageId = /^\d+$/.test(lastSeg) ? Number(lastSeg) : null;
+
+  const afterRaw = input.slice(match.index + rawMatch.length).replace(/^[),.;:!?]+(?=\s|$)/, '');
+  const remainder = `${input.slice(0, match.index)} ${afterRaw}`
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return { url: normalizedUrl, messageId, remainder };
+}
+
 /**
  * Parses arguments passed to `/fork` or `/branch`:
- * - `/fork` -> `{ mode: 'auto', note: '' }`
- * - `/fork here` or `/fork --here` -> `{ mode: 'inplace', note: '' }`
- * - `/fork here redis` -> `{ mode: 'inplace', note: 'redis' }`
- * - `/fork redis refactor` -> `{ mode: 'auto', note: 'redis refactor' }`
+ * - `/fork` -> `{ mode: 'auto', note: '', anchorUrl: '', anchorMessageId: null }`
+ * - `/fork here` or `/fork --here` -> `{ mode: 'inplace', note: '', ... }`
+ * - `/fork https://t.me/c/123/2580/2666` -> `{ mode: 'auto', note: '', anchorUrl: '...', anchorMessageId: 2666 }`
+ * - `/fork https://t.me/c/123/2580/2666 redis` -> `{ mode: 'auto', note: 'redis', anchorUrl: '...', anchorMessageId: 2666 }`
  */
 export function parseForkCommandArgs(rawArgs = '') {
   const trimmed = String(rawArgs ?? '').trim();
   if (!trimmed) {
-    return { mode: 'auto', note: '' };
+    return { mode: 'auto', note: '', anchorUrl: '', anchorMessageId: null };
   }
 
+  let mode = 'auto';
+  let rest = trimmed;
   const hereMatch = /^(?:(?:--?)?here|in-?place)(?:\s+([\s\S]*))?$/i.exec(trimmed);
   if (hereMatch) {
-    return {
-      mode: 'inplace',
-      note: String(hereMatch[1] ?? '').replace(/\s+/g, ' ').trim(),
-    };
+    mode = 'inplace';
+    rest = String(hereMatch[1] ?? '').trim();
   }
 
+  const { url: anchorUrl, messageId: anchorMessageId, remainder } =
+    extractTelegramLinkFromText(rest);
+
   return {
-    mode: 'auto',
-    note: trimmed.replace(/\s+/g, ' ').trim(),
+    mode,
+    note: remainder,
+    anchorUrl,
+    anchorMessageId,
   };
 }
 
