@@ -21,6 +21,28 @@ import {
 } from './commands.mjs';
 import { APP_VERSION, ensureStateDirs } from './config.mjs';
 import {
+  DEFAULT_FILES_LARGE_CONFIRM_BYTES,
+  DEFAULT_FILES_MAX_STATE_ENTRIES,
+  DEFAULT_FILES_PAGE_SIZE,
+  DEFAULT_FILES_UPLOAD_TTL_SECONDS,
+  buildDirectoryView,
+  buildExpiredNavigatorView,
+  buildLargeFileConfirmView,
+  buildRootsHomeView,
+  buildUploadCollisionView,
+  computeUniqueFileName,
+  createFileNavigatorStore,
+  extractTelegramUploadAttachment,
+  formatDisplayBreadcrumb,
+  moveStagedFileToDest,
+  readDirectoryPage,
+  resolveConfiguredFileRoots,
+  resolveNavigatorShortcut,
+  resolveParentNavigation,
+  validateNavFileForDownload,
+  validateUploadTarget,
+} from './file-navigator.mjs';
+import {
   buildForkTopicName,
   buildTelegramMessageDeepLink,
   extractLiveTopicNameFromMessage,
@@ -118,6 +140,7 @@ const BOT_COMMANDS = [
   { command: 'status', description: 'Show ACP engine, workspace, model, mode & quotas' },
   { command: 'limits', description: 'Show live Antigravity model quotas & reset timers' },
   { command: 'project', description: 'Switch project workspace directory' },
+  { command: 'files', description: 'Browse, download & upload VPS files (zero LLM)' },
   { command: 'role', description: 'Switch active role & isolated MCP profile' },
   { command: 'sessions', description: 'List & resume recent Antigravity sessions' },
   { command: 'new', description: 'Start a fresh session in the current workspace' },
@@ -328,6 +351,11 @@ export function createAcpTelegramController({
   const topicActiveQuestion = new Map(); // topicKey -> questionId
   const seenAskIdsBySession = new Map(); // sessionId -> Set<toolCallId> already handled/resolved
   const menuCache = new Map(); // menuId -> { createdAt, chatId, messageThreadId, items }
+  const fileNavStore = createFileNavigatorStore({
+    stateDir,
+    maxEntries: config.files?.maxStateEntries ?? DEFAULT_FILES_MAX_STATE_ENTRIES,
+  });
+  const activeFileDownloads = new Set(); // debounce double-taps per nav/path during uploads
 
   // REQ-ACP-020: Dynamic ACP slash command & skill registry (zero hardcoded skill names)
   const cachedAcpCommands = loadCachedAcpCommands(stateDir);
@@ -629,6 +657,1095 @@ export function createAcpTelegramController({
 
   function getVerbosity(topicKey, binding) {
     return binding?.verbosity || config.acp?.verbosity || 'compact';
+  }
+
+  function getFilesConfig() {
+    return {
+      enabled: true,
+      allowedRoots: [],
+      pageSize: DEFAULT_FILES_PAGE_SIZE,
+      largeFileConfirmBytes: DEFAULT_FILES_LARGE_CONFIRM_BYTES,
+      uploadArmedTtlSeconds: DEFAULT_FILES_UPLOAD_TTL_SECONDS,
+      maxDownloadBytes: DEFAULT_OUTBOUND_MAX_BYTES,
+      maxUploadBytes: DEFAULT_DOCUMENT_MAX_BYTES,
+      maxStateEntries: DEFAULT_FILES_MAX_STATE_ENTRIES,
+      ...(config.files ?? {}),
+    };
+  }
+
+  function formatFilesStatusSummary() {
+    const filesCfg = getFilesConfig();
+    if (!filesCfg.enabled) return 'disabled';
+    const { roots, source } = resolveConfiguredFileRoots(config);
+    if (roots.length === 0) return 'unconfigured (set files.allowedRoots)';
+    const srcTag = source === 'projectsRoot' ? ' (projectsRoot)' : '';
+    return (
+      `enabled · ${roots.length} root${roots.length === 1 ? '' : 's'}${srcTag} · ` +
+      `dl ${formatBytesCompact(filesCfg.maxDownloadBytes)} / ul ${formatBytesCompact(filesCfg.maxUploadBytes)}`
+    );
+  }
+
+  async function renderNavDirectoryMessage({
+    nav,
+    dirPath,
+    roots,
+    page = 0,
+    showHidden = nav.showHidden,
+    sortBy = nav.sortBy,
+    editMessageId = null,
+    chatId = nav.chatId,
+    messageThreadId = nav.messageThreadId,
+  }) {
+    const filesCfg = getFilesConfig();
+    const listing = readDirectoryPage(dirPath, roots, config, {
+      showHidden,
+      sortBy,
+      page,
+      pageSize: filesCfg.pageSize,
+    });
+    if (!listing.ok) {
+      return { ok: false, reason: listing.reason, message: listing.message };
+    }
+
+    const topicKey = makeTopicKey(chatId, messageThreadId);
+    let armedUpload = fileNavStore.getArmedUpload(topicKey);
+    if (armedUpload && armedUpload.navId === nav.navId && armedUpload.targetDir !== listing.dirPath) {
+      // Keep armed dropzone synchronized with the currently browsed folder
+      armedUpload = fileNavStore.armUpload(topicKey, {
+        navId: nav.navId,
+        targetDir: listing.dirPath,
+        chatId,
+        messageThreadId,
+        messageId: editMessageId ?? nav.messageId,
+        ttlMs: Math.max(30_000, armedUpload.expiresAt - Date.now()),
+      });
+    }
+
+    const view = buildDirectoryView({
+      navId: nav.navId,
+      listing,
+      roots,
+      showHidden,
+      sortBy,
+      armedUpload: armedUpload && armedUpload.navId === nav.navId ? armedUpload : null,
+    });
+
+    const patch = {
+      view: 'dir',
+      currentDir: listing.dirPath,
+      page: listing.page,
+      showHidden,
+      sortBy,
+      pageEntries: view.pageEntries.map((e) => ({
+        name: e.name,
+        kind: e.kind,
+        locked: e.locked,
+        lockReason: e.lockReason,
+        size: e.size,
+      })),
+      pendingConfirmPath: '',
+    };
+
+    if (editMessageId != null) {
+      await tgClient.editMessageText({
+        chatId,
+        messageId: editMessageId,
+        html: view.html,
+        replyMarkup: view.replyMarkup,
+      }).catch(() => {});
+      const updated = fileNavStore.updateNav(nav.navId, { ...patch, messageId: editMessageId });
+      return { ok: true, nav: updated, listing };
+    }
+
+    const sent = await tgClient.sendMessage({
+      chatId,
+      messageThreadId,
+      html: view.html,
+      replyMarkup: view.replyMarkup,
+      disableNotification: true,
+    });
+    const updated = fileNavStore.updateNav(nav.navId, {
+      ...patch,
+      messageId: sent?.message_id ?? null,
+    });
+    return { ok: true, nav: updated, listing, messageId: sent?.message_id ?? null };
+  }
+
+  async function refreshLinkedNavigatorMessage(navId) {
+    if (!navId) return;
+    const nav = fileNavStore.getNav(navId);
+    if (!nav || nav.view !== 'dir' || !nav.currentDir || nav.messageId == null) return;
+    const { roots } = resolveConfiguredFileRoots(config);
+    if (roots.length === 0) return;
+    await renderNavDirectoryMessage({
+      nav,
+      dirPath: nav.currentDir,
+      roots,
+      page: nav.page ?? 0,
+      showHidden: Boolean(nav.showHidden),
+      sortBy: nav.sortBy || 'name',
+      editMessageId: nav.messageId,
+    }).catch(() => {});
+  }
+
+  async function executeNavFileDownload({
+    chatId,
+    messageThreadId,
+    navId = '',
+    rawPath,
+    roots,
+    callbackQueryId = null,
+    restoreNav = null,
+    editMessageId = null,
+  }) {
+    const check = validateNavFileForDownload(rawPath, roots, config);
+    if (!check.ok) {
+      if (callbackQueryId) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId,
+          text: check.message.slice(0, 190),
+          showAlert: true,
+        }).catch(() => {});
+      } else {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `⚠️ <b>Cannot download file:</b> ${escapeHtml(check.message)}`,
+          disableNotification: true,
+        }).catch(() => {});
+      }
+      return { handled: true, kind: 'file_nav_download', ok: false, reason: check.reason };
+    }
+
+    const lockKey = `${navId || chatId}:${check.canonicalPath}`;
+    if (activeFileDownloads.has(lockKey)) {
+      if (callbackQueryId) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId,
+          text: `⏳ Already sending ${check.fileName}…`,
+        }).catch(() => {});
+      }
+      return { handled: true, kind: 'file_nav_download', ok: false, reason: 'in_progress' };
+    }
+
+    if (typeof tgClient.sendDocument !== 'function') {
+      const msgText = 'Telegram client does not support sendDocument.';
+      if (callbackQueryId) {
+        await tgClient.answerCallbackQuery({ callbackQueryId, text: msgText, showAlert: true }).catch(() => {});
+      }
+      return { handled: true, kind: 'file_nav_download', ok: false, reason: 'unsupported' };
+    }
+
+    activeFileDownloads.add(lockKey);
+    try {
+      if (callbackQueryId) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId,
+          text: `⬇️ Sending ${check.fileName.slice(0, 40)} (${formatBytesCompact(check.sizeBytes)})…`,
+        }).catch(() => {});
+      }
+      if (typeof tgClient.sendChatAction === 'function') {
+        tgClient.sendChatAction({ chatId, messageThreadId, action: 'upload_document' }).catch(() => {});
+      }
+
+      const displayPath = formatDisplayBreadcrumb(check.canonicalPath, roots);
+      await tgClient.sendDocument({
+        chatId,
+        messageThreadId,
+        filePath: check.canonicalPath,
+        fileName: check.fileName,
+        mimeType: check.mimeType,
+        caption: `📄 <code>${escapeHtml(displayPath)}</code> (${escapeHtml(formatBytesCompact(check.sizeBytes))})`,
+        parseMode: 'HTML',
+        maxBytes: check.maxDownloadBytes,
+        disableNotification: true,
+      });
+
+      if (restoreNav && editMessageId != null) {
+        await renderNavDirectoryMessage({
+          nav: restoreNav,
+          dirPath: restoreNav.currentDir,
+          roots,
+          page: restoreNav.page ?? 0,
+          showHidden: Boolean(restoreNav.showHidden),
+          sortBy: restoreNav.sortBy || 'name',
+          editMessageId,
+        }).catch(() => {});
+      }
+
+      return {
+        handled: true,
+        kind: 'file_nav_download',
+        ok: true,
+        filePath: check.canonicalPath,
+        fileName: check.fileName,
+        sizeBytes: check.sizeBytes,
+      };
+    } catch (err) {
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: `❌ <b>Failed sending</b> <code>${escapeHtml(check.fileName)}</code>: <code>${escapeHtml(err?.message || err)}</code>`,
+        disableNotification: true,
+      }).catch(() => {});
+      return {
+        handled: true,
+        kind: 'file_nav_download',
+        ok: false,
+        reason: 'upload_error',
+        error: err?.message || String(err),
+      };
+    } finally {
+      activeFileDownloads.delete(lockKey);
+    }
+  }
+
+  async function openFreshFileNavigator({ chatId, messageThreadId, rawArg = '', editMessageId = null }) {
+    const filesCfg = getFilesConfig();
+    if (!filesCfg.enabled) {
+      const html = '⚠️ <b>VPS File Navigator is disabled</b> (<code>TGSYNC_FILES_ENABLED=false</code>).';
+      if (editMessageId != null) {
+        await tgClient.editMessageText({ chatId, messageId: editMessageId, html, replyMarkup: { inline_keyboard: [] } }).catch(() => {});
+      } else {
+        await tgClient.sendMessage({ chatId, messageThreadId, html, disableNotification: true });
+      }
+      return { handled: true, command: 'files', reason: 'disabled' };
+    }
+
+    const { roots } = resolveConfiguredFileRoots(config);
+    if (roots.length === 0) {
+      const html =
+        '🔒 <b>VPS File Navigator is not configured.</b>\n\n' +
+        'Set <code>files.allowedRoots</code> in <code>config.local.json</code> ' +
+        '(e.g. <code>["~/projects", "~/Downloads"]</code>) or set <code>TGSYNC_FILES_ALLOWED_ROOTS</code> / ' +
+        '<code>TGSYNC_PROJECTS_ROOT</code> in <code>.env</code>.';
+      if (editMessageId != null) {
+        await tgClient.editMessageText({ chatId, messageId: editMessageId, html, replyMarkup: { inline_keyboard: [] } }).catch(() => {});
+      } else {
+        await tgClient.sendMessage({ chatId, messageThreadId, html, disableNotification: true });
+      }
+      return { handled: true, command: 'files', reason: 'no_roots' };
+    }
+
+    const shortcut = resolveNavigatorShortcut(rawArg, roots, config);
+    if (!shortcut.ok) {
+      const html = `⚠️ <b>/files:</b> ${escapeHtml(shortcut.message)}`;
+      if (editMessageId != null) {
+        await tgClient.editMessageText({ chatId, messageId: editMessageId, html, replyMarkup: { inline_keyboard: [] } }).catch(() => {});
+      } else {
+        await tgClient.sendMessage({ chatId, messageThreadId, html, disableNotification: true });
+      }
+      return { handled: true, command: 'files', reason: shortcut.reason };
+    }
+
+    if (shortcut.kind === 'home') {
+      const nav = fileNavStore.createNav({
+        chatId,
+        messageThreadId,
+        messageId: editMessageId,
+        view: 'home',
+        currentDir: '',
+      });
+      const homeView = buildRootsHomeView({ navId: nav.navId, roots });
+      if (editMessageId != null) {
+        await tgClient.editMessageText({
+          chatId,
+          messageId: editMessageId,
+          html: homeView.html,
+          replyMarkup: homeView.replyMarkup,
+        }).catch(() => {});
+        fileNavStore.updateNav(nav.navId, { messageId: editMessageId });
+      } else {
+        const sent = await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: homeView.html,
+          replyMarkup: homeView.replyMarkup,
+          disableNotification: true,
+        });
+        fileNavStore.updateNav(nav.navId, { messageId: sent?.message_id ?? null });
+      }
+      return { handled: true, command: 'files', navId: nav.navId, view: 'home' };
+    }
+
+    if (shortcut.kind === 'file') {
+      const check = validateNavFileForDownload(shortcut.filePath, roots, config);
+      if (!check.ok) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `⚠️ <b>Cannot download file:</b> ${escapeHtml(check.message)}`,
+          disableNotification: true,
+        });
+        return { handled: true, command: 'files', reason: check.reason };
+      }
+
+      if (check.needsConfirm) {
+        const nav = fileNavStore.createNav({
+          chatId,
+          messageThreadId,
+          messageId: editMessageId,
+          view: 'dir',
+          currentDir: shortcut.dirPath,
+          page: 0,
+          showHidden: false,
+          sortBy: 'name',
+          pageEntries: [],
+        });
+        fileNavStore.updateNav(nav.navId, { pendingConfirmPath: check.canonicalPath });
+        const confirmView = buildLargeFileConfirmView({
+          navId: nav.navId,
+          entryIdx: 'direct',
+          fileName: check.fileName,
+          canonicalPath: check.canonicalPath,
+          sizeBytes: check.sizeBytes,
+          roots,
+        });
+        const sent = await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: confirmView.html,
+          replyMarkup: confirmView.replyMarkup,
+          disableNotification: true,
+        });
+        fileNavStore.updateNav(nav.navId, { messageId: sent?.message_id ?? null });
+        return { handled: true, command: 'files', navId: nav.navId, action: 'confirm_large' };
+      }
+
+      return executeNavFileDownload({
+        chatId,
+        messageThreadId,
+        rawPath: check.canonicalPath,
+        roots,
+      });
+    }
+
+    // shortcut.kind === 'dir'
+    const nav = fileNavStore.createNav({
+      chatId,
+      messageThreadId,
+      messageId: editMessageId,
+      view: 'dir',
+      currentDir: shortcut.dirPath,
+    });
+    const rendered = await renderNavDirectoryMessage({
+      nav,
+      dirPath: shortcut.dirPath,
+      roots,
+      page: 0,
+      showHidden: false,
+      sortBy: 'name',
+      editMessageId,
+      chatId,
+      messageThreadId,
+    });
+    if (!rendered.ok) {
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: `⚠️ <b>/files:</b> ${escapeHtml(rendered.message)}`,
+        disableNotification: true,
+      });
+      return { handled: true, command: 'files', reason: rendered.reason };
+    }
+    return { handled: true, command: 'files', navId: nav.navId, view: 'dir', currentDir: shortcut.dirPath };
+  }
+
+  async function handleFilesCallback({ cq, parts, chatId, messageThreadId, messageId }) {
+    const topicKey = makeTopicKey(chatId, messageThreadId);
+    const filesCfg = getFilesConfig();
+    if (!filesCfg.enabled) {
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: '⚠️ File Navigator is disabled',
+        showAlert: true,
+      }).catch(() => {});
+      return { handled: true, kind: 'file_nav', reason: 'disabled' };
+    }
+
+    const token = parts[2] || '';
+
+    // Stateless 1-tap reopen fallback
+    if (token === 'reopen') {
+      await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '🗂 Opening /files…' }).catch(() => {});
+      await openFreshFileNavigator({ chatId, messageThreadId, editMessageId: messageId });
+      return { handled: true, kind: 'file_nav_reopen' };
+    }
+
+    // Upload collision actions: ac:fs:(ov|rn|ca):<stageId>
+    if (token === 'ov' || token === 'rn' || token === 'ca') {
+      const stageId = parts[3] || '';
+      const pending = fileNavStore.getPendingUpload(stageId);
+      if (!pending || String(pending.chatId) !== chatId) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '⌛ Upload prompt expired — please resend the file',
+          showAlert: true,
+        }).catch(() => {});
+        if (messageId != null) {
+          await tgClient.editMessageText({
+            chatId,
+            messageId,
+            html: '⌛ <b>Upload prompt expired.</b> Send the file again to upload.',
+            replyMarkup: { inline_keyboard: [] },
+          }).catch(() => {});
+        }
+        return { handled: true, kind: 'file_nav_upload_collision', reason: 'expired' };
+      }
+
+      if (token === 'ca') {
+        fileNavStore.deletePendingUpload(stageId, { removeFile: true });
+        await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '❌ Upload cancelled' }).catch(() => {});
+        if (messageId != null) {
+          await tgClient.editMessageText({
+            chatId,
+            messageId,
+            html: `❌ <b>Upload cancelled:</b> <code>${escapeHtml(pending.fileName)}</code> discarded.`,
+            replyMarkup: { inline_keyboard: [] },
+          }).catch(() => {});
+        }
+        return { handled: true, kind: 'file_nav_upload_collision', action: 'cancel' };
+      }
+
+      const { roots } = resolveConfiguredFileRoots(config);
+      const finalName = token === 'rn'
+        ? computeUniqueFileName(pending.targetDir, pending.fileName)
+        : pending.fileName;
+      const recheck = validateUploadTarget({
+        targetDir: pending.targetDir,
+        rawFileName: finalName,
+        fileSize: pending.bytes,
+        roots,
+        config,
+      });
+      if (!recheck.ok) {
+        fileNavStore.deletePendingUpload(stageId, { removeFile: true });
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: recheck.message.slice(0, 190),
+          showAlert: true,
+        }).catch(() => {});
+        if (messageId != null) {
+          await tgClient.editMessageText({
+            chatId,
+            messageId,
+            html: `⚠️ <b>Upload blocked:</b> ${escapeHtml(recheck.message)}`,
+            replyMarkup: { inline_keyboard: [] },
+          }).catch(() => {});
+        }
+        return { handled: true, kind: 'file_nav_upload_collision', reason: recheck.reason };
+      }
+
+      try {
+        moveStagedFileToDest(pending.stagedPath, recheck.destPath);
+        fileNavStore.deletePendingUpload(stageId, { removeFile: false });
+        const displayDir = formatDisplayBreadcrumb(recheck.targetDir, roots);
+        const verb = token === 'ov' ? 'Overwrote' : 'Saved as';
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: `✅ ${verb} ${recheck.fileName.slice(0, 36)}`,
+        }).catch(() => {});
+        if (messageId != null) {
+          await tgClient.editMessageText({
+            chatId,
+            messageId,
+            html:
+              `✅ <b>${verb}</b> <code>${escapeHtml(recheck.fileName)}</code> ` +
+              `(<code>${escapeHtml(formatBytesCompact(pending.bytes))}</code>) in ` +
+              `<code>${escapeHtml(displayDir)}</code>`,
+            replyMarkup: { inline_keyboard: [] },
+          }).catch(() => {});
+        }
+        await refreshLinkedNavigatorMessage(pending.navId);
+        return {
+          handled: true,
+          kind: 'file_nav_upload_collision',
+          action: token === 'ov' ? 'overwrite' : 'rename',
+          destPath: recheck.destPath,
+          fileName: recheck.fileName,
+        };
+      } catch (err) {
+        fileNavStore.deletePendingUpload(stageId, { removeFile: true });
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: `❌ Save failed: ${String(err?.message || err).slice(0, 120)}`,
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav_upload_collision', reason: 'save_error' };
+      }
+    }
+
+    // Standard nav actions: ac:fs:<navId>:<action>[:<arg>]
+    const navId = token;
+    const action = parts[3] || '';
+    const arg = parts[4] ?? '';
+    const nav = fileNavStore.getNav(navId);
+
+    if (!nav || String(nav.chatId) !== chatId) {
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: '⌛ Navigator expired — tap Reopen /files',
+      }).catch(() => {});
+      if (messageId != null) {
+        const exp = buildExpiredNavigatorView();
+        await tgClient.editMessageText({
+          chatId,
+          messageId,
+          html: exp.html,
+          replyMarkup: exp.replyMarkup,
+        }).catch(() => {});
+      }
+      return { handled: true, kind: 'file_nav', reason: 'expired' };
+    }
+
+    const { roots } = resolveConfiguredFileRoots(config);
+    if (roots.length === 0) {
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: '🔒 No allowedRoots configured',
+        showAlert: true,
+      }).catch(() => {});
+      return { handled: true, kind: 'file_nav', reason: 'no_roots' };
+    }
+
+    if (action === 'home') {
+      const armed = fileNavStore.getArmedUpload(topicKey);
+      if (armed && armed.navId === navId) {
+        fileNavStore.disarmUpload(topicKey);
+      }
+      fileNavStore.updateNav(navId, {
+        view: 'home',
+        currentDir: '',
+        page: 0,
+        pageEntries: [],
+        pendingConfirmPath: '',
+      });
+      await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '🏠 Roots' }).catch(() => {});
+      if (messageId != null) {
+        const homeView = buildRootsHomeView({ navId, roots });
+        await tgClient.editMessageText({
+          chatId,
+          messageId,
+          html: homeView.html,
+          replyMarkup: homeView.replyMarkup,
+        }).catch(() => {});
+      }
+      return { handled: true, kind: 'file_nav', action: 'home' };
+    }
+
+    if (action === 'root') {
+      const idx = Number.parseInt(arg, 10);
+      const chosen = Number.isInteger(idx) ? roots[idx] : null;
+      if (!chosen) {
+        await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '⚠️ Root not found' }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'root', reason: 'not_found' };
+      }
+      await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: `📁 ${chosen.label}` }).catch(() => {});
+      await renderNavDirectoryMessage({
+        nav,
+        dirPath: chosen.canonicalPath,
+        roots,
+        page: 0,
+        editMessageId: messageId,
+      });
+      return { handled: true, kind: 'file_nav', action: 'root', dirPath: chosen.canonicalPath };
+    }
+
+    if (action === 'lk') {
+      const idx = Number.parseInt(arg, 10);
+      const entry = Number.isInteger(idx) ? nav.pageEntries?.[idx] : null;
+      const reasonText =
+        entry?.lockReason === 'outside_roots'
+          ? '🔒 Blocked: symlink target escapes configured allowedRoots.'
+          : entry?.lockReason === 'broken_symlink'
+            ? '🔒 Blocked: broken or unreadable symlink.'
+            : '🔒 Blocked by security policy: sensitive/protected files cannot be opened or downloaded.';
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: reasonText,
+        showAlert: true,
+      }).catch(() => {});
+      return { handled: true, kind: 'file_nav', action: 'locked', reason: entry?.lockReason || 'sensitive_file' };
+    }
+
+    if (action === 'd') {
+      const idx = Number.parseInt(arg, 10);
+      const entry = Number.isInteger(idx) ? nav.pageEntries?.[idx] : null;
+      if (!entry || !nav.currentDir) {
+        await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '⚠️ Entry changed — refreshing' }).catch(() => {});
+        if (nav.currentDir) {
+          await renderNavDirectoryMessage({ nav, dirPath: nav.currentDir, roots, page: nav.page ?? 0, editMessageId: messageId });
+        }
+        return { handled: true, kind: 'file_nav', action: 'dir', reason: 'stale_entry' };
+      }
+      const nextDir = path.join(nav.currentDir, entry.name);
+      const rendered = await renderNavDirectoryMessage({
+        nav,
+        dirPath: nextDir,
+        roots,
+        page: 0,
+        editMessageId: messageId,
+      });
+      if (!rendered.ok) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: rendered.message.slice(0, 190),
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'dir', reason: rendered.reason };
+      }
+      await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: `📁 ${entry.name.slice(0, 40)}` }).catch(() => {});
+      return { handled: true, kind: 'file_nav', action: 'dir', dirPath: rendered.listing.dirPath };
+    }
+
+    if (action === 'u') {
+      const parent = resolveParentNavigation(nav.currentDir, roots);
+      if (parent.kind === 'home') {
+        const armed = fileNavStore.getArmedUpload(topicKey);
+        if (armed && armed.navId === navId) {
+          fileNavStore.disarmUpload(topicKey);
+        }
+        fileNavStore.updateNav(navId, {
+          view: 'home',
+          currentDir: '',
+          page: 0,
+          pageEntries: [],
+          pendingConfirmPath: '',
+        });
+        await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '🏠 Roots' }).catch(() => {});
+        if (messageId != null) {
+          const homeView = buildRootsHomeView({ navId, roots });
+          await tgClient.editMessageText({
+            chatId,
+            messageId,
+            html: homeView.html,
+            replyMarkup: homeView.replyMarkup,
+          }).catch(() => {});
+        }
+        return { handled: true, kind: 'file_nav', action: 'up_home' };
+      }
+      if (parent.kind === 'dir') {
+        await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '⬆️ Up' }).catch(() => {});
+        await renderNavDirectoryMessage({
+          nav,
+          dirPath: parent.dirPath,
+          roots,
+          page: 0,
+          editMessageId: messageId,
+        });
+        return { handled: true, kind: 'file_nav', action: 'up', dirPath: parent.dirPath };
+      }
+      await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: 'Already at root' }).catch(() => {});
+      return { handled: true, kind: 'file_nav', action: 'up_noop' };
+    }
+
+    if (action === 'p') {
+      const nextPage = Math.max(0, Number.parseInt(arg, 10) || 0);
+      await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: `Page ${nextPage + 1}` }).catch(() => {});
+      await renderNavDirectoryMessage({
+        nav,
+        dirPath: nav.currentDir,
+        roots,
+        page: nextPage,
+        editMessageId: messageId,
+      });
+      return { handled: true, kind: 'file_nav', action: 'page', page: nextPage };
+    }
+
+    if (action === 'h') {
+      const nextHidden = !nav.showHidden;
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: `👁 Hidden files: ${nextHidden ? 'On' : 'Off'}`,
+      }).catch(() => {});
+      await renderNavDirectoryMessage({
+        nav,
+        dirPath: nav.currentDir,
+        roots,
+        page: 0,
+        showHidden: nextHidden,
+        editMessageId: messageId,
+      });
+      return { handled: true, kind: 'file_nav', action: 'toggle_hidden', showHidden: nextHidden };
+    }
+
+    if (action === 's') {
+      const nextSort = nav.sortBy === 'mtime' ? 'name' : 'mtime';
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: `↕️ Sort: ${nextSort === 'mtime' ? 'Newest' : 'A-Z'}`,
+      }).catch(() => {});
+      await renderNavDirectoryMessage({
+        nav,
+        dirPath: nav.currentDir,
+        roots,
+        page: 0,
+        sortBy: nextSort,
+        editMessageId: messageId,
+      });
+      return { handled: true, kind: 'file_nav', action: 'toggle_sort', sortBy: nextSort };
+    }
+
+    if (action === 'r') {
+      await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '🔄 Refreshed' }).catch(() => {});
+      if (nav.view === 'home' || !nav.currentDir) {
+        if (messageId != null) {
+          const homeView = buildRootsHomeView({ navId, roots });
+          await tgClient.editMessageText({
+            chatId,
+            messageId,
+            html: homeView.html,
+            replyMarkup: homeView.replyMarkup,
+          }).catch(() => {});
+        }
+      } else {
+        await renderNavDirectoryMessage({
+          nav,
+          dirPath: nav.currentDir,
+          roots,
+          page: nav.page ?? 0,
+          editMessageId: messageId,
+        });
+      }
+      return { handled: true, kind: 'file_nav', action: 'refresh' };
+    }
+
+    if (action === 'up') {
+      if (nav.view !== 'dir' || !nav.currentDir) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: 'Open a folder first to upload files',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'upload_mode', reason: 'not_in_dir' };
+      }
+
+      const existingArmed = fileNavStore.getArmedUpload(topicKey);
+      if (existingArmed && existingArmed.navId === navId) {
+        fileNavStore.disarmUpload(topicKey);
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '✅ Upload mode turned OFF',
+        }).catch(() => {});
+      } else {
+        fileNavStore.armUpload(topicKey, {
+          navId,
+          targetDir: nav.currentDir,
+          chatId,
+          messageThreadId,
+          messageId,
+          ttlMs: filesCfg.uploadArmedTtlSeconds * 1000,
+        });
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '📤 Upload mode ON — send any file/photo/video here',
+        }).catch(() => {});
+      }
+      await renderNavDirectoryMessage({
+        nav,
+        dirPath: nav.currentDir,
+        roots,
+        page: nav.page ?? 0,
+        editMessageId: messageId,
+      });
+      return { handled: true, kind: 'file_nav', action: 'upload_mode' };
+    }
+
+    if (action === 'f') {
+      const idx = Number.parseInt(arg, 10);
+      const entry = Number.isInteger(idx) ? nav.pageEntries?.[idx] : null;
+      if (!entry || !nav.currentDir) {
+        await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '⚠️ Entry changed — refreshing' }).catch(() => {});
+        if (nav.currentDir) {
+          await renderNavDirectoryMessage({ nav, dirPath: nav.currentDir, roots, page: nav.page ?? 0, editMessageId: messageId });
+        }
+        return { handled: true, kind: 'file_nav', action: 'file', reason: 'stale_entry' };
+      }
+
+      const rawFilePath = path.join(nav.currentDir, entry.name);
+      const check = validateNavFileForDownload(rawFilePath, roots, config);
+      if (!check.ok) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: check.message.slice(0, 190),
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'file', reason: check.reason };
+      }
+
+      if (check.needsConfirm) {
+        fileNavStore.updateNav(navId, { pendingConfirmPath: check.canonicalPath });
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: `📦 Large file (${formatBytesCompact(check.sizeBytes)}) — tap to confirm`,
+        }).catch(() => {});
+        if (messageId != null) {
+          const confirmView = buildLargeFileConfirmView({
+            navId,
+            entryIdx: idx,
+            fileName: check.fileName,
+            canonicalPath: check.canonicalPath,
+            sizeBytes: check.sizeBytes,
+            roots,
+          });
+          await tgClient.editMessageText({
+            chatId,
+            messageId,
+            html: confirmView.html,
+            replyMarkup: confirmView.replyMarkup,
+          }).catch(() => {});
+        }
+        return { handled: true, kind: 'file_nav', action: 'confirm_prompt', filePath: check.canonicalPath };
+      }
+
+      return executeNavFileDownload({
+        chatId,
+        messageThreadId,
+        navId,
+        rawPath: check.canonicalPath,
+        roots,
+        callbackQueryId: cq.id,
+      });
+    }
+
+    if (action === 'cf') {
+      let targetPath = nav.pendingConfirmPath || '';
+      if (!targetPath && arg !== 'direct') {
+        const idx = Number.parseInt(arg, 10);
+        const entry = Number.isInteger(idx) ? nav.pageEntries?.[idx] : null;
+        if (entry && nav.currentDir) {
+          targetPath = path.join(nav.currentDir, entry.name);
+        }
+      }
+      if (!targetPath) {
+        await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '⚠️ File confirmation expired' }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'confirm_download', reason: 'expired' };
+      }
+      fileNavStore.updateNav(navId, { pendingConfirmPath: '' });
+      return executeNavFileDownload({
+        chatId,
+        messageThreadId,
+        navId,
+        rawPath: targetPath,
+        roots,
+        callbackQueryId: cq.id,
+        restoreNav: nav,
+        editMessageId: messageId,
+      });
+    }
+
+    if (action === 'cx') {
+      fileNavStore.updateNav(navId, { pendingConfirmPath: '' });
+      await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '⬅️ Back' }).catch(() => {});
+      await renderNavDirectoryMessage({
+        nav,
+        dirPath: nav.currentDir,
+        roots,
+        page: nav.page ?? 0,
+        editMessageId: messageId,
+      });
+      return { handled: true, kind: 'file_nav', action: 'confirm_cancel' };
+    }
+
+    await tgClient.answerCallbackQuery({ callbackQueryId: cq.id }).catch(() => {});
+    return { handled: true, kind: 'file_nav', action: 'unknown' };
+  }
+
+  async function handleZeroLlmFileUpload(msg, { chatId, messageThreadId, topicKey, replyToId }) {
+    const filesCfg = getFilesConfig();
+    if (!filesCfg.enabled) return null;
+
+    const attachment = extractTelegramUploadAttachment(msg);
+    if (!attachment) return null;
+
+    let uploadTarget = null;
+    if (replyToId != null) {
+      const repliedNav = fileNavStore.findNavByMessage(chatId, replyToId);
+      if (repliedNav && repliedNav.view === 'dir' && repliedNav.currentDir) {
+        uploadTarget = {
+          navId: repliedNav.navId,
+          targetDir: repliedNav.currentDir,
+          source: 'reply',
+        };
+      }
+    }
+    if (!uploadTarget) {
+      const armed = fileNavStore.getArmedUpload(topicKey);
+      if (armed && armed.targetDir) {
+        uploadTarget = {
+          navId: armed.navId,
+          targetDir: armed.targetDir,
+          source: 'armed',
+        };
+      }
+    }
+    if (!uploadTarget) return null;
+
+    // From this point on, NEVER fall through to ACP/LLM (strict zero-LLM guarantee)
+    const { roots } = resolveConfiguredFileRoots(config);
+    const validation = validateUploadTarget({
+      targetDir: uploadTarget.targetDir,
+      rawFileName: attachment.fileName,
+      fileSize: attachment.fileSize,
+      roots,
+      config,
+    });
+    if (!validation.ok) {
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: `⚠️ <b>Upload rejected:</b> ${escapeHtml(validation.message)}`,
+        disableNotification: true,
+      }).catch(() => {});
+      return { handled: true, kind: 'file_nav_upload', ok: false, reason: validation.reason };
+    }
+
+    const canDownload = Boolean(
+      tgClient.getFile && (tgClient.downloadFileToPath || tgClient.downloadFileBuffer)
+    );
+    if (!canDownload) {
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: '⚠️ <b>File downloads are not supported by this Telegram client instance.</b>',
+        disableNotification: true,
+      }).catch(() => {});
+      return { handled: true, kind: 'file_nav_upload', ok: false, reason: 'download_unsupported' };
+    }
+
+    const { stageId, stagedPath } = fileNavStore.createStagePath();
+    let downloadedBytes = 0;
+
+    try {
+      const fileMeta = await tgClient.getFile({ fileId: attachment.fileId });
+      if (!fileMeta?.file_path) {
+        throw new Error('Telegram did not return a downloadable file_path');
+      }
+      if (typeof tgClient.downloadFileToPath === 'function') {
+        const dl = await tgClient.downloadFileToPath({
+          filePath: fileMeta.file_path,
+          destPath: stagedPath,
+          maxBytes: validation.maxUploadBytes,
+        });
+        downloadedBytes = Number(dl?.bytes ?? 0) || fs.statSync(stagedPath).size;
+      } else {
+        const buf = await tgClient.downloadFileBuffer({
+          filePath: fileMeta.file_path,
+          maxBytes: validation.maxUploadBytes,
+        });
+        if (buf.length > validation.maxUploadBytes) {
+          const err = new Error(
+            `File exceeds max upload size (${formatBytesCompact(buf.length)} > ${formatBytesCompact(validation.maxUploadBytes)})`
+          );
+          err.code = 'FILE_TOO_LARGE';
+          throw err;
+        }
+        fs.writeFileSync(stagedPath, buf, { mode: 0o600 });
+        downloadedBytes = buf.length;
+      }
+    } catch (err) {
+      try {
+        fs.rmSync(stagedPath, { force: true });
+      } catch {
+        // Best-effort cleanup
+      }
+      const isLarge = err?.code === 'FILE_TOO_LARGE';
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: isLarge
+          ? `⚠️ <b>Upload rejected:</b> ${escapeHtml(err.message)}`
+          : `❌ <b>Could not download file from Telegram:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+        disableNotification: true,
+      }).catch(() => {});
+      return {
+        handled: true,
+        kind: 'file_nav_upload',
+        ok: false,
+        reason: isLarge ? 'too_large' : 'download_error',
+      };
+    }
+
+    const displayDir = formatDisplayBreadcrumb(validation.targetDir, roots);
+
+    // Check if file already exists at destination -> Overwrite / Rename / Cancel prompt
+    if (fs.existsSync(validation.destPath)) {
+      const altFileName = computeUniqueFileName(validation.targetDir, validation.fileName);
+      fileNavStore.savePendingUpload({
+        stageId,
+        stagedPath,
+        targetDir: validation.targetDir,
+        fileName: validation.fileName,
+        altFileName,
+        bytes: downloadedBytes,
+        navId: uploadTarget.navId,
+        chatId,
+        messageThreadId,
+      });
+      const promptView = buildUploadCollisionView({
+        stageId,
+        fileName: validation.fileName,
+        altFileName,
+        bytes: downloadedBytes,
+        displayDir,
+      });
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        replyToMessageId: msg.message_id ?? null,
+        html: promptView.html,
+        replyMarkup: promptView.replyMarkup,
+        disableNotification: true,
+      });
+      return {
+        handled: true,
+        kind: 'file_nav_upload',
+        ok: true,
+        status: 'collision',
+        stageId,
+        fileName: validation.fileName,
+        altFileName,
+      };
+    }
+
+    try {
+      moveStagedFileToDest(stagedPath, validation.destPath);
+    } catch (err) {
+      try {
+        fs.rmSync(stagedPath, { force: true });
+      } catch {
+        // Best-effort cleanup
+      }
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: `❌ <b>Failed saving uploaded file:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+        disableNotification: true,
+      }).catch(() => {});
+      return { handled: true, kind: 'file_nav_upload', ok: false, reason: 'save_error' };
+    }
+
+    await tgClient.sendMessage({
+      chatId,
+      messageThreadId,
+      replyToMessageId: msg.message_id ?? null,
+      html:
+        `✅ <b>Saved</b> <code>${escapeHtml(validation.fileName)}</code> ` +
+        `(<code>${escapeHtml(formatBytesCompact(downloadedBytes))}</code>) to ` +
+        `<code>${escapeHtml(displayDir)}</code> <i>(zero LLM)</i>`,
+      disableNotification: true,
+    });
+    await refreshLinkedNavigatorMessage(uploadTarget.navId);
+    return {
+      handled: true,
+      kind: 'file_nav_upload',
+      ok: true,
+      status: 'saved',
+      destPath: validation.destPath,
+      fileName: validation.fileName,
+      bytes: downloadedBytes,
+      source: uploadTarget.source,
+    };
   }
 
   function updateConfigMetadata(topicKey, chatId, messageThreadId, configOptions) {
@@ -1702,6 +2819,7 @@ export function createAcpTelegramController({
           '• /status — live diagnostics, workspace, model, mode, context &amp; quotas',
           '• /limits — live Gemini &amp; Claude/GPT quotas &amp; reset timers (zero tokens)',
           '• /project [name|path] — list or switch workspace directory',
+          '• /files [subpath] — browse, download &amp; upload VPS files with buttons (zero LLM)',
           '• /role [role_id] — view or switch active role &amp; isolated MCP profile',
           '• /sessions — list &amp; resume recent Antigravity sessions',
           '• /new — start a fresh session in the current workspace',
@@ -1829,6 +2947,7 @@ export function createAcpTelegramController({
           `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${grantSuffix} · <b>Autonomy:</b> <code>${escapeHtml(autonomyPolicy)}</code> · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
           `<b>Voice:</b> <code>${escapeHtml(voiceSummary)}</code> · <b>Video:</b> <code>${escapeHtml(videoSummary)}</code>`,
           `<b>Docs:</b> <code>${escapeHtml(docSummary)}</code> · <b>Outbound:</b> <code>${escapeHtml(outboundSummary)}</code>`,
+          `<b>Files (/files):</b> <code>${escapeHtml(formatFilesStatusSummary())}</code>`,
           `<b>Context:</b> <code>${escapeHtml(usageStr)}</code>`,
           `<b>Quotas:</b> <code>${escapeHtml(quotaSummary)}</code>`,
         ];
@@ -1840,6 +2959,14 @@ export function createAcpTelegramController({
           disableNotification: true,
         });
         return { handled: true, command: 'status' };
+      }
+
+      case 'files': {
+        return openFreshFileNavigator({
+          chatId,
+          messageThreadId,
+          rawArg: cmd.args,
+        });
       }
 
       case 'limits': {
@@ -2861,6 +3988,10 @@ export function createAcpTelegramController({
       const parts = dataStr.split(':');
       const subkind = parts[1];
 
+      if (subkind === 'fs') {
+        return handleFilesCallback({ cq, parts, chatId, messageThreadId, messageId });
+      }
+
       if (subkind === 'limits') {
         await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '🔄 Refreshing quotas…' }).catch(() => {});
         try {
@@ -3212,6 +4343,18 @@ export function createAcpTelegramController({
       if (existingForName && existingForName.topicName !== liveTopicName) {
         upsertTopicBinding(chatId, messageThreadId, { topicName: liveTopicName }, stateDir);
       }
+    }
+
+    // -1. Zero-LLM VPS File Navigator upload dropzone (armed mode or reply-to-navigator) (REQ-ACP-022)
+    // Intercepted strictly before audio/video/document/photo ACP ingestion so zero LLM calls occur.
+    const fileNavUploadResult = await handleZeroLlmFileUpload(msg, {
+      chatId,
+      messageThreadId,
+      topicKey,
+      replyToId,
+    });
+    if (fileNavUploadResult) {
+      return fileNavUploadResult;
     }
 
     // 0. Hybrid Voice-Note / Audio ingestion (REQ-ACP-011)
