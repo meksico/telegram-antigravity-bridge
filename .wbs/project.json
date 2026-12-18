@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "project_id": "tgsync",
   "name": "TgSync",
-  "repo_slug": "meksico/TgSync",
+  "repo_slug": "meksico/telegram-antigravity-bridge",
   "archetype": "cli-tooling",
   "status": "ACTIVE",
   "active_milestone": "v1.0.0",
