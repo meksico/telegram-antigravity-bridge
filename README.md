@@ -61,7 +61,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/voice` | Configure hybrid voice notes (`auto` / `acp` / `stt`) and toggle verbatim transcript echo (`ON` / `OFF`) per chat/topic |
 | `/help` | Command reference |
 
-> Any native Antigravity slash command (`/plan`, `/compact`, `/goal`, `/grill-me`, `/boost`, skills) is forwarded straight to `agy acp`.
+> Native Antigravity slash commands and skills (`/plan`, `/compact`, `/goal`, `/grill-me`, `/boost`, and installed skills) are **dynamically synced** from ACP `available_commands_update` into Telegram's `/` autocomplete menu (`REQ-ACP-020`). Hyphenated names are normalized to underscores (`-` → `_`, e.g., `/grill_me` or compact `/grillme` → `/grill-me`), cached across restarts in `.state/acp_commands.json`, and transparently rewritten before forwarding to `agy acp`.
 
 ---
 
