@@ -1,9 +1,9 @@
-# Work Breakdown Structure (WBS) & Delivery Ledger — TgSync
+# Work Breakdown Structure (WBS) & Delivery Ledger — telegram-antigravity-bridge
 
 <!-- WBS-SUMMARY-CARD:START -->
 ## 0. Project Executive Summary Card
 
-> **Project:** `TgSync` · **Archetype:** `cli-tooling` · **Status:** `ACTIVE` · **Milestone:** `v1.0.0`  
+> **Project:** `telegram-antigravity-bridge` · **Archetype:** `cli-tooling` · **Status:** `ACTIVE` · **Milestone:** `v1.0.0`  
 > **Navigation:** [Global Portfolio (`PORTFOLIO.md`)](https://github.com/meksico/agentic-library/blob/main/PORTFOLIO.md) · [SRS Baseline](./SRS.md) · [Telemetry Ledger](./.wbs/telemetry.jsonl) · **Last Synced:** `2026-12-17 08:12 UTC`
 
 | Delivery & Velocity | Value | PM / PO Health Score | Value | Band |
@@ -30,7 +30,7 @@
 - **Active Target:** `v2.10.0` ACP-First Telegram-Only Engine + Unified Local Bot API Ops & Cache Pruning (`REQ-ACP-001..017`) — **Verified (`92/92` tests passing)**
 - **Next Up (Queued):** None — Epic `#15` (`v2.10.0`) complete (`100%` of planned stories shipped)
 - **Last Completed:** `v2.10.0` Story `#34` (`3 SP`) — Unified Local Bot API lifecycle CLI (`up`, `down`, `restart`, `logs`, `prune`), reboot-safe readiness wait (`waitForLocalBotApiReady`), and fail-closed auto-pruning of cached Telegram media files (`pruneLocalBotApiCache`, `inspectLocalBotApiCacheStats`) strictly preserving TDLib DB files (`REQ-ACP-017`)
-- **GitHub Project Board:** [TgSync Delivery Board (#8)](https://github.com/users/meksico/projects/8)
+- **GitHub Project Board:** [telegram-antigravity-bridge Delivery Board (#8)](https://github.com/users/meksico/projects/8)
 - **Canonical Specification:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ---
