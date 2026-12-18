@@ -6,6 +6,18 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.15.0] — 2026-12-18
+
+### Added
+- **Programmatic Zero-LLM Telegram VPS File Navigator & Upload Dropzone (`/files`) (`REQ-ACP-022`):**
+  - Added dedicated hexagonal domain module `src/file-navigator.mjs` with zero ACP/LLM calls:
+    - Configured `files.allowedRoots` / `TGSYNC_FILES_ALLOWED_ROOTS` hard-jailed roots (independent of topic workspace; falls back to `acp.projectsRoot` if unset; fails closed with setup instructions if neither is configured).
+    - Strict canonical `realpath` symlink-escape protection and sensitive/protected file locking (`.env*`, private keys, `.state/`, `config.local.json`, `~/.gemini/config/profiles/*` render as locked `🔒 <name>` entries with hard-blocked download and upload overwrites).
+    - Paginated folders-first inline-button navigation (`📁`, `📄`, `🔒`), hidden-dotfiles toggle (`Off` by default), sort toggle (`A-Z` / `Newest`), `⬆️ Up` / `🏠 Roots` multi-root picker, `🔄 Refresh`, direct `/files <subpath>` jump/download shortcuts, and compact `<= 64`-byte `ac:fs:*` callback tokens persisted in an atomic LRU `.state/file_nav.json` (`0o600`, surviving daemon restarts with stateless `ac:fs:reopen` fallback).
+    - Uncompressed `sendDocument` downloads (instant on tap up to `files.largeFileConfirmBytes` default `20 MiB`, 1-tap confirmation above threshold, explicit 0-byte / oversize / permission / double-tap debounce guards, automatically respecting Cloud `50 MiB` vs. Local Bot API `2000 MiB` ceilings).
+    - Zero-LLM file upload dropzone into the currently browsed folder via BOTH armed `📤 Upload here` toolbar mode (auto-expiring TTL, tracks folder navigation, disarmable via `✅ Done uploading`) AND direct reply-to-navigator with any Telegram file/media attachment — intercepted strictly before ACP ingestion, staged in `.state/file_nav_staging/` (`0o600`), and prompting with `⚠️ Overwrite` / `📝 Rename` / `❌ Cancel` inline buttons whenever the target filename already exists.
+  - Registered `/files` in `BOT_COMMANDS` (`setMyCommands`), `/help`, `/status`, and CLI `npm run status`, added `files.*` config schema (`config.default.json`, `src/config.mjs`, `.env.example`), and added full unit & end-to-end controller tests in `test/file-navigator.test.mjs`.
+
 ## [2.14.1] — 2026-12-18
 
 ### Fixed

@@ -1,4 +1,4 @@
-# TgSync (`v2.14.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# TgSync (`v2.15.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)
 
@@ -50,6 +50,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/status` | Live ACP engine health, Node/`agy` info, active workspace, session ID, model, mode, verbosity, context window & compact quota summary |
 | `/limits` | Live Antigravity model quota informer (Gemini & Claude/GPT 5h + weekly limits, progress bars, reset timers & inline **🔄 Refresh** button; zero LLM tokens spent) |
 | `/project [name\|path]` | Interactive workspace picker (scans `TGSYNC_PROJECTS_ROOT`) or direct path switch |
+| `/files [subpath]` | Programmatic zero-LLM VPS file navigator: browse configured allowed roots with inline buttons, download uncompressed files (1-tap confirm >20 MiB), and upload files directly into the browsed folder (armed `📤 Upload here` mode or reply-to-navigator with Overwrite/Rename/Cancel) |
 | `/sessions` | List recent `agy` sessions with inline buttons to resume any session in the current chat/topic |
 | `/new` | Start a fresh Antigravity session in the current workspace |
 | `/fork [note]` | Branch a new chat (`🔥<Topic>-<ID>`) with full cloned conversation history, same role/MCP profile, and bidirectional deep links (`/branch` alias, `/fork here` for in-place) |
@@ -102,6 +103,13 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_OUTBOUND_ENABLED` | `true` | Enable outbound file, image, audio & video delivery from Antigravity back to Telegram |
 | `TGSYNC_OUTBOUND_MAX_BYTES` | `52428800` (`2000 MiB` local) | Max outbound upload size in bytes (`50 MiB` cap on cloud API; up to `2000 MiB` on Local Bot API) |
 | `TGSYNC_OUTBOUND_MAX_FILES_PER_TURN` | `5` | Max outbound files delivered in a single agent turn (prevents accidental spam) |
+| `TGSYNC_FILES_ENABLED` | `true` | Enable programmatic zero-LLM `/files` VPS file navigator & upload dropzone |
+| `TGSYNC_FILES_ALLOWED_ROOTS` | `TGSYNC_PROJECTS_ROOT` | Comma-separated hard-jailed root directories for `/files` (e.g. `~/projects,~/Downloads`; fails closed if unset & no `projectsRoot`) |
+| `TGSYNC_FILES_PAGE_SIZE` | `10` | Items per directory page (`4..25`) |
+| `TGSYNC_FILES_CONFIRM_BYTES` | `20971520` | Large-file download confirmation threshold in bytes (`20 MiB`) |
+| `TGSYNC_FILES_UPLOAD_TTL_SECONDS` | `300` | Armed zero-LLM upload dropzone timeout in seconds (`30..3600`) |
+| `TGSYNC_FILES_MAX_DOWNLOAD_BYTES` | `50 MiB` (`2000 MiB` local) | Max VPS → Telegram file download size via `/files` |
+| `TGSYNC_FILES_MAX_UPLOAD_BYTES` | `20 MiB` (`2000 MiB` local) | Max Telegram → VPS file upload size via `/files` |
 
 ---
 

@@ -77,6 +77,16 @@
     "maxBytes": 52428800,
     "maxFilesPerTurn": 5
   },
+  "files": {
+    "enabled": true,
+    "allowedRoots": [],
+    "pageSize": 10,
+    "largeFileConfirmBytes": 20971520,
+    "uploadArmedTtlSeconds": 300,
+    "maxDownloadBytes": 52428800,
+    "maxUploadBytes": 20971520,
+    "maxStateEntries": 100
+  },
   "daemon": {
     "engine": "acp",
     "defaultModel": "flash",

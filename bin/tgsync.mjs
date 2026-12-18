@@ -77,6 +77,9 @@ import {
   runLocalBotApiComposeAction,
 } from '../src/local-bot-api.mjs';
 import {
+  resolveConfiguredFileRoots,
+} from '../src/file-navigator.mjs';
+import {
   DEFAULT_OUTBOUND_MAX_BYTES,
   DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
   sendValidatedOutboundFile,
@@ -570,6 +573,15 @@ async function runStatus() {
     `Outbound Files : enabled=${cfg.outbound?.enabled !== false}, ` +
     `maxBytes=${cfg.outbound?.maxBytes ?? DEFAULT_OUTBOUND_MAX_BYTES}, ` +
     `maxFilesPerTurn=${cfg.outbound?.maxFilesPerTurn ?? DEFAULT_OUTBOUND_MAX_FILES_PER_TURN}`
+  );
+  const { roots: navRoots, source: navRootSource } = resolveConfiguredFileRoots(cfg);
+  const navRootSummary = navRoots.length > 0
+    ? `${navRoots.length} (${navRootSource}: ${navRoots.map((r) => r.label).join(', ')})`
+    : 'none (set files.allowedRoots)';
+  console.log(
+    `File Navigator : enabled=${cfg.files?.enabled !== false}, roots=${navRootSummary}, ` +
+    `maxDownload=${cfg.files?.maxDownloadBytes ?? DEFAULT_OUTBOUND_MAX_BYTES}, ` +
+    `maxUpload=${cfg.files?.maxUploadBytes ?? 20971520}`
   );
   console.log(
     `Daemon Process : ${

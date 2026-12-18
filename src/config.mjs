@@ -34,7 +34,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.14.1';
+export const APP_VERSION = '2.15.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -44,6 +44,8 @@ export const TOPICS_LOCK_FILE = path.join(STATE_DIR, 'topics.lock');
 export const RUNTIME_FILE = path.join(STATE_DIR, 'runtime.json');
 export const ACP_SESSIONS_FILE = path.join(STATE_DIR, 'acp_sessions.json');
 export const ACP_COMMANDS_FILE = path.join(STATE_DIR, 'acp_commands.json');
+export const FILE_NAV_STATE_FILE = path.join(STATE_DIR, 'file_nav.json');
+export const FILE_NAV_STAGING_DIR = path.join(STATE_DIR, 'file_nav_staging');
 export const DAEMON_PID_FILE = path.join(STATE_DIR, 'daemon.pid');
 export const GRANTS_FILE = path.join(STATE_DIR, 'grants.json');
 export const OFFSET_FILE = path.join(STATE_DIR, 'offset.json');
@@ -647,6 +649,103 @@ export function loadConfig(overrides = {}) {
     ? Math.min(OUTBOUND_MAX_FILES_CEILING, parsedOutboundMaxFiles)
     : DEFAULT_OUTBOUND_MAX_FILES_PER_TURN;
 
+  const files = {
+    enabled: true,
+    allowedRoots: [],
+    pageSize: 10,
+    largeFileConfirmBytes: 20 * 1024 * 1024,
+    uploadArmedTtlSeconds: 300,
+    maxDownloadBytes: DEFAULT_OUTBOUND_MAX_BYTES,
+    maxUploadBytes: DEFAULT_DOCUMENT_MAX_BYTES,
+    maxStateEntries: 100,
+    ...(defaultCfg.files ?? {}),
+    ...(localCfg.files ?? {}),
+    ...(overrides.files ?? {}),
+  };
+
+  const envFilesEnabled = getEnv('TGSYNC_FILES_ENABLED').trim().toLowerCase();
+  if (envFilesEnabled === 'false' || envFilesEnabled === '0') files.enabled = false;
+  else if (envFilesEnabled === 'true' || envFilesEnabled === '1') files.enabled = true;
+  else files.enabled = files.enabled !== false;
+
+  const envFilesRoots = getEnv('TGSYNC_FILES_ALLOWED_ROOTS').trim();
+  if (envFilesRoots) {
+    files.allowedRoots = envFilesRoots.split(',').map((s) => s.trim()).filter(Boolean);
+  } else if (Array.isArray(files.allowedRoots)) {
+    files.allowedRoots = files.allowedRoots.map((s) => String(s ?? '').trim()).filter(Boolean);
+  } else {
+    files.allowedRoots = [];
+  }
+
+  const parsedFilesPageSize = Number.parseInt(
+    getEnv('TGSYNC_FILES_PAGE_SIZE') || String(files.pageSize ?? 10),
+    10
+  );
+  files.pageSize = Number.isInteger(parsedFilesPageSize) && parsedFilesPageSize >= 4
+    ? Math.min(25, parsedFilesPageSize)
+    : 10;
+
+  const parsedFilesConfirmBytes = Number.parseInt(
+    getEnv('TGSYNC_FILES_CONFIRM_BYTES') || String(files.largeFileConfirmBytes ?? 20 * 1024 * 1024),
+    10
+  );
+  files.largeFileConfirmBytes = Number.isInteger(parsedFilesConfirmBytes) && parsedFilesConfirmBytes >= 0
+    ? parsedFilesConfirmBytes
+    : 20 * 1024 * 1024;
+
+  const parsedFilesUploadTtl = Number.parseInt(
+    getEnv('TGSYNC_FILES_UPLOAD_TTL_SECONDS') || String(files.uploadArmedTtlSeconds ?? 300),
+    10
+  );
+  files.uploadArmedTtlSeconds = Number.isInteger(parsedFilesUploadTtl) && parsedFilesUploadTtl >= 30
+    ? Math.min(3600, parsedFilesUploadTtl)
+    : 300;
+
+  const defaultFilesMaxDownload = isCustomApiBase
+    ? TELEGRAM_LOCAL_MAX_UPLOAD_BYTES
+    : DEFAULT_OUTBOUND_MAX_BYTES;
+  const hasExplicitFilesMaxDownload =
+    Boolean(getEnv('TGSYNC_FILES_MAX_DOWNLOAD_BYTES').trim()) ||
+    overrides.files?.maxDownloadBytes != null ||
+    localCfg.files?.maxDownloadBytes != null;
+  const parsedFilesMaxDownload = Number.parseInt(
+    getEnv('TGSYNC_FILES_MAX_DOWNLOAD_BYTES') ||
+      String(
+        hasExplicitFilesMaxDownload
+          ? (files.maxDownloadBytes ?? defaultFilesMaxDownload)
+          : defaultFilesMaxDownload
+      ),
+    10
+  );
+  files.maxDownloadBytes = Number.isInteger(parsedFilesMaxDownload) && parsedFilesMaxDownload > 0
+    ? Math.min(maxUploadCeiling, parsedFilesMaxDownload)
+    : defaultFilesMaxDownload;
+
+  const defaultFilesMaxUpload = isCustomApiBase
+    ? TELEGRAM_LOCAL_DEFAULT_DOWNLOAD_BYTES
+    : DEFAULT_DOCUMENT_MAX_BYTES;
+  const hasExplicitFilesMaxUpload =
+    Boolean(getEnv('TGSYNC_FILES_MAX_UPLOAD_BYTES').trim()) ||
+    overrides.files?.maxUploadBytes != null ||
+    localCfg.files?.maxUploadBytes != null;
+  const parsedFilesMaxUpload = Number.parseInt(
+    getEnv('TGSYNC_FILES_MAX_UPLOAD_BYTES') ||
+      String(
+        hasExplicitFilesMaxUpload
+          ? (files.maxUploadBytes ?? defaultFilesMaxUpload)
+          : defaultFilesMaxUpload
+      ),
+    10
+  );
+  files.maxUploadBytes = Number.isInteger(parsedFilesMaxUpload) && parsedFilesMaxUpload > 0
+    ? Math.min(maxDownloadCeiling, parsedFilesMaxUpload)
+    : defaultFilesMaxUpload;
+
+  const parsedFilesMaxState = Number.parseInt(String(files.maxStateEntries ?? 100), 10);
+  files.maxStateEntries = Number.isInteger(parsedFilesMaxState) && parsedFilesMaxState >= 10
+    ? Math.min(500, parsedFilesMaxState)
+    : 100;
+
   return {
     version: APP_VERSION,
     rootDir: overrides.rootDir ?? ROOT_DIR,
@@ -663,6 +762,7 @@ export function loadConfig(overrides = {}) {
     video,
     document,
     outbound,
+    files,
     daemon,
     routing,
     registry,
