@@ -238,11 +238,14 @@ export function loadGlobalRegistry(configOrOptions = {}) {
   const resolvedRegistryDir = resolveRealTargetPath(registryDir);
   const transportsFile = path.join(registryDir, 'transports.json');
   const projectsFile = path.join(registryDir, 'projects.json');
+  const rolesFile = path.join(registryDir, 'roles.json');
   const historyFile = path.join(registryDir, 'history.jsonl');
+  const profilesDir = path.join(path.dirname(registryDir), 'profiles');
   const machineLocal = loadMachineLocalConfig(opts.machineLocalFile);
 
   const transportsDoc = readJsonSafe(transportsFile, null);
   const projectsDoc = readJsonSafe(projectsFile, null);
+  const rolesDoc = readJsonSafe(rolesFile, null);
   const available = Boolean(
     opts.enabled &&
       transportsDoc &&
@@ -277,7 +280,9 @@ export function loadGlobalRegistry(configOrOptions = {}) {
     resolvedRegistryDir,
     transportsFile,
     projectsFile,
+    rolesFile,
     historyFile,
+    profilesDir,
     machineLocalFile: opts.machineLocalFile,
     transportsDoc: transportsDoc ?? { schema_version: REGISTRY_SCHEMA_VERSION, transports: {} },
     projectsDoc: projectsDoc ?? {
@@ -285,6 +290,10 @@ export function loadGlobalRegistry(configOrOptions = {}) {
       defaults,
       projects: {},
     },
+    rolesDoc: rolesDoc && typeof rolesDoc === 'object' ? rolesDoc : null,
+    roles: rolesDoc?.roles && typeof rolesDoc.roles === 'object' ? rolesDoc.roles : {},
+    roleSettings:
+      rolesDoc?.settings && typeof rolesDoc.settings === 'object' ? rolesDoc.settings : {},
     transports:
       transportsDoc?.transports && typeof transportsDoc.transports === 'object'
         ? transportsDoc.transports
@@ -537,6 +546,13 @@ export function findTelegramTopicInRegistry({ chatId, messageThreadId }, config 
           projectId,
           projectName: project.name || projectId,
           repoSlug: project.repo_slug ?? null,
+          defaultRole:
+            typeof project.default_role === 'string' && project.default_role.trim()
+              ? project.default_role.trim()
+              : typeof registry.defaults?.default_role === 'string' &&
+                  registry.defaults.default_role.trim()
+                ? registry.defaults.default_role.trim()
+                : '',
           workspacePath: workspacePath || '',
           bindingId: ch.binding_id || `${ch.transport}:${threadNum}`,
           transportId: ch.transport,
@@ -1117,4 +1133,151 @@ export function formatRegistrySummary(config = {}) {
   const projectCount = Object.keys(reg.projects).length;
   const tgBindings = listTelegramRegistryTopics(config).length;
   return `active · ${projectCount} projects / ${tgBindings} tg bindings · sync=${reg.effectiveSync.mode}`;
+}
+
+const VALID_ROLE_PROFILE_RE = /^[a-z0-9][a-z0-9_-]*$/i;
+
+function expandProfileHomePath(value) {
+  if (typeof value !== 'string') return String(value ?? '');
+  if (value === '~' || value.startsWith('~/')) {
+    return expandHomePath(value);
+  }
+  return value;
+}
+
+/**
+ * Resolves the active session's default role & isolated MCP profile from the global registry
+ * (Telegram topic binding -> workspace project match -> roles.json workspace_markers -> default).
+ */
+export function resolveSessionRole({ chatId = null, messageThreadId = null, cwd = '' } = {}, config = {}) {
+  const reg = loadGlobalRegistry(config);
+  if (!reg.enabled) {
+    return { roleId: '', profileName: '', source: 'disabled' };
+  }
+
+  const pickProfile = (roleId, source) => {
+    const clean = typeof roleId === 'string' ? roleId.trim() : '';
+    if (!clean || !VALID_ROLE_PROFILE_RE.test(clean)) {
+      return { roleId: '', profileName: '', source: 'none' };
+    }
+    const spec = reg.roles?.[clean];
+    const profileCandidate =
+      typeof spec?.mcp_profile === 'string' && VALID_ROLE_PROFILE_RE.test(spec.mcp_profile.trim())
+        ? spec.mcp_profile.trim()
+        : clean;
+    return { roleId: clean, profileName: profileCandidate, source };
+  };
+
+  if (chatId != null && messageThreadId != null && reg.available) {
+    const topicHit = findTelegramTopicInRegistry({ chatId, messageThreadId }, config);
+    if (topicHit?.active && topicHit.defaultRole) {
+      return pickProfile(topicHit.defaultRole, `topic:${topicHit.projectId}`);
+    }
+  }
+
+  if (cwd && reg.available) {
+    const pid = resolveProjectIdForWorkspace(cwd, reg);
+    const project = pid ? reg.projects?.[pid] : null;
+    if (project && typeof project.default_role === 'string' && project.default_role.trim()) {
+      return pickProfile(project.default_role, `project:${pid}`);
+    }
+  }
+
+  if (cwd && fs.existsSync(cwd) && reg.roles && Object.keys(reg.roles).length > 0) {
+    const markerHits = [];
+    for (const [roleId, spec] of Object.entries(reg.roles)) {
+      const markers = Array.isArray(spec?.triggers?.workspace_markers)
+        ? spec.triggers.workspace_markers
+        : [];
+      const matched = markers.some(
+        (m) => typeof m === 'string' && m.trim() && !m.includes('*') && fs.existsSync(path.join(cwd, m))
+      );
+      if (matched) markerHits.push(roleId);
+    }
+    if (markerHits.length === 1) {
+      return pickProfile(markerHits[0], `workspace_marker:${markerHits[0]}`);
+    }
+  }
+
+  const fallback =
+    (typeof reg.defaults?.default_role === 'string' && reg.defaults.default_role.trim()) ||
+    (typeof reg.roleSettings?.default_fallback_role === 'string' &&
+      reg.roleSettings.default_fallback_role.trim()) ||
+    '';
+  if (fallback) {
+    return pickProfile(fallback, 'fallback');
+  }
+  return { roleId: '', profileName: '', source: 'none' };
+}
+
+/**
+ * Loads isolated per-role MCP server definitions from
+ * `~/.gemini/config/profiles/<profileName>/mcp_config.json` and converts them
+ * to ACP `session/new` / `session/resume` `mcpServers[]` format.
+ * Fail-soft: returns `[]` if absent, empty, or invalid; rejects traversal names.
+ */
+export function loadRoleMcpServers(profileName, config = {}) {
+  const clean = typeof profileName === 'string' ? profileName.trim() : '';
+  if (!clean || !VALID_ROLE_PROFILE_RE.test(clean)) return [];
+
+  const reg = loadGlobalRegistry(config);
+  const profilesDir =
+    typeof config?.registry?.profilesDir === 'string' && config.registry.profilesDir.trim()
+      ? expandHomePath(config.registry.profilesDir.trim())
+      : reg.profilesDir;
+
+  const mcpFile = path.join(profilesDir, clean, 'mcp_config.json');
+  const raw = readJsonSafe(mcpFile, null);
+  const serversMap = raw?.mcpServers;
+  if (!serversMap || typeof serversMap !== 'object' || Array.isArray(serversMap)) {
+    return [];
+  }
+
+  const result = [];
+  for (const [name, spec] of Object.entries(serversMap)) {
+    if (!name || !spec || typeof spec !== 'object' || spec.disabled === true) continue;
+
+    if (typeof spec.command === 'string' && spec.command.trim()) {
+      const args = Array.isArray(spec.args)
+        ? spec.args.map((a) => expandProfileHomePath(String(a)))
+        : [];
+      const envEntries = [];
+      if (spec.env && typeof spec.env === 'object' && !Array.isArray(spec.env)) {
+        for (const [k, v] of Object.entries(spec.env)) {
+          if (typeof k === 'string' && k.trim()) {
+            envEntries.push({ name: k, value: expandProfileHomePath(v) });
+          }
+        }
+      }
+      result.push({
+        name,
+        command: expandProfileHomePath(spec.command.trim()),
+        args,
+        env: envEntries,
+      });
+      continue;
+    }
+
+    const url =
+      (typeof spec.url === 'string' && spec.url.trim()) ||
+      (typeof spec.serverUrl === 'string' && spec.serverUrl.trim()) ||
+      '';
+    if (url) {
+      const headers = [];
+      if (spec.headers && typeof spec.headers === 'object' && !Array.isArray(spec.headers)) {
+        for (const [k, v] of Object.entries(spec.headers)) {
+          if (typeof k === 'string' && k.trim()) {
+            headers.push({ name: k, value: String(v ?? '') });
+          }
+        }
+      }
+      result.push({
+        type: 'http',
+        name,
+        url,
+        headers,
+      });
+    }
+  }
+  return result;
 }

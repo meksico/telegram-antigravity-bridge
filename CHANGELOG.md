@@ -6,6 +6,14 @@ All notable changes to **TgSync** are documented in this file following [Semanti
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.11.0] — 2026-12-18
+
+### Added
+- **Per-Role Isolated MCP Profile Mounting (`REQ-ACP-018`):**
+  - Extended `src/registry.mjs` with `roles.json` loading, `defaultRole` on Telegram topic lookups, `resolveSessionRole({ chatId, messageThreadId, cwd })`, and `loadRoleMcpServers(profileName)` (strictly reading `~/.gemini/config/profiles/<profileName>/mcp_config.json`, converting stdio/HTTP definitions to ACP `mcpServers[]`, skipping `disabled: true`, rejecting traversal names, and failing soft when absent).
+  - Updated `ensureSession()` in `src/acp-daemon.mjs` to mount ONLY the active role's `mcpServers` on both `acpClient.newSession()` and `acpClient.resumeSession()`, preventing inactive roles' MCP tools and credentials from leaking across Telegram topics.
+  - Added `~/.gemini/config/profiles/` to `sensitiveFilePatterns` in `config.default.json` and added unit/integration tests in `test/registry.test.mjs`.
+
 ## [2.10.2] — 2026-12-17
 
 ### Fixed

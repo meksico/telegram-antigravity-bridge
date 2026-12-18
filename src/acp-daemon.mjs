@@ -27,6 +27,8 @@ import {
   bindTelegramTopicInRegistry,
   findTelegramTopicInRegistry,
   formatRegistrySummary,
+  loadRoleMcpServers,
+  resolveSessionRole,
 } from './registry.mjs';
 import { loadTopicsState } from './routing.mjs';
 import { makeTopicKey, removeDaemonPid, writeDaemonPid } from './runtime.mjs';
@@ -562,6 +564,10 @@ export function createAcpTelegramController({
     const existing = getTopicBinding(chatId, messageThreadId, stateDir);
     const cwd = overrideCwd || resolveInitialCwd(chatId, messageThreadId);
     const projectName = path.basename(cwd) || cwd;
+    const roleInfo = resolveSessionRole({ chatId, messageThreadId, cwd }, config);
+    const mcpServers = roleInfo.profileName
+      ? loadRoleMcpServers(roleInfo.profileName, config)
+      : [];
 
     if (!forceNew && existing?.sessionId && existing.cwd === cwd) {
       if (existing.editGrantSessionId && existing.editGrantSessionId === existing.sessionId) {
@@ -577,7 +583,11 @@ export function createAcpTelegramController({
       // Resume persisted session across daemon restarts
       resumingSessions.add(existing.sessionId);
       try {
-        const res = await acpClient.resumeSession({ sessionId: existing.sessionId, cwd });
+        const res = await acpClient.resumeSession({
+          sessionId: existing.sessionId,
+          cwd,
+          ...(mcpServers.length > 0 ? { mcpServers } : {}),
+        });
         liveSessions.add(existing.sessionId);
         sessionToTopic.set(existing.sessionId, topicKey);
         if (Array.isArray(res?.configOptions)) {
@@ -612,7 +622,10 @@ export function createAcpTelegramController({
       sessionEditGrants.delete(existing.sessionId);
       sessionZoneAGrants.delete(existing.sessionId);
     }
-    const created = await acpClient.newSession({ cwd });
+    const created = await acpClient.newSession({
+      cwd,
+      ...(mcpServers.length > 0 ? { mcpServers } : {}),
+    });
     const sessionId = String(created?.sessionId ?? '');
     if (!sessionId) {
       throw new Error('ACP session/new did not return a sessionId');
@@ -627,6 +640,7 @@ export function createAcpTelegramController({
         sessionId,
         cwd,
         projectName,
+        ...(roleInfo.roleId ? { roleId: roleInfo.roleId } : {}),
         editGrantSessionId: '',
         zoneAGrantSessionId: '',
         title: '',
