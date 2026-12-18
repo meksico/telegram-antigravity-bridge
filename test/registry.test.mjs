@@ -1047,3 +1047,100 @@ test('REQ-ACP-019: Telegram /role menu, /role <id>, inline callback & /status sw
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('REQ-ACP-019: /role on an unbound topic syncs .session_role_overrides.json for Role Gate hooks', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-role-override-sync-'));
+  const writeJson = (file, obj) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+  };
+  try {
+    const configDir = path.join(root, 'config');
+    const regDir = path.join(configDir, 'registry');
+    const profilesDir = path.join(configDir, 'profiles');
+    const stateDir = path.join(root, '.state');
+    const wsRoot = path.join(root, 'projects');
+    const unboundDir = path.join(wsRoot, 'scratch-unbound');
+    fs.mkdirSync(unboundDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+
+    writeJson(path.join(regDir, 'transports.json'), {
+      schema_version: '1.0',
+      transports: {
+        'tg-main': { provider: 'telegram', mode: 'forum_topics', scope: { chat_id: '-100889' }, enabled: true },
+      },
+    });
+    writeJson(path.join(regDir, 'roles.json'), {
+      schema_version: '1.0',
+      settings: { default_fallback_role: 'assistant' },
+      roles: {
+        dev: { label: 'Dev', summary: 'SDLC.', mcp_profile: 'dev', triggers: { workspace_markers: ['.git'] } },
+        assistant: { label: 'Assistant', summary: 'GWS.', mcp_profile: 'assistant', triggers: { workspace_markers: [] } },
+      },
+    });
+    writeJson(path.join(regDir, 'projects.json'), {
+      schema_version: '1.0',
+      defaults: { default_role: 'assistant', workspace_roots: [wsRoot], registry_sync: { mode: 'manual', remote: 'origin', branch: 'main' } },
+      projects: {},
+    });
+    fs.writeFileSync(path.join(regDir, 'history.jsonl'), '', 'utf8');
+    writeJson(path.join(profilesDir, 'dev', 'mcp_config.json'), {
+      mcpServers: { github: { command: 'npx', args: ['-y', '@mcp/github'] } },
+    });
+
+    const config = {
+      stateDir,
+      rootDir: root,
+      chatId: '-100889',
+      allowedUserIds: ['42'],
+      acp: { projectsRoot: wsRoot, defaultWorkspace: unboundDir, defaultMode: 'default', verbosity: 'compact' },
+      registry: { enabled: true, dir: regDir, machineLocalFile: path.join(root, 'machine.local.json'), syncMode: 'manual' },
+    };
+
+    const overrideFile = path.join(configDir, '.session_role_overrides.json');
+    let snapshotDuringNewSession = null;
+    const tgClient = {
+      async sendMessage() { return { message_id: 1 }; },
+      async editMessageText() { return { message_id: 1 }; },
+      async answerCallbackQuery() { return true; },
+      async sendChatAction() { return true; },
+    };
+    const acpClient = new EventEmitter();
+    acpClient.isAlive = () => true;
+    acpClient.getDiagnostics = () => ({ alive: true, pid: 3, initialized: true, serverInfo: { version: '1.0' } });
+    acpClient.ensureReady = async () => ({});
+    acpClient.onPermissionRequest = () => {};
+    acpClient.newSession = async () => {
+      // Simulate SessionStart hook reading .session_role_overrides.json during session/new
+      snapshotDuringNewSession = JSON.parse(fs.readFileSync(overrideFile, 'utf8'));
+      return { sessionId: 'sess-unbound-1', configOptions: [] };
+    };
+
+    const controller = createAcpTelegramController({
+      config,
+      tgClient,
+      acpClient,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+    });
+
+    await controller.processTelegramUpdate({
+      update_id: 10,
+      message: {
+        message_id: 10,
+        from: { id: 42 },
+        chat: { id: -100889, type: 'supergroup' },
+        message_thread_id: 999,
+        text: '/role dev',
+      },
+    });
+
+    const canonicalUnbound = fs.realpathSync(unboundDir);
+    assert.equal(snapshotDuringNewSession?.by_cwd?.[canonicalUnbound]?.role, 'dev');
+
+    const snapshotAfterNewSession = JSON.parse(fs.readFileSync(overrideFile, 'utf8'));
+    assert.equal(snapshotAfterNewSession.by_cwd?.[canonicalUnbound], undefined);
+    assert.equal(snapshotAfterNewSession.by_session?.['sess-unbound-1']?.role, 'dev');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

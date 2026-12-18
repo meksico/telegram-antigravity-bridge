@@ -1383,3 +1383,89 @@ export function loadRoleMcpServers(profileName, config = {}) {
   }
   return result;
 }
+
+const SESSION_ROLE_OVERRIDES_FILENAME = '.session_role_overrides.json';
+const MAX_SESSION_OVERRIDES = 100;
+const MAX_CWD_OVERRIDES = 50;
+
+/**
+ * Synchronizes topic-level role overrides to `~/.gemini/config/.session_role_overrides.json`
+ * (fail-soft, mode 0o600) so Antigravity's `role_gate_router.py` (`SessionStart`) and
+ * `role_tool_guard.py` (`PreToolUse`) stay aligned with TgSync's mounted MCP profile even on
+ * unbound topics where `default_role` cannot be persisted to `projects.json`.
+ */
+export function syncSessionRoleOverride(
+  { cwd = '', sessionId = '', roleId = '', clearCwd = false, ttlSeconds = 60 } = {},
+  config = {}
+) {
+  try {
+    const reg = loadGlobalRegistry(config);
+    if (!reg.enabled) return false;
+
+    const configRoot = path.dirname(reg.registryDir);
+    const overrideFile = path.join(configRoot, SESSION_ROLE_OVERRIDES_FILENAME);
+    const existing = readJsonSafe(overrideFile, {});
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const bySession =
+      existing?.by_session && typeof existing.by_session === 'object' && !Array.isArray(existing.by_session)
+        ? { ...existing.by_session }
+        : {};
+    const byCwd =
+      existing?.by_cwd && typeof existing.by_cwd === 'object' && !Array.isArray(existing.by_cwd)
+        ? { ...existing.by_cwd }
+        : {};
+
+    // Prune expired by_cwd hints.
+    for (const [k, entry] of Object.entries(byCwd)) {
+      const updated = Number(entry?.updated_at ?? 0);
+      const ttl = Number(entry?.ttl_seconds ?? 60);
+      if (!Number.isFinite(updated) || !Number.isFinite(ttl) || nowSec - updated > ttl) {
+        delete byCwd[k];
+      }
+    }
+
+    const cleanRole =
+      typeof roleId === 'string' && VALID_ROLE_PROFILE_RE.test(roleId.trim()) ? roleId.trim() : '';
+    const cleanSession = typeof sessionId === 'string' ? sessionId.trim() : '';
+    const cwdKey = cwd ? resolveCanonicalDir(cwd) || expandHomePath(cwd) : '';
+
+    if (cwdKey) {
+      if (clearCwd || !cleanRole) {
+        delete byCwd[cwdKey];
+      } else {
+        byCwd[cwdKey] = {
+          role: cleanRole,
+          updated_at: nowSec,
+          ttl_seconds: Math.max(5, Number(ttlSeconds) || 60),
+        };
+      }
+    }
+
+    if (cleanSession && cleanRole) {
+      bySession[cleanSession] = {
+        role: cleanRole,
+        updated_at: nowSec,
+      };
+    }
+
+    const trimMap = (obj, max) => {
+      const entries = Object.entries(obj);
+      if (entries.length <= max) return obj;
+      entries.sort((a, b) => Number(a[1]?.updated_at ?? 0) - Number(b[1]?.updated_at ?? 0));
+      return Object.fromEntries(entries.slice(-max));
+    };
+
+    writeJsonAtomic(
+      overrideFile,
+      {
+        by_session: trimMap(bySession, MAX_SESSION_OVERRIDES),
+        by_cwd: trimMap(byCwd, MAX_CWD_OVERRIDES),
+      },
+      0o600
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
