@@ -128,7 +128,11 @@ import {
   validateTelegramVideo,
 } from './video.mjs';
 import {
+  DEFAULT_VOICE_TRANSCRIBE_TIMEOUT_SECONDS,
   buildAcpAudioPromptBlocks,
+  buildAcpTranscribeOnlyPromptBlocks,
+  buildPreTranscribedVoicePrompt,
+  cleanAcpTranscriptOutput,
   detectLocalWhisperBinary,
   extensionForAudioMimeType,
   extractTelegramAudio,
@@ -136,6 +140,8 @@ import {
   formatDurationCompact,
   normalizeVoiceProvider,
   resolveVoiceExecutionMode,
+  selectFastTranscribeModel,
+  selectLowestThoughtLevel,
   transcribeWithLocalStt,
   validateTelegramAudio,
 } from './voice.mjs';
@@ -376,6 +382,10 @@ export function createAcpTelegramController({
   }
   const topicConfigOptions = new Map(); // topicKey -> latest ACP configOptions[]
   const activeTurns = new Map(); // topicKey -> turn state
+  const activeTranscribeSessions = new Map(); // sessionId -> { chunks: [], topicKey, cancelled }
+  const activeVoicePrep = new Map(); // topicKey -> { sessionId, cancelled, cancel }
+  const internalTranscribeSessionIds = new Set(); // hidden from /sessions
+  const voiceSttCwd = path.join(stateDir, 'voice-stt-cwd');
   const pendingPermissions = new Map(); // reqId -> permission record
   const sessionEditGrants = new Set(); // sessionIds with one-time workspace edit approval
   const sessionZoneAGrants = new Set(); // sessionIds with one-time Zone A command approval
@@ -541,6 +551,9 @@ export function createAcpTelegramController({
       enabled: true,
       provider: 'auto',
       echoTranscript: true,
+      acpPreTranscribe: true,
+      transcribeModel: '',
+      transcribeTimeoutSeconds: DEFAULT_VOICE_TRANSCRIBE_TIMEOUT_SECONDS,
       language: '',
       maxBytes: 20 * 1024 * 1024,
       maxDurationSeconds: 600,
@@ -587,11 +600,13 @@ export function createAcpTelegramController({
       `<b>Enabled:</b> ${voiceCfg.enabled ? '✅ Yes' : '🔇 No'}`,
       `<b>Provider:</b> <code>${escapeHtml(resolved.provider)}</code> (effective: <code>${escapeHtml(resolved.mode)}</code>)`,
       `<b>Transcript Echo:</b> ${resolved.echoTranscript ? '✅ ON' : '🔇 OFF'}`,
+      `<b>2-Step Fast Pre-Transcript:</b> ${resolved.acpPreTranscribe ? '✅ ON (transcript #1 → reply #2)' : '🔇 OFF (single-turn)'}`,
+      `<b>Pre-Transcribe Model:</b> <code>${escapeHtml(voiceCfg.transcribeModel || 'auto (fastest Gemini)')}</code>`,
       `<b>ACP Native Audio:</b> ${acpLabel}`,
       `<b>Local STT / Whisper:</b> ${sttLabel}`,
       `<b>Limits:</b> <code>${escapeHtml(formatBytesCompact(voiceCfg.maxBytes))}</code> · <code>${escapeHtml(formatDurationCompact(voiceCfg.maxDurationSeconds))}</code>`,
       '',
-      '<i>Tip: In <code>auto</code> mode, TgSync uses local STT when configured (instant pre-turn transcript + works on all models), otherwise native ACP audio with zero extra dependencies.</i>',
+      '<i>Tip: With 2-Step Fast Pre-Transcript enabled in ACP mode, TgSync immediately sends your transcript as Message #1 using a fast Gemini model while generating Message #2 in the main session.</i>',
     ];
 
     const providerRow = [
@@ -610,9 +625,18 @@ export function createAcpTelegramController({
       },
     ];
 
+    const preRow = [
+      {
+        text: resolved.acpPreTranscribe
+          ? '⚡ 2-Step Pre-Transcript: ON (Tap to Disable)'
+          : '⚡ 2-Step Pre-Transcript: OFF (Tap to Enable)',
+        callback_data: `ac:voice:pre:${resolved.acpPreTranscribe ? 'off' : 'on'}`,
+      },
+    ];
+
     return {
       html: lines.join('\n'),
-      replyMarkup: { inline_keyboard: [providerRow, echoRow] },
+      replyMarkup: { inline_keyboard: [providerRow, echoRow, preRow] },
     };
   }
 
@@ -621,6 +645,145 @@ export function createAcpTelegramController({
       sessionZoneAGrants.delete(sessionId);
     }
     upsertTopicBinding(chatId, messageThreadId, { zoneAGrantSessionId: '' }, stateDir);
+  }
+
+  /**
+   * Stage 1 of two-stage ACP voice pre-transcription (`REQ-ACP-023`):
+   * opens an ephemeral zero-MCP ACP session inside an isolated empty cwd, selects
+   * the fastest audio-capable Gemini model + lowest thinking effort, captures the
+   * verbatim transcript via `agent_message_chunk`, and closes the session cleanly.
+   */
+  async function transcribeWithAcp({
+    audioBuffer,
+    mimeType = 'audio/ogg',
+    duration = 0,
+    language = '',
+    voiceConfig = {},
+    topicKey = '',
+    prepEntry = null,
+  } = {}) {
+    const startedAt = Date.now();
+    fs.mkdirSync(voiceSttCwd, { recursive: true, mode: 0o700 });
+
+    const created = await acpClient.newSession({ cwd: voiceSttCwd, mcpServers: [] });
+    const sessionId = String(created?.sessionId ?? '');
+    if (!sessionId) {
+      throw new Error('ACP session/new for pre-transcription did not return a sessionId');
+    }
+
+    internalTranscribeSessionIds.add(sessionId);
+    const entry = { chunks: [], topicKey, cancelled: false };
+    activeTranscribeSessions.set(sessionId, entry);
+    if (prepEntry) {
+      prepEntry.sessionId = sessionId;
+    }
+
+    let timeoutTimer = null;
+    try {
+      if (prepEntry?.cancelled) {
+        return { cancelled: true, text: '', engine: '', elapsedMs: Date.now() - startedAt };
+      }
+
+      const initialOptions = Array.isArray(created?.configOptions) ? created.configOptions : [];
+      const currentModelVal = extractConfigValue(initialOptions, 'model');
+      const modelOpt = findConfigOption(initialOptions, 'model');
+      const currentModelMeta = (modelOpt?.options ?? []).find((o) => o?.value === currentModelVal);
+      let selectedModelLabel = String(currentModelMeta?.name || currentModelVal || '').trim();
+
+      const pickedModel = selectFastTranscribeModel(initialOptions, voiceConfig.transcribeModel);
+      if (pickedModel) {
+        selectedModelLabel = pickedModel.name || pickedModel.value;
+        if (pickedModel.value !== currentModelVal && typeof acpClient.setConfigOption === 'function') {
+          try {
+            await acpClient.setConfigOption({
+              sessionId,
+              configId: 'model',
+              value: pickedModel.value,
+            });
+          } catch (err) {
+            console.error(
+              `[tgsync] Pre-transcribe model override (${pickedModel.value}) failed:`,
+              err?.message || err
+            );
+            selectedModelLabel = String(currentModelMeta?.name || currentModelVal || '').trim();
+          }
+        }
+      }
+
+      const currentThoughtVal = extractConfigValue(initialOptions, 'thought_level');
+      const lowestThought = selectLowestThoughtLevel(initialOptions);
+      if (
+        lowestThought &&
+        lowestThought !== currentThoughtVal &&
+        typeof acpClient.setConfigOption === 'function'
+      ) {
+        try {
+          await acpClient.setConfigOption({
+            sessionId,
+            configId: 'thought_level',
+            value: lowestThought,
+          });
+        } catch (err) {
+          console.error(
+            `[tgsync] Pre-transcribe thought_level override (${lowestThought}) failed:`,
+            err?.message || err
+          );
+        }
+      }
+
+      if (prepEntry?.cancelled) {
+        return { cancelled: true, text: '', engine: selectedModelLabel || 'ACP Gemini', elapsedMs: Date.now() - startedAt };
+      }
+
+      const promptBlocks = buildAcpTranscribeOnlyPromptBlocks({
+        audioBuffer,
+        mimeType,
+        duration,
+        language,
+      });
+
+      const timeoutSeconds =
+        Number.isFinite(Number(voiceConfig.transcribeTimeoutSeconds)) &&
+        Number(voiceConfig.transcribeTimeoutSeconds) > 0
+          ? Number(voiceConfig.transcribeTimeoutSeconds)
+          : DEFAULT_VOICE_TRANSCRIBE_TIMEOUT_SECONDS;
+      const timeoutMs = Math.max(5000, Math.round(timeoutSeconds * 1000));
+
+      const timeoutPromise = new Promise((_, reject) => {
+        timeoutTimer = setTimeout(() => {
+          acpClient.cancel({ sessionId }).catch(() => {});
+          reject(new Error(`ACP pre-transcription timed out after ${timeoutSeconds}s`));
+        }, timeoutMs);
+      });
+
+      await Promise.race([
+        acpClient.prompt({ sessionId, prompt: promptBlocks }),
+        timeoutPromise,
+      ]);
+
+      if (prepEntry?.cancelled || entry.cancelled) {
+        return { cancelled: true, text: '', engine: selectedModelLabel || 'ACP Gemini', elapsedMs: Date.now() - startedAt };
+      }
+
+      const text = cleanAcpTranscriptOutput(entry.chunks.join(''));
+      return {
+        cancelled: false,
+        text,
+        engine: selectedModelLabel || 'ACP Gemini',
+        elapsedMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      if (prepEntry?.cancelled || entry.cancelled) {
+        return { cancelled: true, text: '', engine: '', elapsedMs: Date.now() - startedAt };
+      }
+      throw err;
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      activeTranscribeSessions.delete(sessionId);
+      if (typeof acpClient.closeSession === 'function') {
+        acpClient.closeSession({ sessionId }).catch(() => {});
+      }
+    }
   }
 
   function pruneOldMenus() {
@@ -2358,6 +2521,20 @@ export function createAcpTelegramController({
 
     const sessionId = String(params?.sessionId ?? '');
     if (!sessionId || resumingSessions.has(sessionId)) return;
+
+    // REQ-ACP-023: Capture Stage 1 ephemeral voice pre-transcription output cleanly
+    // without touching topic bindings, usage stats, or activeTurns.
+    const transcribeEntry = activeTranscribeSessions.get(sessionId);
+    if (transcribeEntry) {
+      if (kind === 'agent_message_chunk') {
+        const chunkText = update.content?.text;
+        if (typeof chunkText === 'string' && chunkText.length > 0) {
+          transcribeEntry.chunks.push(chunkText);
+        }
+      }
+      return;
+    }
+
     const topicKey = sessionToTopic.get(sessionId);
     if (!topicKey) return;
 
@@ -2505,7 +2682,9 @@ export function createAcpTelegramController({
     const options = Array.isArray(params.options) ? params.options : [];
     const toolCall = params.toolCall ?? {};
 
-    if (!topicKey) {
+    // Fail-closed: never allow ephemeral pre-transcription sessions or unbound sessions
+    // to execute tools or prompt Telegram for approvals (REQ-ACP-023).
+    if (!topicKey || activeTranscribeSessions.has(sessionId)) {
       acpClient.respondPermission(rpcMsg.id, { cancelled: true });
       return;
     }
@@ -3048,9 +3227,13 @@ export function createAcpTelegramController({
         if (zoneAUnlocked) grantBadges.push('⚡ <i>Zone A commands unlocked</i>');
         const grantSuffix = grantBadges.length > 0 ? ` (${grantBadges.join(', ')})` : '';
         const { voiceCfg, resolved: voiceResolved } = getVoiceState(binding);
+        const voicePreSuffix =
+          voiceResolved.mode === 'acp' && voiceResolved.echoTranscript && voiceResolved.acpPreTranscribe
+            ? ' (2-step)'
+            : '';
         const voiceSummary = !voiceCfg.enabled
           ? 'disabled'
-          : `${voiceResolved.provider} -> ${voiceResolved.mode} · echo ${voiceResolved.echoTranscript ? 'on' : 'off'}`;
+          : `${voiceResolved.provider} -> ${voiceResolved.mode} · echo ${voiceResolved.echoTranscript ? 'on' : 'off'}${voicePreSuffix}`;
         const videoCfg = getVideoConfig();
         const videoSummary = !videoCfg.enabled
           ? 'disabled'
@@ -3156,6 +3339,7 @@ export function createAcpTelegramController({
 
       case 'cancel': {
         const turn = activeTurns.get(topicKey);
+        const voicePrep = activeVoicePrep.get(topicKey);
         const topicPerms = Array.from(pendingPermissions.values()).filter((p) => p.topicKey === topicKey);
         for (const perm of topicPerms) {
           await resolvePermissionAction(perm.reqId, { cancelled: true });
@@ -3166,10 +3350,18 @@ export function createAcpTelegramController({
           topicActiveQuestion.delete(topicKey);
         }
 
+        if (voicePrep) {
+          voicePrep.cancelled = true;
+          await voicePrep.cancel().catch(() => {});
+        }
+
         if (turn) {
           turn.cancelled = true;
           turn.pendingGuidance = null;
           await acpClient.cancel({ sessionId: turn.sessionId });
+        }
+
+        if (turn || voicePrep) {
           await tgClient.sendMessage({
             chatId,
             messageThreadId,
@@ -3402,6 +3594,7 @@ export function createAcpTelegramController({
           verbosity: parentBinding.verbosity || '',
           voiceProvider: parentBinding.voiceProvider || '',
           voiceEchoTranscript: parentBinding.voiceEchoTranscript ?? null,
+          voiceAcpPreTranscribe: parentBinding.voiceAcpPreTranscribe ?? null,
           ...(parentRoleInfo.roleId
             ? { roleId: parentRoleInfo.roleId, roleOverride: parentRoleInfo.roleId }
             : {}),
@@ -3669,7 +3862,14 @@ export function createAcpTelegramController({
       case 'sessions': {
         try {
           const res = await acpClient.listSessions();
-          const sessions = (Array.isArray(res?.sessions) ? res.sessions : []).slice(0, 10);
+          const rawSessions = Array.isArray(res?.sessions) ? res.sessions : [];
+          const sessions = rawSessions
+            .filter((s) => {
+              const sid = String(s?.sessionId ?? '');
+              const scwd = String(s?.cwd ?? '');
+              return !internalTranscribeSessionIds.has(sid) && scwd !== voiceSttCwd;
+            })
+            .slice(0, 10);
           if (sessions.length === 0) {
             await tgClient.sendMessage({
               chatId,
@@ -4017,10 +4217,25 @@ export function createAcpTelegramController({
             });
             return { handled: true, command: 'voice' };
           }
+          if (
+            ['pretranscribe', 'pre', 'fast', '2step'].includes(argParts[0]) &&
+            ['on', 'off', 'true', 'false'].includes(argParts[1] ?? '')
+          ) {
+            const nextPre = argParts[1] === 'on' || argParts[1] === 'true';
+            upsertTopicBinding(chatId, messageThreadId, { voiceAcpPreTranscribe: nextPre }, stateDir);
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `✅ <b>2-step ACP voice pre-transcription</b> set to <code>${nextPre ? 'ON' : 'OFF'}</code>.`,
+              disableNotification: true,
+            });
+            return { handled: true, command: 'voice' };
+          }
           await tgClient.sendMessage({
             chatId,
             messageThreadId,
-            html: '⚠️ Usage: <code>/voice [auto|acp|stt]</code> or <code>/voice echo [on|off]</code>',
+            html:
+              '⚠️ Usage: <code>/voice [auto|acp|stt]</code>, <code>/voice echo [on|off]</code>, or <code>/voice pretranscribe [on|off]</code>',
             disableNotification: true,
           });
           return { handled: true, command: 'voice' };
@@ -4364,6 +4579,24 @@ export function createAcpTelegramController({
           }
           return { handled: true, kind: 'voice_echo', value: nextEcho };
         }
+        if (action === 'pre' && (val === 'on' || val === 'off')) {
+          const nextPre = val === 'on';
+          const updated = upsertTopicBinding(chatId, messageThreadId, { voiceAcpPreTranscribe: nextPre }, stateDir);
+          await tgClient.answerCallbackQuery({
+            callbackQueryId: cq.id,
+            text: `2-step pre-transcript: ${nextPre ? 'ON' : 'OFF'}`,
+          }).catch(() => {});
+          if (messageId) {
+            const menuPayload = buildVoiceMenuPayload(updated);
+            await tgClient.editMessageText({
+              chatId,
+              messageId,
+              html: menuPayload.html,
+              replyMarkup: menuPayload.replyMarkup,
+            }).catch(() => {});
+          }
+          return { handled: true, kind: 'voice_pretranscribe', value: nextPre };
+        }
         return { handled: true, kind: 'voice' };
       }
 
@@ -4577,7 +4810,8 @@ export function createAcpTelegramController({
       return fileNavUploadResult;
     }
 
-    // 0. Hybrid Voice-Note / Audio ingestion (REQ-ACP-011)
+    // 0. Hybrid Voice-Note / Audio ingestion (REQ-ACP-011 & REQ-ACP-023)
+    let preTranscribedVoiceMeta = null;
     const audioMeta = extractTelegramAudio(msg);
     if (audioMeta) {
       const binding = getTopicBinding(chatId, messageThreadId, stateDir);
@@ -4616,21 +4850,41 @@ export function createAcpTelegramController({
         return { handled: false, reason: 'voice_download_unsupported' };
       }
 
-      // Check if replying to a pending permission card in ACP audio mode (needs local STT text first)
-      if (resolved.mode === 'acp' && replyToId && !text) {
+      const willUseAcpPreTranscribe =
+        resolved.mode === 'acp' && resolved.echoTranscript && resolved.acpPreTranscribe;
+
+      let matchingPerm = null;
+      if (replyToId) {
         for (const perm of pendingPermissions.values()) {
           if (perm.messageId === replyToId && String(perm.chatId) === chatId) {
-            await tgClient.sendMessage({
-              chatId,
-              messageThreadId,
-              html:
-                '💡 <b>Voice replies to permission cards require local STT</b> (<code>/voice stt</code> with <code>TGSYNC_VOICE_STT_COMMAND</code>). ' +
-                'Tap a button on the card or reply with text.',
-              disableNotification: true,
-            }).catch(() => {});
-            return { handled: true, reason: 'voice_permission_requires_stt' };
+            matchingPerm = perm;
+            break;
           }
         }
+      }
+
+      // Single-turn ACP audio cannot extract text before routing to a permission card
+      if (resolved.mode === 'acp' && !willUseAcpPreTranscribe && matchingPerm && !text) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html:
+            '💡 <b>Voice replies to permission cards require 2-step ACP pre-transcription or local STT</b> ' +
+            '(<code>/voice pretranscribe on</code> or <code>/voice stt</code>). ' +
+            'Tap a button on the card or reply with text.',
+          disableNotification: true,
+        }).catch(() => {});
+        return { handled: true, reason: 'voice_permission_requires_stt' };
+      }
+
+      if (activeVoicePrep.has(topicKey) || (activeTurns.has(topicKey) && !matchingPerm)) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: '⏳ <b>A turn is already running in this chat.</b> Wait for it to finish, answer any pending permission card, or tap /cancel.',
+          disableNotification: true,
+        }).catch(() => {});
+        return { started: false, reason: 'busy' };
       }
 
       if (typeof tgClient.sendChatAction === 'function') {
@@ -4735,68 +4989,152 @@ export function createAcpTelegramController({
 
       if (resolved.mode === 'acp') {
         cleanupStreamedAudio();
-        const promptBlocks = buildAcpAudioPromptBlocks({
-          audioBuffer,
-          mimeType: audioMeta.mimeType,
-          caption: text,
-          duration: audioMeta.duration,
-          echoTranscript: resolved.echoTranscript,
-          language: voiceCfg.language,
-        });
-        return launchPromptTurn({ chatId, messageThreadId, promptBlocks });
-      }
+        if (willUseAcpPreTranscribe) {
+          await sendPrepStatus('🎙️ <b>Transcribing voice note…</b>');
+          const prepEntry = {
+            sessionId: '',
+            cancelled: false,
+            cancel: async () => {
+              prepEntry.cancelled = true;
+              if (prepEntry.sessionId) {
+                const active = activeTranscribeSessions.get(prepEntry.sessionId);
+                if (active) active.cancelled = true;
+                await acpClient.cancel({ sessionId: prepEntry.sessionId }).catch(() => {});
+              }
+            },
+          };
+          activeVoicePrep.set(topicKey, prepEntry);
 
-      // Local STT path: transcribe -> optionally echo transcript immediately -> route into normal text flow
-      let sttResult;
-      try {
-        sttResult = await transcribeVoice({
-          audioBuffer,
-          audioFilePath: streamedAudioPath,
-          mimeType: audioMeta.mimeType,
-          fileName: audioMeta.fileName,
-          voiceConfig: voiceCfg,
-          detectedBinary,
-        });
-      } catch (err) {
-        await clearPrepStatus();
-        await tgClient.sendMessage({
-          chatId,
-          messageThreadId,
-          html: `❌ <b>Voice transcription failed:</b> <code>${escapeHtml(err?.message || err)}</code>`,
-          disableNotification: true,
-        }).catch(() => {});
-        return { handled: false, reason: 'voice_stt_error' };
-      } finally {
-        cleanupStreamedAudio();
-      }
+          let acpSttResult = null;
+          let acpSttError = null;
+          try {
+            acpSttResult = await transcribeWithAcp({
+              audioBuffer,
+              mimeType: audioMeta.mimeType,
+              duration: audioMeta.duration,
+              language: voiceCfg.language,
+              voiceConfig: voiceCfg,
+              topicKey,
+              prepEntry,
+            });
+          } catch (err) {
+            acpSttError = err;
+            console.error('[tgsync] Stage 1 ACP voice pre-transcription failed; falling back:', err?.message || err);
+          } finally {
+            activeVoicePrep.delete(topicKey);
+            await clearPrepStatus();
+          }
 
-      await clearPrepStatus();
-      const transcript = String(sttResult?.text ?? '').trim();
-      if (!transcript) {
-        await tgClient.sendMessage({
-          chatId,
-          messageThreadId,
-          html: '⚠️ <b>Voice message transcript was empty.</b> Please try speaking closer to the mic or send text.',
-          disableNotification: true,
-        }).catch(() => {});
-        return { handled: true, reason: 'voice_empty' };
-      }
+          if (acpSttResult?.cancelled || prepEntry.cancelled) {
+            return { handled: true, reason: 'voice_cancelled' };
+          }
 
-      if (resolved.echoTranscript) {
-        await tgClient.sendMessage({
-          chatId,
-          messageThreadId,
-          html: formatVoiceTranscriptHtml({
-            workspaceLabel,
-            transcript,
+          const preTranscript = String(acpSttResult?.text ?? '').trim();
+          if (preTranscript) {
+            // Immediately deliver Message #1 so the user can read/verify while Stage 2 runs
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: formatVoiceTranscriptHtml({
+                workspaceLabel,
+                transcript: preTranscript,
+                duration: audioMeta.duration,
+                engine: acpSttResult?.engine || 'ACP Gemini',
+              }),
+              disableNotification: true,
+            }).catch(() => {});
+
+            preTranscribedVoiceMeta = {
+              transcript: preTranscript,
+              caption: text,
+              duration: audioMeta.duration,
+            };
+            text = text ? `${preTranscript}\n\n${text}` : preTranscript;
+          } else if (matchingPerm) {
+            const detail = acpSttError ? ` (${escapeHtml(acpSttError.message || acpSttError)})` : '';
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `⚠️ <b>Could not transcribe voice reply for permission card${detail}.</b> Please tap a button or reply with text.`,
+              disableNotification: true,
+            }).catch(() => {});
+            return { handled: false, reason: 'voice_pretranscribe_error' };
+          } else {
+            // Graceful fallback to single-turn native ACP audio so the voice note is never lost
+            const fallbackBlocks = buildAcpAudioPromptBlocks({
+              audioBuffer,
+              mimeType: audioMeta.mimeType,
+              caption: text,
+              duration: audioMeta.duration,
+              echoTranscript: resolved.echoTranscript,
+              language: voiceCfg.language,
+            });
+            return launchPromptTurn({ chatId, messageThreadId, promptBlocks: fallbackBlocks });
+          }
+        } else {
+          const promptBlocks = buildAcpAudioPromptBlocks({
+            audioBuffer,
+            mimeType: audioMeta.mimeType,
+            caption: text,
             duration: audioMeta.duration,
-            engine: sttResult?.engine || 'local STT',
-          }),
-          disableNotification: true,
-        }).catch(() => {});
-      }
+            echoTranscript: resolved.echoTranscript,
+            language: voiceCfg.language,
+          });
+          return launchPromptTurn({ chatId, messageThreadId, promptBlocks });
+        }
+      } else {
+        // Local STT path: transcribe -> optionally echo transcript immediately -> route into normal text flow
+        let sttResult;
+        try {
+          sttResult = await transcribeVoice({
+            audioBuffer,
+            audioFilePath: streamedAudioPath,
+            mimeType: audioMeta.mimeType,
+            fileName: audioMeta.fileName,
+            voiceConfig: voiceCfg,
+            detectedBinary,
+          });
+        } catch (err) {
+          await clearPrepStatus();
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `❌ <b>Voice transcription failed:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: false, reason: 'voice_stt_error' };
+        } finally {
+          cleanupStreamedAudio();
+        }
 
-      text = text ? `${transcript}\n\n${text}` : transcript;
+        await clearPrepStatus();
+        const transcript = String(sttResult?.text ?? '').trim();
+        if (!transcript) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '⚠️ <b>Voice message transcript was empty.</b> Please try speaking closer to the mic or send text.',
+            disableNotification: true,
+          }).catch(() => {});
+          return { handled: true, reason: 'voice_empty' };
+        }
+
+        if (resolved.echoTranscript) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: formatVoiceTranscriptHtml({
+              workspaceLabel,
+              transcript,
+              duration: audioMeta.duration,
+              engine: sttResult?.engine || 'local STT',
+            }),
+            disableNotification: true,
+          }).catch(() => {});
+        }
+
+        text = text ? `${transcript}\n\n${text}` : transcript;
+      }
     }
 
     // 0b. Telegram Video / Video-Note / Animation / Video-Document ingestion (REQ-ACP-012)
@@ -5198,7 +5536,11 @@ export function createAcpTelegramController({
     }
 
     if (text) {
-      const promptText = !audioMeta ? rewriteInboundSlashCommand(text, commandRegistry) : text;
+      const promptText = preTranscribedVoiceMeta
+        ? buildPreTranscribedVoicePrompt(preTranscribedVoiceMeta)
+        : !audioMeta
+          ? rewriteInboundSlashCommand(text, commandRegistry)
+          : text;
       promptBlocks.push({ type: 'text', text: promptText });
     } else if (promptBlocks.length > 0) {
       promptBlocks.push({ type: 'text', text: 'Analyze this image and help me with it.' });
@@ -5223,6 +5565,12 @@ export function createAcpTelegramController({
     for (const [reqId] of pendingPermissions) {
       await resolvePermissionAction(reqId, { cancelled: true }).catch(() => {});
     }
+    for (const prep of activeVoicePrep.values()) {
+      prep.cancelled = true;
+      await prep.cancel().catch(() => {});
+    }
+    activeVoicePrep.clear();
+    activeTranscribeSessions.clear();
     for (const turn of activeTurns.values()) {
       turn.cancelled = true;
       await cleanupWorkingStatus(turn).catch(() => {});
@@ -5247,6 +5595,9 @@ export function createAcpTelegramController({
     shutdown,
     _internal: {
       activeTurns,
+      activeVoicePrep,
+      activeTranscribeSessions,
+      internalTranscribeSessionIds,
       pendingPermissions,
       sessionEditGrants,
       sessionZoneAGrants,

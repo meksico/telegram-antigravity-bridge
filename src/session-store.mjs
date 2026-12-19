@@ -72,6 +72,7 @@ export function upsertTopicBinding(chatId, messageThreadId = null, patch = {}, s
     verbosity: '',
     voiceProvider: '',
     voiceEchoTranscript: null,
+    voiceAcpPreTranscribe: null,
     topicName: '',
     topicNameSource: '',
     topicIconColor: null,

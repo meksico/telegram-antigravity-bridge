@@ -1189,6 +1189,7 @@ test('REQ-ACP-011 (#18): hybrid voice notes support native ACP audio, /voice con
         enabled: true,
         provider: 'auto',
         echoTranscript: true,
+        acpPreTranscribe: false,
         language: 'uk',
         maxBytes: 20 * 1024 * 1024,
         maxDurationSeconds: 600,
@@ -1932,5 +1933,303 @@ test('REQ-ACP-004: completed/resolved ask_question updates never re-trigger stal
     assert.ok(tgCold.sent.some((m) => m.html.includes('Resumed and done.')));
   } finally {
     fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-023: two-stage fast ACP voice pre-transcription echoes Message #1 immediately, guards permissions, hides from /sessions, supports /voice toggle, permission reply, fallback & /cancel', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-prevoice-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-ws-prevoice-'));
+  try {
+    const tg = createMockTgClient();
+    tg.getFile = async ({ fileId }) => ({ file_path: `voice/${fileId}.ogg` });
+    tg.downloadFileBuffer = async () => Buffer.from('fake-ogg-opus-bytes');
+
+    const acp = createMockAcpClient();
+    acp.agentCapabilities = { promptCapabilities: { image: true, audio: true } };
+    const closedSessions = [];
+    acp.closeSession = async ({ sessionId }) => {
+      closedSessions.push(sessionId);
+    };
+
+    const flashConfigOptions = [
+      {
+        id: 'model',
+        name: 'Model',
+        currentValue: 'gemini-neon-high',
+        options: [
+          { value: 'gemini-neon-high', name: 'Gemini Neon (High)' },
+          { value: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite' },
+          { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        currentValue: 'high',
+        options: [
+          { value: 'high', name: 'High' },
+          { value: 'low', name: 'Low' },
+        ],
+      },
+      {
+        id: 'mode',
+        name: 'Mode',
+        currentValue: 'default',
+        options: [{ value: 'default', name: 'Default' }],
+      },
+    ];
+
+    let sessionSeq = 0;
+    const voiceSttCwd = path.join(tmpState, 'voice-stt-cwd');
+    acp.newSession = async (params) => {
+      acp.calls.newSession.push(params);
+      const sid = `sess-${++sessionSeq}`;
+      return { sessionId: sid, configOptions: structuredClone(flashConfigOptions) };
+    };
+
+    let stage1Behavior = 'success';
+    const stage2Resolvers = [];
+    let stage1HoldResolve = null;
+
+    acp.prompt = (params) => {
+      acp.calls.prompt.push(params);
+      const isStage1 =
+        Array.isArray(params.prompt) &&
+        params.prompt[0]?.type === 'audio' &&
+        /Output ONLY the plain transcript text/.test(params.prompt[1]?.text || '');
+
+      if (isStage1) {
+        if (stage1Behavior === 'error') {
+          return Promise.reject(new Error('transient transcribe error'));
+        }
+        if (stage1Behavior === 'hold') {
+          return new Promise((resolve) => {
+            stage1HoldResolve = resolve;
+          });
+        }
+        return (async () => {
+          // Simulate an unexpected permission request during Stage 1 — must be auto-cancelled!
+          await acp.triggerPermission({
+            id: `rpc-stage1-perm-${params.sessionId}`,
+            method: 'session/request_permission',
+            params: {
+              sessionId: params.sessionId,
+              toolCall: { name: 'run_command', kind: 'execute', args: { CommandLine: 'ls' } },
+              options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+            },
+          });
+          acp.emit('session_update', {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: '🎙️ **Расшифровка:** «Привет, проверь тесты пожалуйста»' },
+            },
+          });
+          return { stopReason: 'end_turn' };
+        })();
+      }
+
+      return new Promise((resolve) => {
+        stage2Resolvers.push({ params, resolve });
+      });
+    };
+
+    const config = {
+      version: '2.17.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '999',
+      allowedUserIds: ['999'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        verbosity: 'quiet',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+      },
+      voice: {
+        enabled: true,
+        provider: 'auto',
+        echoTranscript: true,
+        acpPreTranscribe: true,
+        transcribeModel: '',
+        transcribeTimeoutSeconds: 30,
+        language: 'ru',
+        maxBytes: 20 * 1024 * 1024,
+        maxDurationSeconds: 600,
+        sttCommand: '',
+        sttTimeoutSeconds: 60,
+      },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+      detectWhisperBinary: () => '',
+    });
+
+    // 1. Two-stage ACP voice flow: Message #1 transcript arrives BEFORE Stage 2 resolves!
+    const voiceTurn = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      voice: { file_id: 'v-2step-1', mime_type: 'audio/ogg; codecs=opus', duration: 48, file_size: 24000 },
+      caption: 'быстро',
+    });
+    assert.equal(voiceTurn.started, true);
+
+    // Stage 1 session used isolated voice-stt-cwd, zero MCP servers, fastest Gemini + low effort, and closed!
+    assert.equal(acp.calls.newSession[0].cwd, voiceSttCwd);
+    assert.deepEqual(acp.calls.newSession[0].mcpServers, []);
+    assert.ok(
+      acp.calls.setConfigOption.some((c) => c.sessionId === 'sess-1' && c.configId === 'model' && c.value === 'gemini-2.5-flash-lite'),
+      'Stage 1 must pick fastest Gemini Flash Lite model'
+    );
+    assert.ok(
+      acp.calls.setConfigOption.some((c) => c.sessionId === 'sess-1' && c.configId === 'thought_level' && c.value === 'low'),
+      'Stage 1 must lower thought_level to low'
+    );
+    assert.ok(closedSessions.includes('sess-1'), 'Stage 1 ephemeral session must be closed immediately');
+
+    // Permission request during Stage 1 was auto-cancelled and NEVER prompted Telegram!
+    assert.ok(
+      acp.calls.respondPermission.some((r) => r.rpcId === 'rpc-stage1-perm-sess-1' && r.payload.cancelled === true),
+      'Stage 1 permission request must be auto-cancelled'
+    );
+    assert.equal(tg.sent.some((m) => m.html.includes('Approval Required')), false);
+
+    // Message #1 (transcript) is ALREADY delivered to Telegram while Stage 2 is still running!
+    const msg1 = tg.sent.find((m) => m.html.includes('🎙️ <b>Transcript</b>'));
+    assert.ok(msg1, 'Message #1 transcript must arrive immediately before Stage 2 finishes');
+    assert.ok(msg1.html.includes('Привет, проверь тесты пожалуйста'));
+    assert.ok(msg1.html.includes('Gemini 2.5 Flash Lite'));
+    assert.ok(msg1.html.includes('48s'));
+
+    // Stage 2 prompt on main session (sess-2) is text-only (no audio re-upload) and instructs not to repeat header
+    const stage2Prompt = stage2Resolvers[0].params.prompt;
+    assert.equal(stage2Prompt.length, 1);
+    assert.equal(stage2Prompt[0].type, 'text');
+    assert.match(stage2Prompt[0].text, /ALREADY been sent to the user/);
+    assert.match(stage2Prompt[0].text, /Привет, проверь тесты пожалуйста/);
+    assert.match(stage2Prompt[0].text, /быстро/);
+
+    // Complete Stage 2 and verify Message #2 arrives cleanly
+    acp.emit('session_update', {
+      sessionId: 'sess-2',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Все тесты зелёные.' },
+      },
+    });
+    stage2Resolvers.shift().resolve({ stopReason: 'end_turn' });
+    await voiceTurn.turnPromise;
+    assert.ok(tg.sent.some((m) => m.html.includes('Все тесты зелёные.')));
+
+    // 2. /sessions hides internal Stage 1 transcription sessions (both by ID and by voice-stt-cwd)
+    acp.listSessions = async () => ({
+      sessions: [
+        { sessionId: 'sess-1', cwd: voiceSttCwd, title: 'Internal transcribe 1' },
+        { sessionId: 'sess-old-transcribe', cwd: voiceSttCwd, title: 'Old transcribe before restart' },
+        { sessionId: 'sess-2', cwd: tmpWs, title: 'Main coding session' },
+      ],
+    });
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/sessions' });
+    const sessionsMsg = tg.sent.at(-1);
+    const sessionButtons = sessionsMsg.replyMarkup.inline_keyboard.flat().map((b) => b.text);
+    assert.equal(sessionButtons.length, 1);
+    assert.match(sessionButtons[0], /Main coding session/);
+
+    // 3. /status shows (2-step) and /voice menu toggles 2-step pre-transcription off & back on
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/status' });
+    assert.ok(tg.sent.at(-1).html.includes('<b>Voice:</b> <code>auto -&gt; acp · echo on (2-step)</code>'));
+
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/voice' });
+    const voiceMenu = tg.sent.at(-1);
+    assert.ok(voiceMenu.html.includes('2-Step Fast Pre-Transcript'));
+    assert.ok(
+      voiceMenu.replyMarkup.inline_keyboard.flat().some((b) => b.callback_data === 'ac:voice:pre:off'),
+      '/voice menu must expose 2-step pre-transcript toggle'
+    );
+    await ctrl.handleCallbackQuery({
+      id: 'cq-voice-pre-off',
+      from: { id: 999 },
+      message: { message_id: voiceMenu.message_id, chat: { id: 999, type: 'private' } },
+      data: 'ac:voice:pre:off',
+    });
+    assert.ok(tg.edited.at(-1).html.includes('2-Step Fast Pre-Transcript:</b> 🔇 OFF'));
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/voice pretranscribe on' });
+    assert.ok(tg.sent.at(-1).html.includes('2-step ACP voice pre-transcription</b> set to <code>ON</code>'));
+
+    // 4. Voice reply to pending permission card works in 2-step ACP mode
+    const mainTurn = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      text: 'Run cleanup',
+    });
+    await acp.triggerPermission({
+      id: 'rpc-perm-voice-2step',
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-2',
+        toolCall: { name: 'run_command', kind: 'execute', args: { CommandLine: 'rm -rf build' } },
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+      },
+    });
+    const permCard = tg.sent.find((m) => m.html.includes('rm -rf build'));
+    const permVoiceReply = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      reply_to_message: { message_id: permCard.message_id },
+      voice: { file_id: 'v-perm-2step', mime_type: 'audio/ogg', duration: 3, file_size: 4000 },
+    });
+    assert.equal(permVoiceReply.kind, 'permission_reply');
+    assert.deepEqual(acp.calls.respondPermission.at(-1), {
+      rpcId: 'rpc-perm-voice-2step',
+      payload: { optionId: 'deny' },
+    });
+    stage2Resolvers.shift().resolve({ stopReason: 'end_turn' });
+    await mainTurn.turnPromise;
+    // Resolve follow-up guidance turn and wait for activeTurns to clear
+    const followUpTurn = ctrl._internal.activeTurns.get('999::root');
+    stage2Resolvers.shift().resolve({ stopReason: 'end_turn' });
+    if (followUpTurn?.turnPromise) await followUpTurn.turnPromise;
+    else await new Promise((r) => setTimeout(r, 15));
+
+    // 5. Graceful fallback to single-turn ACP audio when Stage 1 fails
+    stage1Behavior = 'error';
+    const fallbackTurn = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      voice: { file_id: 'v-fallback', mime_type: 'audio/ogg', duration: 6, file_size: 5000 },
+    });
+    assert.equal(fallbackTurn.started, true);
+    const fbPrompt = stage2Resolvers[0].params.prompt;
+    assert.equal(fbPrompt[0].type, 'audio', 'Fallback must send native ACP audio block');
+    stage2Resolvers.shift().resolve({ stopReason: 'end_turn' });
+    await fallbackTurn.turnPromise;
+
+    // 6. /cancel mid-Stage-1 cancels pre-transcription cleanly and never launches Stage 2
+    stage1Behavior = 'hold';
+    const pendingVoicePromise = ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      voice: { file_id: 'v-cancel', mime_type: 'audio/ogg', duration: 10, file_size: 6000 },
+    });
+    // Wait a tick for Stage 1 session to register in activeVoicePrep
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(ctrl._internal.activeVoicePrep.size, 1);
+    await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/cancel' });
+    stage1HoldResolve({ stopReason: 'cancelled' });
+    const cancelledRes = await pendingVoicePromise;
+    assert.equal(cancelledRes.reason, 'voice_cancelled');
+    assert.equal(stage2Resolvers.length, 0, 'Cancelled pre-transcription must never launch Stage 2');
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
