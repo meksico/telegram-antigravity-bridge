@@ -6,6 +6,14 @@ All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.16.1] — 2026-12-19
+
+### Fixed
+- **`/fork` Parent Topic Icon Inheritance & Renamed-Topic Title Preservation (`REQ-ACP-021`):**
+  - Removed the hardcoded `🔥` prefix from `buildForkTopicName()` (`src/fork.mjs`): forked Telegram Forum Topics now use clean `<Topic>-<5charID>` format (e.g., `AL-AS2Rs`, or `AL-AS2Rs · <note>`) while inheriting the parent topic's exact Telegram Forum Topic icon (`icon_custom_emoji_id` and `icon_color`) via `createForumTopic` (`src/telegram.mjs`, `src/acp-daemon.mjs`), automatically retrying with `icon_color` alone if Telegram rejects a non-standard custom emoji.
+  - Fixed a Telegram Bot API stale-metadata bug where every regular message in a renamed forum topic carries the topic's original creation name in `reply_to_message.forum_topic_created` and overwrote previously saved `forum_topic_edited` renames (e.g., reverting `AL` back to `agentic-library`): added `extractLiveTopicMetaFromMessage()` and `mergeTopicMetadata()` (`src/fork.mjs`) plus persisted `topicNameSource`, `topicIconColor`, `topicIconCustomEmojiId`, and `topicIconSource` fields (`src/session-store.mjs`, `src/acp-daemon.mjs`) so authoritative `forum_topic_edited` renames and icon changes are never clobbered by historical creation metadata.
+  - Updated `stripForkDecorations()` to strip prior `-<ShortID>` suffixes on nested forks via `knownShortId` (plus legacy `🔥` branches) without truncating regular topic names or renamed branches, and expanded regression coverage in `test/fork.test.mjs`.
+
 ## [2.16.0] — 2026-12-18
 
 ### Added

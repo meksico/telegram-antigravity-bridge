@@ -48,8 +48,9 @@ import {
 import {
   buildForkTopicName,
   buildTelegramMessageDeepLink,
-  extractLiveTopicNameFromMessage,
+  extractLiveTopicMetaFromMessage,
   generateForkShortId,
+  mergeTopicMetadata,
   parseForkCommandArgs,
   resolveForkAnchorMessageId,
   stripForkDecorations,
@@ -344,7 +345,35 @@ export function createAcpTelegramController({
   const liveSessions = new Set(); // sessionIds currently loaded in live acpClient
   const resumingSessions = new Set(); // sessionIds currently replaying during resume
   const sessionToTopic = new Map(); // sessionId -> topicKey
-  const topicNames = new Map(); // topicKey -> latest known Telegram topic title
+  const topicMetaCache = new Map(); // topicKey -> { topicName, topicNameSource, topicIconColor, topicIconCustomEmojiId, topicIconSource }
+  function readStoredTopicMeta(key, binding = null) {
+    const cached = topicMetaCache.get(key);
+    const isAuthName = (s) => s === 'edited' || s === 'manual';
+    const isAuthIcon = (s) => s === 'edited' || s === 'manual';
+    const cachedNameAuth = isAuthName(cached?.topicNameSource);
+    const bindingNameAuth = isAuthName(binding?.topicNameSource);
+    const cachedIconAuth = isAuthIcon(cached?.topicIconSource);
+    const bindingIconAuth = isAuthIcon(binding?.topicIconSource);
+    return {
+      topicName: cachedNameAuth
+        ? cached.topicName
+        : bindingNameAuth
+          ? binding.topicName
+          : binding?.topicName || cached?.topicName || '',
+      topicNameSource: cachedNameAuth
+        ? cached.topicNameSource
+        : binding?.topicNameSource || cached?.topicNameSource || '',
+      topicIconColor: binding?.topicIconColor ?? cached?.topicIconColor ?? null,
+      topicIconCustomEmojiId: cachedIconAuth
+        ? cached.topicIconCustomEmojiId
+        : bindingIconAuth
+          ? binding.topicIconCustomEmojiId
+          : binding?.topicIconCustomEmojiId || cached?.topicIconCustomEmojiId || '',
+      topicIconSource: cachedIconAuth
+        ? cached.topicIconSource
+        : binding?.topicIconSource || cached?.topicIconSource || '',
+    };
+  }
   const topicConfigOptions = new Map(); // topicKey -> latest ACP configOptions[]
   const activeTurns = new Map(); // topicKey -> turn state
   const pendingPermissions = new Map(); // reqId -> permission record
@@ -2067,10 +2096,31 @@ export function createAcpTelegramController({
     liveSessions.add(sessionId);
     sessionToTopic.set(sessionId, topicKey);
 
+    const cachedMeta = topicMetaCache.get(topicKey);
+    const seedTopicMetaPatch = {};
+    if (cachedMeta) {
+      if (!existing?.topicName && cachedMeta.topicName) {
+        seedTopicMetaPatch.topicName = cachedMeta.topicName;
+        seedTopicMetaPatch.topicNameSource = cachedMeta.topicNameSource || '';
+      }
+      if (existing?.topicIconColor == null && cachedMeta.topicIconColor != null) {
+        seedTopicMetaPatch.topicIconColor = cachedMeta.topicIconColor;
+      }
+      if (
+        !existing?.topicIconCustomEmojiId &&
+        !existing?.topicIconSource &&
+        (cachedMeta.topicIconCustomEmojiId || cachedMeta.topicIconSource)
+      ) {
+        seedTopicMetaPatch.topicIconCustomEmojiId = cachedMeta.topicIconCustomEmojiId || '';
+        seedTopicMetaPatch.topicIconSource = cachedMeta.topicIconSource || '';
+      }
+    }
+
     const saved = upsertTopicBinding(
       chatId,
       messageThreadId,
       {
+        ...seedTopicMetaPatch,
         sessionId,
         cwd,
         projectName,
@@ -3224,14 +3274,23 @@ export function createAcpTelegramController({
           ? loadRoleMcpServers(parentRoleInfo.profileName, config)
           : [];
 
-        const liveTopicName = extractLiveTopicNameFromMessage(msg);
-        const rawParentName =
-          liveTopicName || topicNames.get(topicKey) || parentBinding.topicName || projectName || 'Chat';
-        const parentBaseName = stripForkDecorations(rawParentName) || projectName || 'Chat';
+        const resolvedParentMeta = mergeTopicMetadata(
+          readStoredTopicMeta(topicKey, parentBinding),
+          extractLiveTopicMetaFromMessage(msg)
+        );
+        const parentKnownForkShortId = String(parentBinding.forkShortId ?? '').trim();
+        const rawParentName = resolvedParentMeta.topicName || projectName || 'Chat';
+        const parentBaseName =
+          stripForkDecorations(rawParentName, { knownShortId: parentKnownForkShortId }) ||
+          projectName ||
+          'Chat';
+        const parentIconColor = resolvedParentMeta.topicIconColor;
+        const parentIconCustomEmojiId = resolvedParentMeta.topicIconCustomEmojiId;
         const forkShortId = generateForkShortId();
         const branchTitle = buildForkTopicName({
           baseName: rawParentName,
           shortId: forkShortId,
+          knownShortId: parentKnownForkShortId,
           note: forkNote,
         });
 
@@ -3287,6 +3346,8 @@ export function createAcpTelegramController({
 
         // Try creating a dedicated Telegram Forum Topic unless `/fork here` or chat explicitly disables forums
         let newThreadId = null;
+        let createdTopicMeta = null;
+        let usedParentCustomEmoji = Boolean(parentIconCustomEmojiId);
         let topicFallbackReason = '';
         const shouldAttemptNewTopic =
           forkMode !== 'inplace' &&
@@ -3295,12 +3356,35 @@ export function createAcpTelegramController({
 
         if (shouldAttemptNewTopic) {
           try {
-            const createdTopic = await tgClient.createForumTopic({
-              chatId,
-              name: branchTitle,
-            });
+            let createdTopic = null;
+            try {
+              createdTopic = await tgClient.createForumTopic({
+                chatId,
+                name: branchTitle,
+                ...(parentIconColor != null ? { iconColor: parentIconColor } : {}),
+                ...(parentIconCustomEmojiId ? { iconCustomEmojiId: parentIconCustomEmojiId } : {}),
+              });
+            } catch (iconErr) {
+              const errMsg = String(iconErr?.message || iconErr || '');
+              const isNonRetryableForumError =
+                /not a forum|not enough rights|have no rights|forbidden|chat not found/i.test(
+                  errMsg
+                );
+              if (parentIconCustomEmojiId && !isNonRetryableForumError) {
+                // Retry without custom emoji if Telegram rejects a non-standard premium icon
+                usedParentCustomEmoji = false;
+                createdTopic = await tgClient.createForumTopic({
+                  chatId,
+                  name: branchTitle,
+                  ...(parentIconColor != null ? { iconColor: parentIconColor } : {}),
+                });
+              } else {
+                throw iconErr;
+              }
+            }
             if (createdTopic?.message_thread_id != null) {
               newThreadId = Number(createdTopic.message_thread_id);
+              createdTopicMeta = createdTopic;
             }
           } catch (err) {
             topicFallbackReason = String(err?.message || err || 'topics_unavailable');
@@ -3340,16 +3424,31 @@ export function createAcpTelegramController({
 
         if (newThreadId != null) {
           const targetTopicKey = makeTopicKey(chatId, newThreadId);
+          const forkedIconColor =
+            createdTopicMeta?.icon_color != null
+              ? Number(createdTopicMeta.icon_color)
+              : parentIconColor;
+          const forkedIconCustomEmojiId = String(
+            createdTopicMeta?.icon_custom_emoji_id ??
+              (usedParentCustomEmoji ? parentIconCustomEmojiId : '')
+          ).trim();
+          const forkedTopicMeta = {
+            topicName: branchTitle,
+            topicNameSource: 'created',
+            topicIconColor: forkedIconColor,
+            topicIconCustomEmojiId: forkedIconCustomEmojiId,
+            topicIconSource: 'created',
+          };
           liveSessions.add(forkedSessionId);
           sessionToTopic.set(forkedSessionId, targetTopicKey);
-          topicNames.set(targetTopicKey, branchTitle);
+          topicMetaCache.set(targetTopicKey, forkedTopicMeta);
 
           const savedFork = upsertTopicBinding(
             chatId,
             newThreadId,
             {
               ...inheritedPatch,
-              topicName: branchTitle,
+              ...forkedTopicMeta,
             },
             stateDir
           );
@@ -4444,13 +4543,25 @@ export function createAcpTelegramController({
     let text = String(msg.text ?? msg.caption ?? '').trim();
     const replyToId = msg.reply_to_message?.message_id ?? null;
 
-    // Passively cache live Telegram Forum Topic names (handles creation & renames cleanly)
-    const liveTopicName = extractLiveTopicNameFromMessage(msg);
-    if (liveTopicName && messageThreadId != null) {
-      topicNames.set(topicKey, liveTopicName);
-      const existingForName = getTopicBinding(chatId, messageThreadId, stateDir);
-      if (existingForName && existingForName.topicName !== liveTopicName) {
-        upsertTopicBinding(chatId, messageThreadId, { topicName: liveTopicName }, stateDir);
+    // Passively cache live Telegram Forum Topic metadata (name + icon) without letting
+    // stale historical `reply_to_message.forum_topic_created` clobber `forum_topic_edited`.
+    const liveTopicMeta = extractLiveTopicMetaFromMessage(msg);
+    if (liveTopicMeta && messageThreadId != null) {
+      const existingForMeta = getTopicBinding(chatId, messageThreadId, stateDir);
+      const mergedMeta = mergeTopicMetadata(
+        readStoredTopicMeta(topicKey, existingForMeta),
+        liveTopicMeta
+      );
+      topicMetaCache.set(topicKey, mergedMeta);
+      if (
+        existingForMeta &&
+        (existingForMeta.topicName !== mergedMeta.topicName ||
+          (existingForMeta.topicNameSource || '') !== mergedMeta.topicNameSource ||
+          (existingForMeta.topicIconColor ?? null) !== mergedMeta.topicIconColor ||
+          (existingForMeta.topicIconCustomEmojiId || '') !== mergedMeta.topicIconCustomEmojiId ||
+          (existingForMeta.topicIconSource || '') !== mergedMeta.topicIconSource)
+      ) {
+        upsertTopicBinding(chatId, messageThreadId, mergedMeta, stateDir);
       }
     }
 

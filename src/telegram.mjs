@@ -1061,11 +1061,13 @@ export function createTelegramClient(
       return callApi('getChat', { chat_id: chatId }, 8_000);
     },
 
-    createForumTopic({ chatId, name, iconColor }) {
+    createForumTopic({ chatId, name, iconColor, iconCustomEmojiId }) {
+      const cleanEmojiId = String(iconCustomEmojiId ?? '').trim();
       return callApi('createForumTopic', {
         chat_id: chatId,
         name: String(name ?? 'Project').slice(0, 128),
-        ...(iconColor != null ? { icon_color: iconColor } : {}),
+        ...(iconColor != null ? { icon_color: Number(iconColor) } : {}),
+        ...(cleanEmojiId ? { icon_custom_emoji_id: cleanEmojiId } : {}),
       }, 10_000);
     },
 
