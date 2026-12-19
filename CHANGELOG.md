@@ -4,7 +4,10 @@ All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are
 
 ## [Unreleased]
 
-- Future ACP enhancements and mobile workflow ergonomics.
+### Planned / Documented
+- **Telegram Voice Reminder Caller (`v2.19.0`, Epic `#53`, `REQ-CALL-001..004`):**
+  - Added architectural decision record [docs/adr/ADR-001-telegram-voice-reminder-caller.md](docs/adr/ADR-001-telegram-voice-reminder-caller.md) documenting the VoIP/messenger deep-research comparison matrix, isolated Python 3.12 Hexagonal sidecar design (`services/voice-caller/`), anti-spam guardrails, and Stage 0 eSIM warm-up runbook.
+  - Added `REQ-CALL-001..004` to `SRS.md`, sidecar architecture to `ARCHITECTURE.md`, and full GitHub WBS backlog (`#53`–`#60`, `Σ 15 SP`, Spike `#55` queued as `Next Up`) to `WBS.md`.
 
 ## [2.18.0] — 2026-12-19
 

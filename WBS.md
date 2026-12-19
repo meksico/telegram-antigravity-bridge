@@ -27,11 +27,11 @@
 
 ## 1. Executive Status Board
 
-- **Active Target:** `v2.18.0` ACP-First Telegram-Only Engine + Smart Hybrid `.md` Reply Delivery (`REQ-ACP-001..024`) — **Verified (`126/126` tests passing)**
-- **Next Up (Queued):** None — Story `#51` (`v2.18.0`) complete
+- **Active Target:** `v2.19.0` Telegram Voice Reminder Caller — Isolated Python MTProto P2P VoIP Sidecar (`REQ-CALL-001..004`, Epic `#53`, `Σ 15 SP`) · *Shipped baseline: `v2.18.0` (`126/126` tests passing)*
+- **Next Up (Queued):** [`#55`](https://github.com/meksico/telegram-antigravity-bridge/issues/55) (`3 SP`, `READY`) — `[SPIKE] Verify Telegram 1-on-1 P2P VoIP (ntgcalls / py-tgcalls v2) & edge-tts on Python 3.12` (followed by `#56` `5 SP`, `READY` — both runnable before eSIM warmup completes)
 - **Last Completed:** `v2.18.0` Story `#51` (`5 SP`) — Smart Hybrid Markdown (`.md`) Reply Delivery & `/md` Control (`REQ-ACP-024`)
 - **GitHub Project Board:** [telegram-antigravity-bridge Delivery Board (#8)](https://github.com/users/meksico/projects/8)
-- **Canonical Specification:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md)
+- **Canonical Specification:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [ADR-001](docs/adr/ADR-001-telegram-voice-reminder-caller.md)
 
 ---
 
@@ -42,7 +42,8 @@
 | [`#1`](https://github.com/meksico/telegram-antigravity-bridge/issues/1) Interactive Telegram Confirmation Bridge | `REQ-CONF-001..005`, `REQ-SEC-001..003` | `v1.0.0` | `Σ 16` | `16` | `DONE` |
 | [`#8`](https://github.com/meksico/telegram-antigravity-bridge/issues/8) Live Conversation Mirroring & Multi-Project Topic Streams | `REQ-STREAM-001..006`, `REQ-ROUTING-001..004`, `REQ-SETUP-001..002` | `v1.0.0` | `Σ 16` | `16` | `DONE` |
 | [`#15`](https://github.com/meksico/telegram-antigravity-bridge/issues/15) Two-Way Telegram Control & Production Hardening | `REQ-TWOWAY-001..002`, `REQ-ACP-011..017` | `v2.10.0` | `Σ 38` | `38` | `DONE` |
-| **Total** | **3 Epics · 5 Features · 16 Stories** | — | **70 SP** | **70 SP** | **100.0%** |
+| [`#53`](https://github.com/meksico/telegram-antigravity-bridge/issues/53) Telegram Voice Reminder Caller (Userbot P2P VoIP, Scheduler & TTS) | `REQ-CALL-001..004` | `v2.19.0` | `Σ 15` | `0` | `READY` |
+| **Total** | **4 Epics · 8 Features · 20 Stories** | — | **85 SP** | **70 SP** | **82.4%** |
 
 ---
 
@@ -76,3 +77,11 @@
 | [`#32`](https://github.com/meksico/telegram-antigravity-bridge/issues/32) | Global Multi-Messenger Workspace & Channel Registry Adapter & Opt-In Git Sync (`REQ-ACP-016`) | Story | P1 - High | 5 | DONE | `2.16M (59k/2.08M/25k) · ~$0.96 ~est` | v2.9.0 |
 | [`#34`](https://github.com/meksico/telegram-antigravity-bridge/issues/34) | Unified Local Bot API lifecycle CLI, startup readiness wait & auto-cache pruning (`REQ-ACP-017`) | Story | P1 - High | 3 | DONE | `5.57M (58k/5.49M/23k) · ~$2.01 ~est` | v2.10.0 |
 | [`#51`](https://github.com/meksico/telegram-antigravity-bridge/issues/51) | Smart Hybrid Markdown (`.md`) File Delivery & `/md` Control (`REQ-ACP-024`) | Story | P1 - High | 5 | DONE | `4.10M (112k/3.96M/34k) · ~$1.71 ~est` | v2.18.0 |
+| [`#53`](https://github.com/meksico/telegram-antigravity-bridge/issues/53) | **[EPIC] Telegram Voice Reminder Caller (Userbot P2P VoIP, Scheduler & TTS)** (`REQ-CALL-001..004`) | Epic | P1 - High | Σ 15 | READY | — | v2.19.0 |
+| [`#54`](https://github.com/meksico/telegram-antigravity-bridge/issues/54) | **[FEAT] Voice Reminder Core, SQLite Scheduler, Anti-Spam Policy & TTS** (Parent: `#53`) | Feature | P1 - High | Σ 8 | READY | — | v2.19.0 |
+| [`#55`](https://github.com/meksico/telegram-antigravity-bridge/issues/55) | **[SPIKE]** Verify Telegram 1-on-1 P2P VoIP (`ntgcalls` / `py-tgcalls` v2) & `edge-tts` on Python 3.12 (`REQ-CALL-001`, `REQ-CALL-003`) — **Next Up** | Story | P1 - High | 3 | READY | — | v2.19.0 |
+| [`#56`](https://github.com/meksico/telegram-antigravity-bridge/issues/56) | Hexagonal Reminder Core, SQLite Scheduler, Anti-Spam Limiter, `EdgeTTS`, Fallback & CLI (`REQ-CALL-001`, `REQ-CALL-002`) | Story | P1 - High | 5 | READY | — | v2.19.0 |
+| [`#57`](https://github.com/meksico/telegram-antigravity-bridge/issues/57) | **[FEAT] Live Telegram Userbot P2P Caller & `systemd` Daemon** (Parent: `#53`) | Feature | P1 - High | Σ 5 | BACKLOG | — | v2.19.0 |
+| [`#58`](https://github.com/meksico/telegram-antigravity-bridge/issues/58) | `TelegramP2PCallAdapter` (MTProto + `ntgcalls`), eSIM Session Login, Retry & `tgsync-caller.service` (`REQ-CALL-003`) *(requires Stage 0 eSIM warmup)* | Story | P1 - High | 5 | BACKLOG | — | v2.19.0 |
+| [`#59`](https://github.com/meksico/telegram-antigravity-bridge/issues/59) | **[FEAT] Telegram & Antigravity Voice Reminder UX Integration** (Parent: `#53`) | Feature | P2 - Medium | Σ 2 | BACKLOG | — | v2.19.0 |
+| [`#60`](https://github.com/meksico/telegram-antigravity-bridge/issues/60) | Agent Skill & Telegram `/remind` Command Integration for Voice-Scheduled Calls (`REQ-CALL-004`) | Story | P2 - Medium | 2 | BACKLOG | — | v2.19.0 |

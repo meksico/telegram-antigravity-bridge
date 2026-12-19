@@ -70,3 +70,33 @@ Telegram User (Mobile / Desktop — No Laptop / No SSH)
 2. **Sender Authorization:** `src/acp-daemon.mjs` enforces strict chat + user authorization (`TELEGRAM_ALLOWED_USER_IDS` required in groups/supergroups, exact `TELEGRAM_CHAT_ID` check in DMs) on every message, command, photo, and inline button callback.
 3. **Default Safe Mode & 3-Zone Autonomy Guardrails:** New sessions default to `mode: "default"` and `autonomyPolicy: "prompt"`. Enabling `/autonomy three-zone` (`TGSYNC_ACP_AUTONOMY_POLICY=three-zone`) or tapping **`🔓 Allow All Edits (This Session)`** / **`⚡ Allow Zone A Commands (This Session)`** auto-approves strictly eligible non-destructive operations while enforcing fail-closed **Zone C** guardrails so `sudo`, `rm -rf`, `git push --force`, direct pushes to `main`/`master`, `gh repo delete`, file deletions, outside-workspace writes, bridge secrets, and sensitive files (`.env`, keys, `.git/config`, `hooks.json`, `antigravity-cli/settings.json`) always prompt in Telegram.
 4. **Zero Split-Brain Guard:** `TGSYNC_ACP_MANAGED=1` ensures legacy hooks never intercept or silently pass ACP-managed tool calls.
+
+---
+
+## 5. Planned Sidecar Architecture: Telegram Voice Reminder Caller (`v2.19.0`, Epic `#53`)
+
+To support outbound **1-on-1 Telegram voice reminder calls** (`REQ-CALL-001..004`, see [ADR-001](docs/adr/ADR-001-telegram-voice-reminder-caller.md)) without introducing C++/WebRTC runtime dependencies into the Node.js `tgsync.service` host, the caller will run as an isolated **Python 3.12 Hexagonal sidecar** under `services/voice-caller/` managed by its own `systemd --user` unit (`tgsync-caller.service`):
+
+```text
+Telegram User ("Позвони через 5 мин, проверь воду" / /remind)
+   │
+   ▼
+[Antigravity Skill / Optional /remind Hook] ──local CLI / 127.0.0.1──► [services/voice-caller/ (tg-remind)]
+                                                                                │
+                                                                                ▼
+                                                                  [SQLite WAL (.state/reminders.db)]
+                                                                                │
+                                                                                ▼ (tgsync-caller.service)
+                                                                  [RateLimitPolicy (whitelist, 120s cooldown, 30/day)]
+                                                                                │
+                                                           ┌────────────────────┴────────────────────┐
+                                                           ▼ (T-20s pre-synth)                       ▼ (T=0)
+                                                 [EdgeTtsAdapter (RU/UA)] ──PCM──► [TelegramP2PCallAdapter (MTProto + ntgcalls)]
+                                                                                                     │
+                                                                                      ┌──────────────┴──────────────┐
+                                                                                      ▼ (ring/pickup)               ▼ (FloodWait/error)
+                                                                          [1-on-1 Telegram Call (CallKit)]   [TelegramBotFallbackAdapter]
+```
+
+- **Decoupled Transport Port (`CallTransport`):** Isolates Telegram MTProto/WebRTC signaling from scheduling and anti-spam logic so alternative transports (e.g., Linphone SIP-to-SIP or Pushover Emergency) can be swapped in without modifying domain rules.
+- **Fail-Closed Isolation:** `.env` (`TG_API_ID`, `TG_API_HASH`, `TARGET_USER_ID`, `FALLBACK_BOT_TOKEN`) and the dedicated eSIM `.session` file stay untracked inside `services/voice-caller/.state/` (`chmod 600`/`700`), strictly isolated from the main Node.js daemon.
