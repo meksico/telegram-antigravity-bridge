@@ -1,4 +1,4 @@
-# telegram-antigravity-bridge Architecture (`v2.16.0`)
+# telegram-antigravity-bridge Architecture (`v2.16.1`)
 
 ## 1. Architectural Principles
 

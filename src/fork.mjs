@@ -1,11 +1,16 @@
 import crypto from 'node:crypto';
 
-export const FORK_PREFIX = '🔥';
+export const LEGACY_FORK_PREFIX = '🔥';
+export const FORK_PREFIX = '';
 export const FORK_SHORT_ID_LENGTH = 5;
 export const TELEGRAM_MAX_TOPIC_NAME_LENGTH = 128;
 
 const BASE62_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 const TRAILING_FORK_SUFFIX_RE = /^(.*?)(?:-[A-Za-z0-9]{5})(?:\s+·\s+.*)?$/;
+
+function escapeRegExp(text) {
+  return String(text ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 /**
  * Generates a cryptographically uniform mixed-case alphanumeric short ID (e.g. `AS2Rs`).
@@ -21,21 +26,36 @@ export function generateForkShortId(length = FORK_SHORT_ID_LENGTH) {
 }
 
 /**
- * Strips prior fork prefix/suffix decorations (`🔥AL-AS2Rs` -> `AL`,
- * `🔥AL-AS2Rs · redis` -> `AL`) so nested `/fork` calls stay compact and never stack.
- * Regular project/topic names without the `🔥` fork prefix are never truncated.
+ * Strips prior fork prefix/suffix decorations so nested `/fork` calls stay compact
+ * and never stack IDs:
+ * - Legacy `🔥AL-AS2Rs` / `🔥AL-AS2Rs · redis` -> `AL`
+ * - Current `AL-AS2Rs` / `AL-AS2Rs · redis` when `knownShortId === 'AS2Rs'` -> `AL`
+ * Regular project/topic names (e.g. `my-app12`) and renamed branches whose title
+ * no longer carries `knownShortId` are never truncated.
  */
-export function stripForkDecorations(rawName) {
+export function stripForkDecorations(rawName, { knownShortId = '' } = {}) {
   let text = String(rawName ?? '').replace(/\s+/g, ' ').trim();
   if (!text) return '';
 
-  let hadForkPrefix = false;
-  while (text.startsWith(FORK_PREFIX)) {
-    hadForkPrefix = true;
-    text = text.slice(FORK_PREFIX.length).trim();
+  let hadLegacyPrefix = false;
+  while (text.startsWith(LEGACY_FORK_PREFIX)) {
+    hadLegacyPrefix = true;
+    text = text.slice(LEGACY_FORK_PREFIX.length).trim();
   }
 
-  if (hadForkPrefix) {
+  const cleanKnownId = String(knownShortId ?? '').trim();
+  if (cleanKnownId) {
+    const knownRe = new RegExp(`^(.*?)-${escapeRegExp(cleanKnownId)}(?:\\s+·\\s+.*)?$`);
+    const match = knownRe.exec(text);
+    if (match) {
+      const candidate = match[1].trim();
+      if (candidate) {
+        text = candidate;
+      }
+    }
+  }
+
+  if (hadLegacyPrefix) {
     let guard = 0;
     while (guard < 4) {
       guard += 1;
@@ -52,28 +72,34 @@ export function stripForkDecorations(rawName) {
 
 /**
  * Builds the compact Telegram Forum Topic name for a forked branch:
- * `🔥<Topic>-<ShortID>` (e.g. `🔥AL-AS2Rs`), or `🔥<Topic>-<ShortID> · <note>`.
- * Enforces Telegram's 128-character topic title limit while always preserving `🔥` and `-<ShortID>`.
+ * `<Topic>-<ShortID>` (e.g. `AL-AS2Rs`), or `<Topic>-<ShortID> · <note>`.
+ * Topic icon inheritance is handled separately via Telegram's `icon_custom_emoji_id`
+ * and `icon_color` fields rather than prefixing the title with `🔥`.
+ * Enforces Telegram's 128-character topic title limit while always preserving `-<ShortID>`.
  */
 export function buildForkTopicName({
   baseName = '',
   shortId = '',
+  knownShortId = '',
   note = '',
   maxLength = TELEGRAM_MAX_TOPIC_NAME_LENGTH,
 } = {}) {
-  const cap = Math.max(16, Math.min(TELEGRAM_MAX_TOPIC_NAME_LENGTH, Number(maxLength) || TELEGRAM_MAX_TOPIC_NAME_LENGTH));
-  const cleanBase = stripForkDecorations(baseName) || 'Chat';
+  const cap = Math.max(
+    16,
+    Math.min(TELEGRAM_MAX_TOPIC_NAME_LENGTH, Number(maxLength) || TELEGRAM_MAX_TOPIC_NAME_LENGTH)
+  );
+  const cleanBase = stripForkDecorations(baseName, { knownShortId }) || 'Chat';
   const cleanId = String(shortId || generateForkShortId()).trim();
   const cleanNote = String(note ?? '').replace(/\s+/g, ' ').trim();
 
-  const fixedCore = `${FORK_PREFIX}-${cleanId}`;
-  const maxBaseLen = Math.max(1, cap - fixedCore.length);
+  const fixedSuffix = `-${cleanId}`;
+  const maxBaseLen = Math.max(1, cap - fixedSuffix.length);
   const clampedBase =
     cleanBase.length <= maxBaseLen
       ? cleanBase
       : cleanBase.slice(0, maxBaseLen).trimEnd() || cleanBase.slice(0, maxBaseLen);
 
-  const coreTitle = `${FORK_PREFIX}${clampedBase}-${cleanId}`;
+  const coreTitle = `${clampedBase}${fixedSuffix}`;
   if (!cleanNote) {
     return coreTitle;
   }
@@ -154,23 +180,215 @@ export function parseForkCommandArgs(rawArgs = '') {
   };
 }
 
+function cleanTopicTitle(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeIconColor(value) {
+  if (value == null || value === '') return null;
+  const num = Number(value);
+  return Number.isInteger(num) && num >= 0 ? num : null;
+}
+
+/**
+ * Extracts Telegram Forum Topic metadata (name, icon_color, icon_custom_emoji_id)
+ * together with its authority source:
+ * - `'edited'`: direct `msg.forum_topic_edited` service message (highest authority)
+ * - `'created'`: direct `msg.forum_topic_created` service message (authoritative at creation)
+ * - `'reply_edited'`: `msg.reply_to_message.forum_topic_edited` (explicit reply to an edit notice)
+ * - `'reply_created'`: `msg.reply_to_message.forum_topic_created` (historical root metadata —
+ *   Telegram never mutates it after renames/icon edits, so it must NEVER overwrite `'edited'` state)
+ */
+export function extractLiveTopicMetaFromMessage(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+
+  if (msg.forum_topic_edited && typeof msg.forum_topic_edited === 'object') {
+    const edited = msg.forum_topic_edited;
+    const name = cleanTopicTitle(edited.name);
+    const hasIconCustomEmojiId = Object.prototype.hasOwnProperty.call(
+      edited,
+      'icon_custom_emoji_id'
+    );
+    const iconCustomEmojiId = hasIconCustomEmojiId
+      ? String(edited.icon_custom_emoji_id ?? '').trim()
+      : '';
+    if (!name && !hasIconCustomEmojiId) return null;
+    return {
+      source: 'edited',
+      hasName: Boolean(name),
+      name,
+      hasIconColor: false,
+      iconColor: null,
+      hasIconCustomEmojiId,
+      iconCustomEmojiId,
+    };
+  }
+
+  if (msg.forum_topic_created && typeof msg.forum_topic_created === 'object') {
+    const created = msg.forum_topic_created;
+    const name = cleanTopicTitle(created.name);
+    const iconColor = normalizeIconColor(created.icon_color);
+    const iconCustomEmojiId = String(created.icon_custom_emoji_id ?? '').trim();
+    return {
+      source: 'created',
+      hasName: Boolean(name),
+      name,
+      hasIconColor: iconColor != null,
+      iconColor,
+      hasIconCustomEmojiId: true,
+      iconCustomEmojiId,
+    };
+  }
+
+  const replyEdited = msg.reply_to_message?.forum_topic_edited;
+  if (replyEdited && typeof replyEdited === 'object') {
+    const name = cleanTopicTitle(replyEdited.name);
+    const hasIconCustomEmojiId = Object.prototype.hasOwnProperty.call(
+      replyEdited,
+      'icon_custom_emoji_id'
+    );
+    const iconCustomEmojiId = hasIconCustomEmojiId
+      ? String(replyEdited.icon_custom_emoji_id ?? '').trim()
+      : '';
+    if (name || hasIconCustomEmojiId) {
+      return {
+        source: 'reply_edited',
+        hasName: Boolean(name),
+        name,
+        hasIconColor: false,
+        iconColor: null,
+        hasIconCustomEmojiId,
+        iconCustomEmojiId,
+      };
+    }
+  }
+
+  const replyCreated = msg.reply_to_message?.forum_topic_created;
+  if (replyCreated && typeof replyCreated === 'object') {
+    const name = cleanTopicTitle(replyCreated.name);
+    const iconColor = normalizeIconColor(replyCreated.icon_color);
+    const iconCustomEmojiId = String(replyCreated.icon_custom_emoji_id ?? '').trim();
+    if (!name && iconColor == null && !iconCustomEmojiId) return null;
+    return {
+      source: 'reply_created',
+      hasName: Boolean(name),
+      name,
+      hasIconColor: iconColor != null,
+      iconColor,
+      hasIconCustomEmojiId: Boolean(iconCustomEmojiId),
+      iconCustomEmojiId,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Merges incoming Telegram Forum Topic metadata into stored topic metadata while
+ * preserving authoritative edits (`forum_topic_edited`) against stale historical
+ * `reply_to_message.forum_topic_created` payloads.
+ */
+export function mergeTopicMetadata(existing = {}, incoming = null) {
+  const next = {
+    topicName: cleanTopicTitle(existing?.topicName),
+    topicNameSource: String(existing?.topicNameSource ?? '').trim(),
+    topicIconColor: normalizeIconColor(existing?.topicIconColor),
+    topicIconCustomEmojiId: String(existing?.topicIconCustomEmojiId ?? '').trim(),
+    topicIconSource: String(existing?.topicIconSource ?? '').trim(),
+  };
+
+  if (!incoming || typeof incoming !== 'object') {
+    return next;
+  }
+
+  const { source } = incoming;
+
+  if (source === 'edited') {
+    if (incoming.hasName && incoming.name) {
+      next.topicName = incoming.name;
+      next.topicNameSource = 'edited';
+    }
+    if (incoming.hasIconCustomEmojiId) {
+      next.topicIconCustomEmojiId = String(incoming.iconCustomEmojiId ?? '').trim();
+      next.topicIconSource = 'edited';
+    }
+    return next;
+  }
+
+  if (source === 'created') {
+    if (incoming.hasName && incoming.name) {
+      next.topicName = incoming.name;
+      next.topicNameSource = 'created';
+    }
+    if (incoming.hasIconColor && incoming.iconColor != null) {
+      next.topicIconColor = incoming.iconColor;
+    }
+    if (incoming.hasIconCustomEmojiId) {
+      next.topicIconCustomEmojiId = String(incoming.iconCustomEmojiId ?? '').trim();
+      next.topicIconSource = 'created';
+    }
+    return next;
+  }
+
+  if (source === 'reply_edited') {
+    if (
+      incoming.hasName &&
+      incoming.name &&
+      next.topicNameSource !== 'edited' &&
+      next.topicNameSource !== 'manual'
+    ) {
+      next.topicName = incoming.name;
+      next.topicNameSource = 'edited';
+    }
+    if (
+      incoming.hasIconCustomEmojiId &&
+      next.topicIconSource !== 'edited' &&
+      next.topicIconSource !== 'manual'
+    ) {
+      next.topicIconCustomEmojiId = String(incoming.iconCustomEmojiId ?? '').trim();
+      next.topicIconSource = 'edited';
+    }
+    return next;
+  }
+
+  if (source === 'reply_created') {
+    // Historical creation metadata seeds missing state only; never clobbers edited/created names or icons.
+    if (
+      incoming.hasName &&
+      incoming.name &&
+      !next.topicName &&
+      next.topicNameSource !== 'edited' &&
+      next.topicNameSource !== 'manual'
+    ) {
+      next.topicName = incoming.name;
+      next.topicNameSource = 'reply_created';
+    }
+    if (incoming.hasIconColor && incoming.iconColor != null && next.topicIconColor == null) {
+      next.topicIconColor = incoming.iconColor;
+    }
+    if (
+      incoming.hasIconCustomEmojiId &&
+      incoming.iconCustomEmojiId &&
+      !next.topicIconCustomEmojiId &&
+      next.topicIconSource !== 'edited' &&
+      next.topicIconSource !== 'manual' &&
+      next.topicIconSource !== 'created'
+    ) {
+      next.topicIconCustomEmojiId = String(incoming.iconCustomEmojiId).trim();
+      next.topicIconSource = 'reply_created';
+    }
+    return next;
+  }
+
+  return next;
+}
+
 /**
  * Extracts the live Telegram Forum Topic name from incoming message metadata
- * (`forum_topic_edited`, `forum_topic_created`, or `reply_to_message.forum_topic_created`).
+ * (`forum_topic_edited`, `forum_topic_created`, or `reply_to_message.forum_topic_*`).
  */
 export function extractLiveTopicNameFromMessage(msg) {
-  if (!msg || typeof msg !== 'object') return '';
-  const candidates = [
-    msg.forum_topic_edited?.name,
-    msg.forum_topic_created?.name,
-    msg.reply_to_message?.forum_topic_created?.name,
-    msg.reply_to_message?.forum_topic_edited?.name,
-  ];
-  for (const candidate of candidates) {
-    const clean = String(candidate ?? '').replace(/\s+/g, ' ').trim();
-    if (clean) return clean;
-  }
-  return '';
+  return extractLiveTopicMetaFromMessage(msg)?.name || '';
 }
 
 /**

@@ -1,6 +1,6 @@
 {
   "name": "tgsync",
-  "version": "2.16.0",
+  "version": "2.16.1",
   "description": "ACP-first Telegram-only workspace and interactive permission/options host for Google Antigravity (agy)",
   "type": "module",
   "private": true,
