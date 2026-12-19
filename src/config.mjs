@@ -34,7 +34,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.16.1';
+export const APP_VERSION = '2.17.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -455,6 +455,9 @@ export function loadConfig(overrides = {}) {
     enabled: true,
     provider: 'auto',
     echoTranscript: true,
+    acpPreTranscribe: true,
+    transcribeModel: '',
+    transcribeTimeoutSeconds: 45,
     language: '',
     maxBytes: 20 * 1024 * 1024,
     maxDurationSeconds: 600,
@@ -482,6 +485,24 @@ export function loadConfig(overrides = {}) {
   if (envVoiceEcho === 'false' || envVoiceEcho === '0') voice.echoTranscript = false;
   else if (envVoiceEcho === 'true' || envVoiceEcho === '1') voice.echoTranscript = true;
   else voice.echoTranscript = voice.echoTranscript !== false;
+
+  const envVoicePreTranscribe = getEnv('TGSYNC_VOICE_ACP_PRE_TRANSCRIBE').trim().toLowerCase();
+  if (envVoicePreTranscribe === 'false' || envVoicePreTranscribe === '0') voice.acpPreTranscribe = false;
+  else if (envVoicePreTranscribe === 'true' || envVoicePreTranscribe === '1') voice.acpPreTranscribe = true;
+  else voice.acpPreTranscribe = voice.acpPreTranscribe !== false;
+
+  const envVoiceTranscribeModel = getEnv('TGSYNC_VOICE_TRANSCRIBE_MODEL').trim();
+  if (envVoiceTranscribeModel) voice.transcribeModel = envVoiceTranscribeModel;
+  else voice.transcribeModel = String(voice.transcribeModel ?? '').trim();
+
+  const parsedVoiceTranscribeTimeout = Number.parseInt(
+    getEnv('TGSYNC_VOICE_TRANSCRIBE_TIMEOUT_SECONDS') || String(voice.transcribeTimeoutSeconds ?? 45),
+    10
+  );
+  voice.transcribeTimeoutSeconds =
+    Number.isInteger(parsedVoiceTranscribeTimeout) && parsedVoiceTranscribeTimeout > 0
+      ? Math.min(300, Math.max(5, parsedVoiceTranscribeTimeout))
+      : 45;
 
   const envVoiceLang = getEnv('TGSYNC_VOICE_LANGUAGE').trim();
   if (envVoiceLang) voice.language = envVoiceLang;

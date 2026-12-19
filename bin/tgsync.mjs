@@ -553,7 +553,8 @@ async function runStatus() {
       : 'stt=none (native ACP audio)';
   console.log(
     `Voice Notes    : enabled=${cfg.voice?.enabled !== false}, provider=${cfg.voice?.provider ?? 'auto'}, ` +
-    `echoTranscript=${cfg.voice?.echoTranscript !== false}, ${sttInfo}`
+    `echoTranscript=${cfg.voice?.echoTranscript !== false}, acpPreTranscribe=${cfg.voice?.acpPreTranscribe !== false}, ` +
+    `transcribeModel=${cfg.voice?.transcribeModel || 'auto'}, ${sttInfo}`
   );
   console.log(
     `Video Files    : enabled=${cfg.video?.enabled !== false}, maxBytes=${cfg.video?.maxBytes ?? 20971520}, ` +

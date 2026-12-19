@@ -9,6 +9,7 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_VOICE_MAX_BYTES = 20 * 1024 * 1024; // Telegram Bot API 20 MiB download cap
 export const DEFAULT_VOICE_MAX_DURATION_SECONDS = 600; // 10 minutes
 export const DEFAULT_VOICE_STT_TIMEOUT_SECONDS = 120;
+export const DEFAULT_VOICE_TRANSCRIBE_TIMEOUT_SECONDS = 45;
 export const VALID_VOICE_PROVIDERS = new Set(['auto', 'acp', 'stt', 'whisper']);
 
 const MIME_TO_EXT = {
@@ -257,17 +258,29 @@ export function resolveVoiceExecutionMode({
       ? topicBinding.voiceEchoTranscript
       : voiceConfig.echoTranscript !== false;
 
+  const acpPreTranscribe =
+    typeof topicBinding?.voiceAcpPreTranscribe === 'boolean'
+      ? topicBinding.voiceAcpPreTranscribe
+      : voiceConfig.acpPreTranscribe !== false;
+
   const hasConfiguredStt = Boolean(String(voiceConfig.sttCommand ?? '').trim());
   const acpAudioCapable = agentCapabilities?.promptCapabilities?.audio !== false;
 
   if (provider === 'stt') {
     if (hasConfiguredStt || hasDetectedStt) {
-      return { mode: 'stt', provider, echoTranscript, reason: hasConfiguredStt ? 'configured_stt' : 'detected_stt' };
+      return {
+        mode: 'stt',
+        provider,
+        echoTranscript,
+        acpPreTranscribe,
+        reason: hasConfiguredStt ? 'configured_stt' : 'detected_stt',
+      };
     }
     return {
       mode: 'unavailable',
       provider,
       echoTranscript,
+      acpPreTranscribe,
       reason: 'stt_not_configured',
       userMessage:
         'Local STT mode is selected, but no local Whisper/STT command is configured. ' +
@@ -277,12 +290,13 @@ export function resolveVoiceExecutionMode({
 
   if (provider === 'acp') {
     if (acpAudioCapable) {
-      return { mode: 'acp', provider, echoTranscript, reason: 'acp_native_audio' };
+      return { mode: 'acp', provider, echoTranscript, acpPreTranscribe, reason: 'acp_native_audio' };
     }
     return {
       mode: 'unavailable',
       provider,
       echoTranscript,
+      acpPreTranscribe,
       reason: 'acp_audio_unsupported',
       userMessage:
         'The active ACP server does not advertise native audio support. ' +
@@ -292,18 +306,19 @@ export function resolveVoiceExecutionMode({
 
   // Hybrid "auto" mode
   if (hasConfiguredStt) {
-    return { mode: 'stt', provider, echoTranscript, reason: 'auto_configured_stt' };
+    return { mode: 'stt', provider, echoTranscript, acpPreTranscribe, reason: 'auto_configured_stt' };
   }
   if (acpAudioCapable) {
-    return { mode: 'acp', provider, echoTranscript, reason: 'auto_acp_native_audio' };
+    return { mode: 'acp', provider, echoTranscript, acpPreTranscribe, reason: 'auto_acp_native_audio' };
   }
   if (hasDetectedStt) {
-    return { mode: 'stt', provider, echoTranscript, reason: 'auto_detected_stt' };
+    return { mode: 'stt', provider, echoTranscript, acpPreTranscribe, reason: 'auto_detected_stt' };
   }
   return {
     mode: 'unavailable',
     provider,
     echoTranscript,
+    acpPreTranscribe,
     reason: 'no_voice_backend',
     userMessage:
       'Voice notes are unavailable: ACP audio is unsupported and no local STT command is configured.',
@@ -356,6 +371,181 @@ export function buildAcpAudioPromptBlocks({
       text: instructions.join('\n'),
     },
   ];
+}
+
+/**
+ * Selects the fastest audio-capable Gemini model from ACP `configOptions` for
+ * two-stage voice pre-transcription (`REQ-ACP-023`).
+ * Honors an explicit `preferredModel` override (exact value/name or substring match);
+ * otherwise ranks lightweight Gemini models (Flash Lite > Flash > Hydrogen > Helium > Carbon > Gemini)
+ * while skipping non-Gemini or orchestrator models.
+ */
+export function selectFastTranscribeModel(configOptions = [], preferredModel = '') {
+  const modelOpt = (Array.isArray(configOptions) ? configOptions : []).find((c) => c?.id === 'model');
+  const options = Array.isArray(modelOpt?.options) ? modelOpt.options : [];
+  if (options.length === 0) return null;
+
+  const cleanPreferred = String(preferredModel ?? '').trim().toLowerCase();
+  if (cleanPreferred) {
+    const exactVal = options.find((o) => String(o?.value ?? '').trim().toLowerCase() === cleanPreferred);
+    if (exactVal) return { value: String(exactVal.value), name: String(exactVal.name || exactVal.value) };
+    const exactName = options.find((o) => String(o?.name ?? '').trim().toLowerCase() === cleanPreferred);
+    if (exactName) return { value: String(exactName.value), name: String(exactName.name || exactName.value) };
+    const partial = options.find((o) => {
+      const hay = `${o?.value ?? ''} ${o?.name ?? ''}`.toLowerCase();
+      return hay.includes(cleanPreferred);
+    });
+    if (partial) return { value: String(partial.value), name: String(partial.name || partial.value) };
+  }
+
+  let best = null;
+  let bestScore = -1;
+  for (const opt of options) {
+    const value = String(opt?.value ?? '').trim();
+    const name = String(opt?.name ?? value).trim();
+    if (!value) continue;
+    const hay = `${value} ${name}`.toLowerCase();
+
+    // Skip non-Gemini and orchestrator models during automatic selection
+    if (/(claude|sonnet|opus|haiku|gpt|openai|o1|o3|o4|orchestrator)/i.test(hay)) {
+      continue;
+    }
+
+    let score = 0;
+    if (/flash[\s_-]*lite/i.test(hay)) score = 100;
+    else if (/\bflash\b/i.test(hay) || /flash[-_]/i.test(hay)) score = 90;
+    else if (/\bhydrogen\b/i.test(hay)) score = 80;
+    else if (/\bhelium\b/i.test(hay)) score = 70;
+    else if (/\bcarbon\b/i.test(hay)) score = 60;
+    else if (/\bgemini\b/i.test(hay)) score = 50;
+    else continue;
+
+    if (/\blow\b|\(low\)/i.test(hay)) score += 4;
+    else if (/\bmedium\b|\(medium\)/i.test(hay)) score += 2;
+    else if (/\bxhigh\b|\(xhigh\)|\bultra\b/i.test(hay)) score -= 6;
+    else if (/\bhigh\b|\(high\)|\bpro\b/i.test(hay)) score -= 3;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = { value, name };
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Selects the lowest available thinking effort option from ACP `configOptions`
+ * so pre-transcription completes with minimal latency (`REQ-ACP-023`).
+ */
+export function selectLowestThoughtLevel(configOptions = []) {
+  const opt = (Array.isArray(configOptions) ? configOptions : []).find(
+    (c) => c?.id === 'thought_level' || c?.id === 'effort'
+  );
+  const options = Array.isArray(opt?.options) ? opt.options : [];
+  if (options.length === 0) return '';
+
+  const priority = ['minimal', 'none', 'off', 'low', 'medium'];
+  for (const wanted of priority) {
+    const hit = options.find((o) => String(o?.value ?? '').trim().toLowerCase() === wanted);
+    if (hit) return String(hit.value);
+  }
+  return '';
+}
+
+/**
+ * Builds strict transcription-only ACP prompt blocks for Stage 1 of two-stage
+ * ACP voice pre-transcription (`REQ-ACP-023`).
+ */
+export function buildAcpTranscribeOnlyPromptBlocks({
+  audioBuffer,
+  mimeType = 'audio/ogg',
+  duration = 0,
+  language = '',
+} = {}) {
+  const normalizedMime = normalizeAudioMimeType(mimeType);
+  const cleanLang = String(language ?? '').trim();
+  const durationNote = duration > 0 ? ` (${formatDurationCompact(duration)})` : '';
+
+  const instructions = [
+    `Transcribe the attached voice message${durationNote} verbatim in the speaker's original language.`,
+    'Output ONLY the plain transcript text.',
+    'Rules: no header or prefix (no "Transcript:"), no surrounding quotes, no markdown fences, no commentary, no tool calls, and do NOT answer or execute the request.',
+  ];
+  if (cleanLang) {
+    instructions.push(`Spoken language hint: ${cleanLang}.`);
+  }
+
+  return [
+    {
+      type: 'audio',
+      mimeType: normalizedMime,
+      data: Buffer.isBuffer(audioBuffer) ? audioBuffer.toString('base64') : Buffer.from(audioBuffer).toString('base64'),
+    },
+    {
+      type: 'text',
+      text: instructions.join('\n'),
+    },
+  ];
+}
+
+/**
+ * Cleans accidental formatting wrappers or transcript prefixes emitted by an LLM
+ * during Stage 1 ACP pre-transcription while preserving verbatim speech (`REQ-ACP-023`).
+ */
+export function cleanAcpTranscriptOutput(rawText) {
+  let text = String(rawText ?? '').replace(/\r\n/g, '\n').trim();
+  if (!text) return '';
+
+  // Strip wrapping fenced code block if the entire output is fenced
+  const fenceMatch = text.match(/^```[^\n]*\n([\s\S]*?)\n```$/);
+  if (fenceMatch) {
+    text = fenceMatch[1].trim();
+  }
+
+  // Strip accidental leading Transcript/Расшифровка/Розшифровка label
+  text = text.replace(
+    /^(?:🎙️?\s*)?(?:\*{1,2}|_{1,2})?(?:transcript|transcription|расшифровка|розшифровка|транскрипция|транскрипція)(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?\s*/i,
+    ''
+  ).trim();
+
+  // Strip matching single outer quote pair if the entire transcript was quoted
+  if (
+    (text.startsWith('"') && text.endsWith('"') && text.indexOf('"', 1) === text.length - 1) ||
+    (text.startsWith('«') && text.endsWith('»') && text.indexOf('»', 1) === text.length - 1)
+  ) {
+    text = text.slice(1, -1).trim();
+  }
+
+  return text;
+}
+
+/**
+ * Builds the Stage 2 text prompt sent to the main ACP session after Stage 1 has already
+ * echoed the verbatim transcript to Telegram as Message #1 (`REQ-ACP-023`).
+ */
+export function buildPreTranscribedVoicePrompt({
+  transcript = '',
+  caption = '',
+  duration = 0,
+} = {}) {
+  const cleanTranscript = String(transcript ?? '').trim();
+  const cleanCaption = String(caption ?? '').trim();
+  const durationNote = duration > 0 ? ` (${formatDurationCompact(duration)})` : '';
+
+  const lines = [
+    `The user sent a Telegram voice message${durationNote}.`,
+    'The verbatim transcript below has ALREADY been sent to the user as a separate first message — do NOT repeat a "🎙️ Transcript:" header. Directly answer or propose options while keeping read-only confirm-first voice safety on new requests.',
+    '',
+    'Transcript:',
+    cleanTranscript,
+  ];
+
+  if (cleanCaption) {
+    lines.push('', 'Additional text caption from the user:', cleanCaption);
+  }
+
+  return lines.join('\n');
 }
 
 /**

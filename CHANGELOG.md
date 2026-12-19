@@ -6,6 +6,16 @@ All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.17.0] — 2026-12-19
+
+### Added
+- **Two-Stage Fast ACP Voice Pre-Transcription — Immediate Transcript #1 → Answer #2 (`REQ-ACP-023`):**
+  - Added domain helpers in `src/voice.mjs`: `selectFastTranscribeModel()` (ranks fastest audio-capable Gemini models — Flash Lite > Flash > Hydrogen > Helium > Carbon > Gemini — while skipping non-Gemini/orchestrator models and honoring explicit overrides), `selectLowestThoughtLevel()`, `buildAcpTranscribeOnlyPromptBlocks()`, `cleanAcpTranscriptOutput()`, and `buildPreTranscribedVoicePrompt()`.
+  - Wired Stage 1 ephemeral zero-MCP ACP transcription (`cwd: <stateDir>/voice-stt-cwd`, `mcpServers: []`) in `src/acp-daemon.mjs`: when handling Telegram voice/audio messages in ACP mode (`voice.acpPreTranscribe=true` & `voice.echoTranscript=true`, enabled by default), TgSync immediately echoes the verbatim transcript as **Message #1** (`🎙️ Transcript`) and closes the ephemeral session while launching Stage 2 on the main topic session for **Message #2** (without re-uploading audio or repeating the transcript header).
+  - Unlocked voice replies to pending permission cards and `ask_question` wizards directly in ACP mode (previously local-STT only), enforced fail-closed auto-cancellation of any Stage 1 permission requests, hid internal transcription sessions from `/sessions` (across restarts via `voice-stt-cwd`), added `/cancel` & `shutdown()` cancellation, and added seamless automatic fallback to single-turn native ACP audio on Stage 1 timeout/error.
+  - Added live per-topic `/voice pretranscribe [on|off]` command and `ac:voice:pre:*` inline toggle (inherited on `/fork`), `/status` `(2-step)` indicator, CLI `npm run status` fields, and `TGSYNC_VOICE_ACP_PRE_TRANSCRIBE` / `TGSYNC_VOICE_TRANSCRIBE_MODEL` / `TGSYNC_VOICE_TRANSCRIBE_TIMEOUT_SECONDS` config options (`src/config.mjs`, `config.default.json`, `.env.example`, `src/session-store.mjs`).
+  - Added unit and end-to-end controller tests in `test/voice.test.mjs` and `test/acp-daemon.test.mjs`.
+
 ## [2.16.1] — 2026-12-19
 
 ### Fixed

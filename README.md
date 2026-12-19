@@ -1,4 +1,4 @@
-# telegram-antigravity-bridge (`v2.16.1`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# telegram-antigravity-bridge (`v2.17.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)  
 > **Naming Note:** Formerly known as **TgSync**. Runtime identifiers (`bin/tgsync.mjs`, `tgsync.service`, `TGSYNC_*` env vars, `[tgsync:send-file ...]`, and `/tmp/tgsync-media-*`) keep the `tgsync` prefix for backward compatibility.
@@ -61,7 +61,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/autonomy` | Toggle 3-Zone Autonomy policy (`prompt` / `three-zone`) for this chat/topic |
 | `/effort` | Inline picker for thinking effort (`low` / `medium` / `high` / `xhigh`) |
 | `/verbose` | Switch tool activity display (`compact` / `quiet` / `verbose`) |
-| `/voice` | Configure hybrid voice notes (`auto` / `acp` / `stt`) and toggle verbatim transcript echo (`ON` / `OFF`) per chat/topic |
+| `/voice` | Configure hybrid voice notes (`auto` / `acp` / `stt`), transcript echo (`ON` / `OFF`), and 2-step fast ACP pre-transcription per chat/topic |
 | `/help` | Command reference |
 
 > Native Antigravity slash commands and skills (`/plan`, `/compact`, `/goal`, `/grill-me`, `/boost`, and installed skills) are **dynamically synced** from ACP `available_commands_update` into Telegram's `/` autocomplete menu (`REQ-ACP-020`). Hyphenated names are normalized to underscores (`-` → `_`, e.g., `/grill_me` or compact `/grillme` → `/grill-me`), cached across restarts in `.state/acp_commands.json`, and transparently rewritten before forwarding to `agy acp`.
@@ -91,7 +91,10 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_ACP_SANDBOX` | `false` | Pass `--sandbox` to `agy acp` |
 | `TGSYNC_VOICE_ENABLED` | `true` | Enable Telegram voice note & audio message handling |
 | `TGSYNC_VOICE_PROVIDER` | `auto` | Hybrid voice backend (`auto`: local STT if configured else native ACP audio; `acp`; `stt`/`whisper`) |
-| `TGSYNC_VOICE_ECHO_TRANSCRIPT` | `true` | Include verbatim transcript alongside ACP replies or as an immediate pre-turn echo in local STT mode |
+| `TGSYNC_VOICE_ECHO_TRANSCRIPT` | `true` | Echo verbatim transcript immediately as Message #1 (in 2-step ACP or local STT mode) or inline in single-turn ACP replies |
+| `TGSYNC_VOICE_ACP_PRE_TRANSCRIBE` | `true` | Two-stage fast ACP voice pre-transcription: immediately send Message #1 via a fast zero-MCP Gemini session while Stage 2 generates Message #2 (`REQ-ACP-023`) |
+| `TGSYNC_VOICE_TRANSCRIBE_MODEL` | auto | Optional ACP model ID/name override for Stage 1 fast pre-transcription (empty = auto-pick fastest Gemini model + lowest effort) |
+| `TGSYNC_VOICE_TRANSCRIBE_TIMEOUT_SECONDS` | `45` | Stage 1 ACP pre-transcription timeout in seconds (`5..300`; falls back automatically to single-turn ACP audio on timeout) |
 | `TGSYNC_VOICE_LANGUAGE` | auto-detect | Optional ISO-639-1 language hint (e.g., `uk`, `en`) |
 | `TGSYNC_VOICE_STT_COMMAND` | — | Optional local STT CLI template (e.g., `whisper-cli -m ~/models/ggml-base.bin -f {input} --no-timestamps`) |
 | `TGSYNC_VIDEO_ENABLED` | `true` | Enable Telegram `video`, `video_note` (round video), `animation`, and video `document` ingestion |
