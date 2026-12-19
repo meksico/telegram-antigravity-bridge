@@ -2233,3 +2233,176 @@ test('REQ-ACP-023: two-stage fast ACP voice pre-transcription echoes Message #1 
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test('REQ-ACP-024 (#51): hybrid .md reply delivery, /md command & inline menu, /status visibility & fallback', async () => {
+  assert.ok(BOT_COMMANDS.some((c) => c.command === 'md'), 'BOT_COMMANDS must register /md');
+
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-md-state-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-md-ws-'));
+
+  try {
+    const tg = createMockTgClient();
+    const acp = createMockAcpClient();
+    const config = {
+      version: '2.18.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '555',
+      allowedUserIds: ['555'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        defaultWorkspace: tmpWs,
+        projectsRoot: path.dirname(tmpWs),
+        verbosity: 'quiet',
+        statusThrottleMs: 10,
+      },
+      outbound: {
+        enabled: true,
+        markdownFile: {
+          mode: 'auto',
+          minChars: 1800,
+          minHeadings: 3,
+          tablesAsFile: true,
+        },
+      },
+      registry: { enabled: false },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      stateDir: tmpState,
+      limitsProvider: { getLimits: async () => normalizeQuotaPayload({}) },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    async function runPromptAndEmitReply(userText, agentReply) {
+      const res = await ctrl.handleMessage({
+        from: { id: 555 },
+        chat: { id: 555, type: 'private' },
+        text: userText,
+      });
+      assert.equal(res.started, true);
+      const lastPrompt = acp.calls.prompt.at(-1);
+      acp.emit('session_update', {
+        sessionId: lastPrompt.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: agentReply },
+        },
+      });
+      acp.resolveNextPrompt({ stopReason: 'end_turn' });
+      await res.turnPromise;
+    }
+
+    // 1. Short reply stays inline Telegram text
+    await runPromptAndEmitReply('hi', 'Привет! Чем помочь?');
+    assert.equal(tg.uploads.length, 0);
+    assert.ok(tg.sent.some((m) => m.html.includes('Привет! Чем помочь?')));
+
+    // 2. Reply containing a Markdown table is automatically delivered as a .md document
+    const tableReply = [
+      '# Отчёт по опциям',
+      '',
+      'Сравнил три подхода для Telegram-моста.',
+      '',
+      '| Вариант | Итог |',
+      '| :--- | ---: |',
+      '| Гибрид | 90 |',
+    ].join('\n');
+    await runPromptAndEmitReply('compare options', tableReply);
+    assert.equal(tg.uploads.length, 1);
+    const docUpload = tg.uploads[0];
+    assert.equal(docUpload.method, 'sendDocument');
+    assert.equal(docUpload.mimeType, 'text/markdown');
+    assert.equal(docUpload.fileName, 'otchyot-po-optsiyam.md');
+    assert.equal(docUpload.buffer.toString('utf8'), tableReply);
+    assert.ok(docUpload.caption.includes('Отчёт по опциям'));
+    assert.ok(docUpload.caption.includes('Сравнил три подхода'));
+    assert.ok(docUpload.caption.length <= 1024);
+
+    // 3. /md off disables .md delivery for this topic -> table goes inline
+    const offCmd = await ctrl.handleMessage({
+      from: { id: 555 },
+      chat: { id: 555, type: 'private' },
+      text: '/md off',
+    });
+    assert.equal(offCmd.handled, true);
+    assert.equal(offCmd.command, 'md');
+    const sentBeforeOff = tg.sent.length;
+    await runPromptAndEmitReply('compare again', tableReply);
+    assert.equal(tg.uploads.length, 1, 'No new sendDocument when /md off');
+    assert.ok(tg.sent.length > sentBeforeOff);
+
+    // 4. /md always sends even short replies as .md files
+    await ctrl.handleMessage({
+      from: { id: 555 },
+      chat: { id: 555, type: 'private' },
+      text: '/md always',
+    });
+    await runPromptAndEmitReply('ping', 'Pong.');
+    assert.equal(tg.uploads.length, 2);
+    assert.equal(tg.uploads[1].buffer.toString('utf8'), 'Pong.');
+    assert.ok(tg.uploads[1].fileName.endsWith('.md'));
+
+    // 5. /md interactive menu + invalid arg guard + inline callback switching back to auto
+    await ctrl.handleMessage({
+      from: { id: 555 },
+      chat: { id: 555, type: 'private' },
+      text: '/md bogus',
+    });
+    assert.ok(tg.sent.at(-1).html.includes('Usage:'));
+
+    await ctrl.handleMessage({
+      from: { id: 555 },
+      chat: { id: 555, type: 'private' },
+      text: '/md',
+    });
+    const menuMsg = tg.sent.at(-1);
+    assert.ok(menuMsg.html.includes('Markdown (.md) Reply Delivery'));
+    assert.ok(menuMsg.replyMarkup.inline_keyboard.flat().some((b) => b.callback_data === 'ac:md:auto'));
+
+    const cbRes = await ctrl.handleCallbackQuery({
+      id: 'cb-md-auto',
+      from: { id: 555 },
+      data: 'ac:md:auto',
+      message: { message_id: menuMsg.message_id, chat: { id: 555, type: 'private' } },
+    });
+    assert.equal(cbRes.handled, true);
+    assert.equal(cbRes.value, 'auto');
+    assert.ok(tg.edited.at(-1).html.includes('<code>auto</code>'));
+
+    // 6. /status and /help surface /md
+    await ctrl.handleMessage({
+      from: { id: 555 },
+      chat: { id: 555, type: 'private' },
+      text: '/status',
+    });
+    assert.ok(tg.sent.at(-1).html.includes('MD Replies (/md):'));
+
+    await ctrl.handleMessage({
+      from: { id: 555 },
+      chat: { id: 555, type: 'private' },
+      text: '/help',
+    });
+    assert.ok(tg.sent.at(-1).html.includes('/md [auto|always|off]'));
+
+    // 7. Graceful fallback to inline HTML when sendDocument fails
+    const originalSendDocument = tg.sendDocument;
+    tg.sendDocument = async () => {
+      throw new Error('simulated upload error');
+    };
+    const sentBeforeFallback = tg.sent.length;
+    await runPromptAndEmitReply('fallback test', tableReply);
+    tg.sendDocument = originalSendDocument;
+    assert.ok(
+      tg.sent.slice(sentBeforeFallback).some((m) => m.html.includes('Отчёт по опциям')),
+      'Failed sendDocument must fall back cleanly to inline HTML message'
+    );
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

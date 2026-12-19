@@ -78,7 +78,13 @@
   "outbound": {
     "enabled": true,
     "maxBytes": 52428800,
-    "maxFilesPerTurn": 5
+    "maxFilesPerTurn": 5,
+    "markdownFile": {
+      "mode": "auto",
+      "minChars": 1800,
+      "minHeadings": 3,
+      "tablesAsFile": true
+    }
   },
   "files": {
     "enabled": true,

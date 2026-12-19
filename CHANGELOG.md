@@ -6,6 +6,16 @@ All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are
 
 - Future ACP enhancements and mobile workflow ergonomics.
 
+## [2.18.0] — 2026-12-19
+
+### Added
+- **Smart Hybrid Markdown (`.md`) Reply Delivery & `/md` Control (`REQ-ACP-024`, `#51`):**
+  - Added deterministic Markdown classification and caption helpers in `src/markdown.mjs`: `normalizeMarkdownFileMode()`, `hasMarkdownTable()`, `countMarkdownHeadings()` (ignoring fenced code blocks), `shouldSendAsMarkdownFile()`, `extractMarkdownTitle()`, `deriveMarkdownFilename()` (with Russian/Ukrainian Cyrillic-to-Latin transliteration), `extractMarkdownPreviewLines()`, `formatMarkdownFileCaption()` (workspace header + title + filename + byte size + clean 2–3 line preview strictly `<= 1024` chars), and `formatMarkdownFileConfigSummary()`.
+  - Wired in-memory UTF-8 `.md` delivery via `tgClient.sendDocument` (`mimeType: "text/markdown"`, zero temp files on disk) into `src/acp-daemon.mjs` (`deliverAgentReply`) and legacy `src/transcript.mjs` with automatic graceful fallback to chunked HTML `sendMessage` if `sendDocument` fails or is unavailable.
+  - Added `outbound.markdownFile` config schema (`mode`: `auto` | `always` | `off`, `minChars`: `1800`, `minHeadings`: `3`, `tablesAsFile`: `true`) and `TGSYNC_OUTBOUND_MD_*` env overrides (`src/config.mjs`, `config.default.json`, `.env.example`).
+  - Added live per-topic Telegram `/md [auto|always|off|default]` command and `ac:md:*` inline mode picker persisted via `markdownFileMode` in `.state/acp_sessions.json` (`src/session-store.mjs`, inherited on `/fork`), registered in `BOT_COMMANDS`, `/help`, `/status`, and CLI `npm run status` (`bin/tgsync.mjs`).
+  - Added comprehensive unit and end-to-end controller tests in `test/markdown.test.mjs` and `test/acp-daemon.test.mjs`.
+
 ## [2.17.0] — 2026-12-19
 
 ### Added

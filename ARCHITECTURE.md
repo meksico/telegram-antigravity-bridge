@@ -1,4 +1,4 @@
-# telegram-antigravity-bridge Architecture (`v2.17.0`)
+# telegram-antigravity-bridge Architecture (`v2.18.0`)
 
 ## 1. Architectural Principles
 
@@ -25,7 +25,7 @@
 | **ACP Protocol Adapter** | [src/acp-client.mjs](src/acp-client.mjs) | Spawns/supervises `agy acp`, JSON-RPC 2.0 stdio framing, request/response correlation, `session/*` RPCs, permission responses, crash recovery |
 | **Session & Workspace Store** | [src/session-store.mjs](src/session-store.mjs) | Atomic persistence of per-chat/topic active `sessionId`, `cwd`, model/mode/effort/verbosity prefs (`.state/acp_sessions.json`), and workspace discovery |
 | **Config & Secrets** | [src/config.mjs](src/config.mjs), [config.default.json](config.default.json) | `.env` + `config.default.json` + `config.local.json` merging, `acp` settings (`defaultMode`, `verbosity`, `projectsRoot`, `agyBin`) |
-| **Markdown & Telegram Transport** | [src/markdown.mjs](src/markdown.mjs), [src/telegram.mjs](src/telegram.mjs) | Balanced code-fence HTML chunking (`<= 4096` chars), Telegram Bot API (`sendMessage`, `editMessageText` w/ inline keyboards, `deleteMessage`, `answerCallbackQuery`, `sendChatAction`, `setMyCommands`, `getFile`, `logOut`, `close`, streaming `downloadFileToPath` with `--local` copy & byte-cap abort, `fs.openAsBlob` multipart + `--local` `file://` uploads `sendDocument`/`sendPhoto`/`sendVideo`/`sendAudio`), `429` retry, plain-text fallback |
+| **Markdown & Telegram Transport** | [src/markdown.mjs](src/markdown.mjs), [src/telegram.mjs](src/telegram.mjs) | Balanced code-fence HTML chunking (`<= 4096` chars), smart hybrid `.md` file classification (`shouldSendAsMarkdownFile`, table/heading/length detection, Cyrillic-safe slug filenames, 2–3 line preview HTML captions `<= 1024` chars, `REQ-ACP-024`), Telegram Bot API (`sendMessage`, `editMessageText` w/ inline keyboards, `deleteMessage`, `answerCallbackQuery`, `sendChatAction`, `setMyCommands`, `getFile`, `logOut`, `close`, streaming `downloadFileToPath` with `--local` copy & byte-cap abort, `fs.openAsBlob` multipart + `--local` `file://` uploads `sendDocument`/`sendPhoto`/`sendVideo`/`sendAudio`), `429` retry, plain-text fallback |
 | **Legacy Hook Bridge (Optional/Deprecated)** | [src/hook.mjs](src/hook.mjs), [src/policy.mjs](src/policy.mjs), [src/broker.mjs](src/broker.mjs), [src/transcript.mjs](src/transcript.mjs), [src/installer.mjs](src/installer.mjs) | Retained with `TGSYNC_ACP_MANAGED=1` bypass guard and `antigravity-cli` path fix; disabled by default in `v2.0.0` |
 
 ---
@@ -58,7 +58,7 @@ Telegram User (Mobile / Desktop — No Laptop / No SSH)
    │      └─► Inline Permission Card ([Allow] [Allow Always] [Deny] + Reply-with-feedback)
    │          └─► User tap/reply ──► JSON-RPC response { outcome: { outcome: "selected", optionId } }
    └── session/update (agent_message_chunk) + end_turn
-          ├─► [src/markdown.mjs] ──► [src/telegram.mjs] ──► Full HTML Agent Reply in Telegram
+          ├─► [src/markdown.mjs] ──► short reply: HTML message / long or table/structured reply: in-memory .md sendDocument (w/ HTML fallback)
           └─► [src/outbound.mjs] (security & size checks) ──► [src/telegram.mjs] (sendPhoto/Video/Audio/Document)
 ```
 
