@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ensureStateDirs } from './config.mjs';
+import {
+  deriveMarkdownFilename,
+  formatMarkdownFileCaption,
+  shouldSendAsMarkdownFile,
+} from './markdown.mjs';
 import { sendMessageWithTopicRecovery } from './routing.mjs';
 import {
   formatAgentMessageChunks,
@@ -435,11 +440,43 @@ export async function syncConversationTranscript(payload, config, tgClient, { ev
         }
 
         if (streamCfg.agentMessages !== false && typeof step.content === 'string' && step.content.trim()) {
-          const agentChunks = formatAgentMessageChunks({
-            workspaceLabel,
-            text: step.content.trim(),
-          });
-          await sendHtmlChunks(tgClient, resolvedTarget, agentChunks, payload, config, false);
+          const agentText = step.content.trim();
+          const mdDecision = shouldSendAsMarkdownFile(agentText, config.outbound?.markdownFile ?? {});
+          let sentAsDoc = false;
+          if (mdDecision.asFile && typeof tgClient.sendDocument === 'function') {
+            const buffer = Buffer.from(agentText, 'utf8');
+            const fileName = deriveMarkdownFilename(agentText, {
+              fallbackPrefix: workspaceLabel ? `reply-${workspaceLabel}` : 'reply',
+            });
+            const caption = formatMarkdownFileCaption({
+              workspaceLabel,
+              markdown: agentText,
+              fileName,
+              byteLength: buffer.length,
+            });
+            try {
+              await tgClient.sendDocument({
+                chatId: resolvedTarget.chatId,
+                messageThreadId: resolvedTarget.messageThreadId,
+                buffer,
+                fileName,
+                mimeType: 'text/markdown',
+                caption,
+                parseMode: 'HTML',
+                disableNotification: false,
+              });
+              sentAsDoc = true;
+            } catch {
+              sentAsDoc = false;
+            }
+          }
+          if (!sentAsDoc) {
+            const agentChunks = formatAgentMessageChunks({
+              workspaceLabel,
+              text: agentText,
+            });
+            await sendHtmlChunks(tgClient, resolvedTarget, agentChunks, payload, config, false);
+          }
         }
 
         if (streamCfg.agentQuestions !== false && Array.isArray(step.tool_calls)) {

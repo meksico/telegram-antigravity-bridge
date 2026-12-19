@@ -4,32 +4,32 @@
 ## 0. Project Executive Summary Card
 
 > **Project:** `telegram-antigravity-bridge` · **Archetype:** `cli-tooling` · **Status:** `ACTIVE` · **Milestone:** `v1.0.0`  
-> **Navigation:** [Global Portfolio (`PORTFOLIO.md`)](https://github.com/meksico/agentic-library/blob/main/PORTFOLIO.md) · [SRS Baseline](./SRS.md) · [Telemetry Ledger](./.wbs/telemetry.jsonl) · **Last Synced:** `2026-12-17 08:12 UTC`
+> **Navigation:** [Global Portfolio (`PORTFOLIO.md`)](https://github.com/meksico/agentic-library/blob/main/PORTFOLIO.md) · [SRS Baseline](./SRS.md) · [Telemetry Ledger](./.wbs/telemetry.jsonl) · **Last Synced:** `2026-12-19 13:57 UTC`
 
 | Delivery & Velocity | Value | PM / PO Health Score | Value | Band |
 | :--- | :--- | :--- | :---: | :---: |
-| **Progress (`SP`)** | `██████████` `100.0%` (`73 / 73 SP` · `17/17` stories) | **Value Delivery Ratio (`VDR`)** | `73.4%` | `GREEN` |
-| **Active Speed** | `1.1 min/SP` (`53.84 SP/hr`) | **Governance Overhead Tax (`OHT`)** | `13.5%` | `GREEN` |
-| **Unit Economics** | Pure `~$0.29/SP` · Loaded TCO `~$0.29/SP` | **Rework Ratio (`RWR`)** | `13.1%` | `GREEN` |
-| **Total Spend (TCO)** | `25.80M` tok (`617k/24.91M/271k`) · `~$11.21` · Cache `97.6%` | **Cost Perf. Index (`CPI`)** | `1.00` | `GREEN` |
+| **Progress (`SP`)** | `██████████` `100.0%` (`78 / 78 SP` · `18/18` stories) | **Value Delivery Ratio (`VDR`)** | `73.4%` | `GREEN` |
+| **Active Speed** | `1.2 min/SP` (`49.74 SP/hr`) | **Governance Overhead Tax (`OHT`)** | `13.1%` | `GREEN` |
+| **Unit Economics** | Pure `~$0.30/SP` · Loaded TCO `~$0.30/SP` | **Rework Ratio (`RWR`)** | `13.5%` | `GREEN` |
+| **Total Spend (TCO)** | `29.90M` tok (`729k/28.87M/306k`) · `~$12.92` · Cache `97.5%` | **Cost Perf. Index (`CPI`)** | `1.00` | `GREEN` |
 | **Remaining Forecast** | Completed | **Calibration Source** | `Completed` | `AMBER` |
 
 | Cost Decomposition Bucket | Absolute Tokens | API-Eq. USD | Share (`%`) | Distribution | Band |
 | :--- | :---: | :---: | :---: | :--- | :---: |
-| **1. Planning & Discovery** *(SRS, arch, reading, plans)* | `9.72M` | `~$3.79` | `33.8%` | `███▌░░░░░░` | `AMBER` |
-| **2. Delivery & Coding** *(production code, UI, first-pass tests)* | `8.25M` | `~$4.44` | `39.6%` | `████░░░░░░` | `AMBER` |
-| **3. Verification & Rework** *(QA runs, test-fix loops, bugs)* | `4.15M` | `~$1.47` | `13.1%` | `█▌░░░░░░░░` | `GREEN` |
-| **4. Governance & Ops** *(global rules, WBS/GitHub sync, git)* | `3.68M` | `~$1.52` | `13.5%` | `█▌░░░░░░░░` | `GREEN` |
-| **Total Project TCO (`Direct + Overhead`)** | **`25.80M`** | **`~$11.21`** | `100.0%` | `██████████` | **`AMBER`** |
+| **1. Planning & Discovery** *(SRS, arch, reading, plans)* | `11.46M` | `~$4.44` | `34.4%` | `███▌░░░░░░` | `AMBER` |
+| **2. Delivery & Coding** *(production code, UI, first-pass tests)* | `9.39M` | `~$5.04` | `39.0%` | `████░░░░░░` | `AMBER` |
+| **3. Verification & Rework** *(QA runs, test-fix loops, bugs)* | `4.91M` | `~$1.74` | `13.5%` | `█▌░░░░░░░░` | `GREEN` |
+| **4. Governance & Ops** *(global rules, WBS/GitHub sync, git)* | `4.14M` | `~$1.70` | `13.1%` | `█▌░░░░░░░░` | `GREEN` |
+| **Total Project TCO (`Direct + Overhead`)** | **`29.90M`** | **`~$12.92`** | `100.0%` | `██████████` | **`AMBER`** |
 <!-- WBS-SUMMARY-CARD:END -->
 
 ---
 
 ## 1. Executive Status Board
 
-- **Active Target:** `v2.10.0` ACP-First Telegram-Only Engine + Unified Local Bot API Ops & Cache Pruning (`REQ-ACP-001..017`) — **Verified (`92/92` tests passing)**
-- **Next Up (Queued):** None — Epic `#15` (`v2.10.0`) complete (`100%` of planned stories shipped)
-- **Last Completed:** `v2.10.0` Story `#34` (`3 SP`) — Unified Local Bot API lifecycle CLI (`up`, `down`, `restart`, `logs`, `prune`), reboot-safe readiness wait (`waitForLocalBotApiReady`), and fail-closed auto-pruning of cached Telegram media files (`pruneLocalBotApiCache`, `inspectLocalBotApiCacheStats`) strictly preserving TDLib DB files (`REQ-ACP-017`)
+- **Active Target:** `v2.18.0` ACP-First Telegram-Only Engine + Smart Hybrid `.md` Reply Delivery (`REQ-ACP-001..024`) — **Verified (`126/126` tests passing)**
+- **Next Up (Queued):** None — Story `#51` (`v2.18.0`) complete
+- **Last Completed:** `v2.18.0` Story `#51` (`5 SP`) — Smart Hybrid Markdown (`.md`) Reply Delivery & `/md` Control (`REQ-ACP-024`)
 - **GitHub Project Board:** [telegram-antigravity-bridge Delivery Board (#8)](https://github.com/users/meksico/projects/8)
 - **Canonical Specification:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md)
 
@@ -75,3 +75,4 @@
 | [`#30`](https://github.com/meksico/telegram-antigravity-bridge/issues/30) | Local Telegram Bot API Server support (up to 2 GiB files, streaming & `--local` mode) (`REQ-ACP-015`) | Story | P1 - High | 5 | DONE | `6.68M (128k/6.49M/64k) · ~$2.81 ~est` | v2.8.0 |
 | [`#32`](https://github.com/meksico/telegram-antigravity-bridge/issues/32) | Global Multi-Messenger Workspace & Channel Registry Adapter & Opt-In Git Sync (`REQ-ACP-016`) | Story | P1 - High | 5 | DONE | `2.16M (59k/2.08M/25k) · ~$0.96 ~est` | v2.9.0 |
 | [`#34`](https://github.com/meksico/telegram-antigravity-bridge/issues/34) | Unified Local Bot API lifecycle CLI, startup readiness wait & auto-cache pruning (`REQ-ACP-017`) | Story | P1 - High | 3 | DONE | `5.57M (58k/5.49M/23k) · ~$2.01 ~est` | v2.10.0 |
+| [`#51`](https://github.com/meksico/telegram-antigravity-bridge/issues/51) | Smart Hybrid Markdown (`.md`) File Delivery & `/md` Control (`REQ-ACP-024`) | Story | P1 - High | 5 | DONE | `4.10M (112k/3.96M/34k) · ~$1.71 ~est` | v2.18.0 |

@@ -1,4 +1,4 @@
-# telegram-antigravity-bridge (`v2.17.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# telegram-antigravity-bridge (`v2.18.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)  
 > **Naming Note:** Formerly known as **TgSync**. Runtime identifiers (`bin/tgsync.mjs`, `tgsync.service`, `TGSYNC_*` env vars, `[tgsync:send-file ...]`, and `/tmp/tgsync-media-*`) keep the `tgsync` prefix for backward compatibility.
@@ -62,6 +62,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/effort` | Inline picker for thinking effort (`low` / `medium` / `high` / `xhigh`) |
 | `/verbose` | Switch tool activity display (`compact` / `quiet` / `verbose`) |
 | `/voice` | Configure hybrid voice notes (`auto` / `acp` / `stt`), transcript echo (`ON` / `OFF`), and 2-step fast ACP pre-transcription per chat/topic |
+| `/md [auto\|always\|off]` | Configure smart hybrid `.md` reply delivery (`auto`: long/table/structured replies arrive as native `.md` files with title + preview caption while short replies stay inline; `always`; `off`) |
 | `/help` | Command reference |
 
 > Native Antigravity slash commands and skills (`/plan`, `/compact`, `/goal`, `/grill-me`, `/boost`, and installed skills) are **dynamically synced** from ACP `available_commands_update` into Telegram's `/` autocomplete menu (`REQ-ACP-020`). Hyphenated names are normalized to underscores (`-` → `_`, e.g., `/grill_me` or compact `/grillme` → `/grill-me`), cached across restarts in `.state/acp_commands.json`, and transparently rewritten before forwarding to `agy acp`.
@@ -107,6 +108,10 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_OUTBOUND_ENABLED` | `true` | Enable outbound file, image, audio & video delivery from Antigravity back to Telegram |
 | `TGSYNC_OUTBOUND_MAX_BYTES` | `52428800` (`2000 MiB` local) | Max outbound upload size in bytes (`50 MiB` cap on cloud API; up to `2000 MiB` on Local Bot API) |
 | `TGSYNC_OUTBOUND_MAX_FILES_PER_TURN` | `5` | Max outbound files delivered in a single agent turn (prevents accidental spam) |
+| `TGSYNC_OUTBOUND_MD_MODE` | `auto` | Smart `.md` reply file delivery (`auto`: long/table/structured replies as `.md`, short replies inline; `always`; `off`) (`REQ-ACP-024`) |
+| `TGSYNC_OUTBOUND_MD_MIN_CHARS` | `1800` | Character length threshold in `auto` mode before sending reply as `.md` (`200..20000`) |
+| `TGSYNC_OUTBOUND_MD_MIN_HEADINGS` | `3` | ATX heading count threshold in `auto` mode (`0` disables heading-count trigger) |
+| `TGSYNC_OUTBOUND_MD_TABLES_AS_FILE` | `true` | Automatically deliver replies containing GFM Markdown tables as `.md` files in `auto` mode |
 | `TGSYNC_FILES_ENABLED` | `true` | Enable programmatic zero-LLM `/files` VPS file navigator & upload dropzone |
 | `TGSYNC_FILES_ALLOWED_ROOTS` | `TGSYNC_PROJECTS_ROOT` | Comma-separated hard-jailed root directories for `/files` (e.g. `~/projects,~/Downloads`; fails closed if unset & no `projectsRoot`) |
 | `TGSYNC_FILES_PAGE_SIZE` | `10` | Items per directory page (`4..25`) |

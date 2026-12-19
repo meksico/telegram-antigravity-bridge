@@ -8,6 +8,13 @@ import {
   normalizeExtensionList,
 } from './document.mjs';
 import {
+  DEFAULT_MD_FILE_MIN_CHARS,
+  DEFAULT_MD_FILE_MIN_HEADINGS,
+  DEFAULT_MD_FILE_MODE,
+  DEFAULT_MD_FILE_TABLES_AS_FILE,
+  normalizeMarkdownFileMode,
+} from './markdown.mjs';
+import {
   DEFAULT_OUTBOUND_MAX_BYTES,
   DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
   OUTBOUND_MAX_FILES_CEILING,
@@ -34,7 +41,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.17.0';
+export const APP_VERSION = '2.18.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -669,6 +676,48 @@ export function loadConfig(overrides = {}) {
   outbound.maxFilesPerTurn = Number.isInteger(parsedOutboundMaxFiles) && parsedOutboundMaxFiles > 0
     ? Math.min(OUTBOUND_MAX_FILES_CEILING, parsedOutboundMaxFiles)
     : DEFAULT_OUTBOUND_MAX_FILES_PER_TURN;
+
+  const rawMarkdownFile = {
+    mode: DEFAULT_MD_FILE_MODE,
+    minChars: DEFAULT_MD_FILE_MIN_CHARS,
+    minHeadings: DEFAULT_MD_FILE_MIN_HEADINGS,
+    tablesAsFile: DEFAULT_MD_FILE_TABLES_AS_FILE,
+    ...(defaultCfg.outbound?.markdownFile ?? {}),
+    ...(localCfg.outbound?.markdownFile ?? {}),
+    ...(overrides.outbound?.markdownFile ?? {}),
+  };
+
+  const mdMode = normalizeMarkdownFileMode(
+    getEnv('TGSYNC_OUTBOUND_MD_MODE') || rawMarkdownFile.mode,
+    DEFAULT_MD_FILE_MODE
+  );
+  const parsedMdMinChars = Number.parseInt(
+    getEnv('TGSYNC_OUTBOUND_MD_MIN_CHARS') ||
+      String(rawMarkdownFile.minChars ?? DEFAULT_MD_FILE_MIN_CHARS),
+    10
+  );
+  const mdMinChars = Number.isInteger(parsedMdMinChars) && parsedMdMinChars > 0
+    ? Math.max(200, Math.min(20000, parsedMdMinChars))
+    : DEFAULT_MD_FILE_MIN_CHARS;
+  const parsedMdMinHeadings = Number.parseInt(
+    getEnv('TGSYNC_OUTBOUND_MD_MIN_HEADINGS') ||
+      String(rawMarkdownFile.minHeadings ?? DEFAULT_MD_FILE_MIN_HEADINGS),
+    10
+  );
+  const mdMinHeadings = Number.isInteger(parsedMdMinHeadings) && parsedMdMinHeadings >= 0
+    ? Math.min(50, parsedMdMinHeadings)
+    : DEFAULT_MD_FILE_MIN_HEADINGS;
+  const envMdTables = getEnv('TGSYNC_OUTBOUND_MD_TABLES_AS_FILE').trim().toLowerCase();
+  let mdTablesAsFile = rawMarkdownFile.tablesAsFile !== false;
+  if (envMdTables === 'false' || envMdTables === '0') mdTablesAsFile = false;
+  else if (envMdTables === 'true' || envMdTables === '1') mdTablesAsFile = true;
+
+  outbound.markdownFile = {
+    mode: mdMode,
+    minChars: mdMinChars,
+    minHeadings: mdMinHeadings,
+    tablesAsFile: mdTablesAsFile,
+  };
 
   const files = {
     enabled: true,

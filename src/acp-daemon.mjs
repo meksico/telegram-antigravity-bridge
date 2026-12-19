@@ -62,6 +62,17 @@ import {
   formatLimitsTelegramHtml,
 } from './limits.mjs';
 import {
+  DEFAULT_MD_FILE_MIN_CHARS,
+  DEFAULT_MD_FILE_MIN_HEADINGS,
+  DEFAULT_MD_FILE_MODE,
+  DEFAULT_MD_FILE_TABLES_AS_FILE,
+  deriveMarkdownFilename,
+  formatMarkdownFileCaption,
+  formatMarkdownFileConfigSummary,
+  normalizeMarkdownFileMode,
+  shouldSendAsMarkdownFile,
+} from './markdown.mjs';
+import {
   evaluateSessionEditEligibility,
   evaluateThreeZoneCommandEligibility,
   evaluateThreeZoneReadEligibility,
@@ -162,6 +173,7 @@ const BOT_COMMANDS = [
   { command: 'effort', description: 'Switch thinking effort level' },
   { command: 'verbose', description: 'Set tool activity display (compact / quiet / verbose)' },
   { command: 'voice', description: 'Configure voice notes (auto / acp / stt & transcript echo)' },
+  { command: 'md', description: 'Set long/table reply .md file mode (auto / always / off)' },
   { command: 'help', description: 'Show Telegram-only workflow commands' },
 ];
 
@@ -538,12 +550,122 @@ export function createAcpTelegramController({
   }
 
   function getOutboundConfig() {
+    const rawMd = config.outbound?.markdownFile ?? {};
     return {
       enabled: true,
       maxBytes: DEFAULT_OUTBOUND_MAX_BYTES,
       maxFilesPerTurn: DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
       ...(config.outbound ?? {}),
+      markdownFile: {
+        mode: normalizeMarkdownFileMode(rawMd.mode, DEFAULT_MD_FILE_MODE),
+        minChars: Number(rawMd.minChars) > 0 ? Number(rawMd.minChars) : DEFAULT_MD_FILE_MIN_CHARS,
+        minHeadings:
+          rawMd.minHeadings != null && Number(rawMd.minHeadings) >= 0
+            ? Number(rawMd.minHeadings)
+            : DEFAULT_MD_FILE_MIN_HEADINGS,
+        tablesAsFile: rawMd.tablesAsFile !== false && DEFAULT_MD_FILE_TABLES_AS_FILE,
+      },
     };
+  }
+
+  function getMarkdownFileState(binding = null) {
+    const outboundCfg = getOutboundConfig();
+    const base = outboundCfg.markdownFile;
+    const topicOverride = binding?.markdownFileMode
+      ? normalizeMarkdownFileMode(binding.markdownFileMode, '')
+      : '';
+    const effective = {
+      ...base,
+      mode: topicOverride || base.mode,
+    };
+    return { base, topicOverride, effective };
+  }
+
+  function buildMarkdownFileMenuPayload(binding = null) {
+    const { topicOverride, effective } = getMarkdownFileState(binding);
+    const scopeNote = topicOverride ? 'topic override' : 'global default';
+    const lines = [
+      '📄 <b>Markdown (.md) Reply Delivery</b>',
+      '',
+      `<b>Mode:</b> <code>${escapeHtml(effective.mode)}</code> (<i>${escapeHtml(scopeNote)}</i>)`,
+      `<b>Auto triggers:</b> <code>&gt;${escapeHtml(String(effective.minChars))} chars</code> · <code>tables: ${effective.tablesAsFile ? 'on' : 'off'}</code> · <code>&gt;=${escapeHtml(String(effective.minHeadings))} headings</code>`,
+      '',
+      '<i>In <code>auto</code> mode, short replies stay regular Telegram messages while long replies, Markdown tables, and multi-heading analyses arrive as readable <code>.md</code> files.</i>',
+    ];
+
+    const choices = [
+      { value: 'auto', label: '✨ Auto (long, tables, structured)' },
+      { value: 'always', label: '📄 Always (every reply as .md)' },
+      { value: 'off', label: '💬 Off (always inline text)' },
+    ];
+
+    const rows = choices.map((c) => [
+      {
+        text: `${effective.mode === c.value ? '✅ ' : ''}${c.label}`,
+        callback_data: `ac:md:${c.value}`,
+      },
+    ]);
+
+    return {
+      html: lines.join('\n'),
+      replyMarkup: { inline_keyboard: rows },
+    };
+  }
+
+  async function deliverAgentReply({
+    chatId,
+    messageThreadId,
+    workspaceLabel,
+    text,
+    binding = null,
+    disableNotification = false,
+  }) {
+    const { effective: mdCfg } = getMarkdownFileState(binding);
+    const decision = shouldSendAsMarkdownFile(text, mdCfg);
+
+    if (decision.asFile && typeof tgClient.sendDocument === 'function') {
+      const buffer = Buffer.from(text, 'utf8');
+      const fileName = deriveMarkdownFilename(text, {
+        fallbackPrefix: workspaceLabel ? `reply-${workspaceLabel}` : 'reply',
+      });
+      const caption = formatMarkdownFileCaption({
+        workspaceLabel,
+        markdown: text,
+        fileName,
+        byteLength: buffer.length,
+      });
+      try {
+        await tgClient.sendDocument({
+          chatId,
+          messageThreadId,
+          buffer,
+          fileName,
+          mimeType: 'text/markdown',
+          caption,
+          parseMode: 'HTML',
+          disableNotification,
+        });
+        return { deliveredAs: 'document', fileName, reason: decision.reason };
+      } catch (err) {
+        console.error(
+          `[tgsync] Markdown .md delivery failed (${err?.message || err}); falling back to inline HTML.`
+        );
+      }
+    }
+
+    const chunks = formatAgentMessageChunks({
+      workspaceLabel,
+      text,
+    });
+    for (const html of chunks) {
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html,
+        disableNotification,
+      });
+    }
+    return { deliveredAs: 'message', chunks: chunks.length, reason: decision.reason };
   }
 
   function getVoiceConfig() {
@@ -2934,18 +3056,15 @@ export function createAcpTelegramController({
           extractOutboundDirectives(finalText);
 
         if (renderedText) {
-          const chunks = formatAgentMessageChunks({
+          const latestBinding = getTopicBinding(turn.chatId, turn.messageThreadId, stateDir);
+          await deliverAgentReply({
+            chatId: turn.chatId,
+            messageThreadId: turn.messageThreadId,
             workspaceLabel: turn.projectName,
             text: renderedText,
+            binding: latestBinding,
+            disableNotification: false,
           });
-          for (const html of chunks) {
-            await tgClient.sendMessage({
-              chatId: turn.chatId,
-              messageThreadId: turn.messageThreadId,
-              html,
-              disableNotification: false,
-            });
-          }
         }
 
         if (outboundDirectives.length > 0 && !turn.cancelled) {
@@ -3171,6 +3290,7 @@ export function createAcpTelegramController({
           '• /effort — switch thinking effort level',
           '• /verbose — set tool updates (<code>compact</code> / <code>quiet</code> / <code>verbose</code>)',
           '• /voice — configure voice notes (<code>auto</code> / <code>acp</code> / <code>stt</code> &amp; transcript echo)',
+          '• /md [auto|always|off] — send long/table replies as <code>.md</code> files (<code>auto</code> / <code>always</code> / <code>off</code>)',
           '',
           ...(commandRegistry.acpEntries.length > 0
             ? [
@@ -3250,6 +3370,8 @@ export function createAcpTelegramController({
         const outboundSummary = !outboundCfg.enabled
           ? 'disabled'
           : `enabled · max ${formatBytesCompact(outboundCfg.maxBytes)} · ${outboundCfg.maxFilesPerTurn}/turn`;
+        const { effective: mdFileEffective } = getMarkdownFileState(binding);
+        const mdFileSummary = formatMarkdownFileConfigSummary(mdFileEffective);
         const regHit =
           messageThreadId != null && config.registry?.enabled
             ? findTelegramTopicInRegistry({ chatId, messageThreadId }, config)
@@ -3289,6 +3411,7 @@ export function createAcpTelegramController({
           `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${grantSuffix} · <b>Autonomy:</b> <code>${escapeHtml(autonomyPolicy)}</code> · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
           `<b>Voice:</b> <code>${escapeHtml(voiceSummary)}</code> · <b>Video:</b> <code>${escapeHtml(videoSummary)}</code>`,
           `<b>Docs:</b> <code>${escapeHtml(docSummary)}</code> · <b>Outbound:</b> <code>${escapeHtml(outboundSummary)}</code>`,
+          `<b>MD Replies (/md):</b> <code>${escapeHtml(mdFileSummary)}</code>`,
           `<b>Files (/files):</b> <code>${escapeHtml(formatFilesStatusSummary())}</code>`,
           `<b>Context:</b> <code>${escapeHtml(usageStr)}</code>`,
           `<b>Quotas:</b> <code>${escapeHtml(quotaSummary)}</code>`,
@@ -3592,6 +3715,7 @@ export function createAcpTelegramController({
           mode: parentBinding.mode || '',
           autonomyPolicy: parentBinding.autonomyPolicy || '',
           verbosity: parentBinding.verbosity || '',
+          markdownFileMode: parentBinding.markdownFileMode || '',
           voiceProvider: parentBinding.voiceProvider || '',
           voiceEchoTranscript: parentBinding.voiceEchoTranscript ?? null,
           voiceAcpPreTranscribe: parentBinding.voiceAcpPreTranscribe ?? null,
@@ -4253,6 +4377,63 @@ export function createAcpTelegramController({
         return { handled: true, command: 'voice' };
       }
 
+      case 'md': {
+        const arg = cmd.args.trim().toLowerCase();
+        if (arg) {
+          if (arg === 'default' || arg === 'reset') {
+            const updated = upsertTopicBinding(
+              chatId,
+              messageThreadId,
+              { markdownFileMode: '' },
+              stateDir
+            );
+            const { effective } = getMarkdownFileState(updated);
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `✅ <b>Markdown (.md) reply mode</b> reset to global default (<code>${escapeHtml(effective.mode)}</code>).`,
+              disableNotification: true,
+            });
+            return { handled: true, command: 'md' };
+          }
+          const normalized = normalizeMarkdownFileMode(arg, '');
+          if (normalized) {
+            const updated = upsertTopicBinding(
+              chatId,
+              messageThreadId,
+              { markdownFileMode: normalized },
+              stateDir
+            );
+            const { effective } = getMarkdownFileState(updated);
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `✅ <b>Markdown (.md) reply mode</b> set to <code>${escapeHtml(formatMarkdownFileConfigSummary(effective))}</code>.`,
+              disableNotification: true,
+            });
+            return { handled: true, command: 'md' };
+          }
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '⚠️ Usage: <code>/md [auto|always|off|default]</code>',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'md' };
+        }
+
+        const binding = getTopicBinding(chatId, messageThreadId, stateDir);
+        const menuPayload = buildMarkdownFileMenuPayload(binding);
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: menuPayload.html,
+          replyMarkup: menuPayload.replyMarkup,
+          disableNotification: true,
+        });
+        return { handled: true, command: 'md' };
+      }
+
       default:
         return { handled: false };
     }
@@ -4598,6 +4779,33 @@ export function createAcpTelegramController({
           return { handled: true, kind: 'voice_pretranscribe', value: nextPre };
         }
         return { handled: true, kind: 'voice' };
+      }
+
+      if (subkind === 'md') {
+        const val = normalizeMarkdownFileMode(parts[2], '');
+        if (val) {
+          const updated = upsertTopicBinding(
+            chatId,
+            messageThreadId,
+            { markdownFileMode: val },
+            stateDir
+          );
+          await tgClient.answerCallbackQuery({
+            callbackQueryId: cq.id,
+            text: `MD file mode: ${val}`,
+          }).catch(() => {});
+          if (messageId) {
+            const menuPayload = buildMarkdownFileMenuPayload(updated);
+            await tgClient.editMessageText({
+              chatId,
+              messageId,
+              html: menuPayload.html,
+              replyMarkup: menuPayload.replyMarkup,
+            }).catch(() => {});
+          }
+          return { handled: true, kind: 'markdown_file_mode', value: val };
+        }
+        return { handled: true, kind: 'markdown_file_mode' };
       }
 
       const menuId = parts[2];

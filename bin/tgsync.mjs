@@ -79,6 +79,7 @@ import {
 import {
   resolveConfiguredFileRoots,
 } from '../src/file-navigator.mjs';
+import { formatMarkdownFileConfigSummary } from '../src/markdown.mjs';
 import {
   DEFAULT_OUTBOUND_MAX_BYTES,
   DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
@@ -574,6 +575,9 @@ async function runStatus() {
     `Outbound Files : enabled=${cfg.outbound?.enabled !== false}, ` +
     `maxBytes=${cfg.outbound?.maxBytes ?? DEFAULT_OUTBOUND_MAX_BYTES}, ` +
     `maxFilesPerTurn=${cfg.outbound?.maxFilesPerTurn ?? DEFAULT_OUTBOUND_MAX_FILES_PER_TURN}`
+  );
+  console.log(
+    `MD Reply Files : ${formatMarkdownFileConfigSummary(cfg.outbound?.markdownFile ?? {})}`
   );
   const { roots: navRoots, source: navRootSource } = resolveConfiguredFileRoots(cfg);
   const navRootSummary = navRoots.length > 0
