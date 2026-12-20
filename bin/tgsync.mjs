@@ -543,7 +543,7 @@ async function runStatus() {
   console.log(`Allowed Users  : ${cfg.allowedUserIds.length > 0 ? cfg.allowedUserIds.join(', ') : '(open in DM; required for groups)'}`);
 
   console.log(
-    `\nACP Engine     : mode=${cfg.acp?.defaultMode ?? 'default'}, autonomy=${cfg.acp?.autonomyPolicy ?? 'prompt'}, verbosity=${cfg.acp?.verbosity ?? 'compact'}, ` +
+    `\nACP Engine     : mode=${cfg.acp?.defaultMode ?? 'default'}, autonomy=${cfg.acp?.autonomyPolicy ?? 'prompt'}, editScope=${cfg.acp?.editScope ?? 'workspace'}, verbosity=${cfg.acp?.verbosity ?? 'compact'}, ` +
     `projectsRoot=${cfg.acp?.projectsRoot ?? path.dirname(ROOT_DIR)}`
   );
   const detectedWhisper = cfg.voice?.sttCommand ? '' : detectLocalWhisperBinary();
@@ -1307,6 +1307,8 @@ async function main() {
         console.log(`🤖 Starting TgSync v${APP_VERSION} ACP-First Telegram Host (Ctrl+C to stop)...`);
         console.log(
           `   Mode: ${cfg.acp?.defaultMode ?? 'default'} · ` +
+          `Autonomy: ${cfg.acp?.autonomyPolicy ?? 'prompt'} · ` +
+          `Edit Scope: ${cfg.acp?.editScope ?? 'workspace'} · ` +
           `Verbosity: ${cfg.acp?.verbosity ?? 'compact'} · ` +
           `Projects Root: ${cfg.acp?.projectsRoot ?? path.dirname(ROOT_DIR)}`
         );

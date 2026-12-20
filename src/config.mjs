@@ -41,7 +41,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.18.0';
+export const APP_VERSION = '2.19.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -104,6 +104,7 @@ const VALID_ROUTING_MODES = new Set(['auto_topics', 'single']);
 const VALID_BACKFILL_MODES = new Set(['latest_turn', 'none', 'full']);
 const VALID_ACP_MODES = new Set(['default', 'accept-edits', 'auto', 'plan']);
 const VALID_ACP_AUTONOMY_POLICIES = new Set(['prompt', 'three-zone']);
+const VALID_ACP_EDIT_SCOPES = new Set(['workspace', 'projects-root']);
 const VALID_ACP_VERBOSITY = new Set(['compact', 'quiet', 'verbose']);
 const VALID_DAEMON_ENGINES = new Set(['acp', 'legacy']);
 const VALID_VOICE_PROVIDERS = new Set(['auto', 'acp', 'stt', 'whisper']);
@@ -393,6 +394,7 @@ export function loadConfig(overrides = {}) {
     agyBin: 'agy',
     defaultMode: 'default',
     autonomyPolicy: 'prompt',
+    editScope: 'workspace',
     defaultModel: '',
     defaultThoughtLevel: '',
     verbosity: 'compact',
@@ -424,6 +426,15 @@ export function loadConfig(overrides = {}) {
     acp.autonomyPolicy = 'prompt';
   } else {
     acp.autonomyPolicy = String(acp.autonomyPolicy).toLowerCase();
+  }
+
+  const envAcpEditScope = getEnv('TGSYNC_ACP_EDIT_SCOPE').trim().toLowerCase();
+  if (VALID_ACP_EDIT_SCOPES.has(envAcpEditScope)) {
+    acp.editScope = envAcpEditScope;
+  } else if (!VALID_ACP_EDIT_SCOPES.has(String(acp.editScope ?? 'workspace').toLowerCase())) {
+    acp.editScope = 'workspace';
+  } else {
+    acp.editScope = String(acp.editScope).toLowerCase();
   }
 
   const envAcpVerbosity = getEnv('TGSYNC_ACP_VERBOSITY').trim().toLowerCase();
@@ -841,8 +852,16 @@ export function loadConfig(overrides = {}) {
     riskyCommandPatterns: localCfg.riskyCommandPatterns ?? defaultCfg.riskyCommandPatterns ?? [],
     sensitiveFilePatterns: localCfg.sensitiveFilePatterns ?? defaultCfg.sensitiveFilePatterns ?? [],
     neverGrantCommandBinaries: localCfg.neverGrantCommandBinaries ?? defaultCfg.neverGrantCommandBinaries ?? [],
-    permanentAllowedPrefixes: localCfg.permanentAllowedPrefixes ?? defaultCfg.permanentAllowedPrefixes ?? [],
-    permanentAllowedPaths: localCfg.permanentAllowedPaths ?? defaultCfg.permanentAllowedPaths ?? [],
+    permanentAllowedPrefixes:
+      overrides.permanentAllowedPrefixes ??
+      localCfg.permanentAllowedPrefixes ??
+      defaultCfg.permanentAllowedPrefixes ??
+      [],
+    permanentAllowedPaths:
+      overrides.permanentAllowedPaths ??
+      localCfg.permanentAllowedPaths ??
+      defaultCfg.permanentAllowedPaths ??
+      [],
   };
 }
 

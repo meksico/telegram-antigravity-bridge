@@ -17,6 +17,7 @@
     "agyBin": "agy",
     "defaultMode": "default",
     "autonomyPolicy": "prompt",
+    "editScope": "workspace",
     "defaultModel": "",
     "defaultThoughtLevel": "",
     "verbosity": "compact",

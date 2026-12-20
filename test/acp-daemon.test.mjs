@@ -2406,3 +2406,127 @@ test('REQ-ACP-024 (#51): hybrid .md reply delivery, /md command & inline menu, /
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test('REQ-ACP-025: editScope="projects-root" auto-approves sibling project edits in three-zone while keeping Zone C fail-closed', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-editscope-'));
+  const tmpState = path.join(tmpBase, 'state');
+  const projectsRoot = path.join(tmpBase, 'projects');
+  const bridgeWs = path.join(projectsRoot, 'telegram-antigravity-bridge');
+  const siblingWs = path.join(projectsRoot, 'agentic-library');
+  const outsideDir = path.join(tmpBase, 'outside');
+  fs.mkdirSync(tmpState, { recursive: true });
+  fs.mkdirSync(bridgeWs, { recursive: true });
+  fs.mkdirSync(siblingWs, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  try {
+    const tg = createMockTgClient();
+    const acp = createMockAcpClient();
+    const config = {
+      version: '2.19.0',
+      rootDir: bridgeWs,
+      stateDir: tmpState,
+      chatId: '777',
+      allowedUserIds: ['777'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'three-zone',
+        editScope: 'projects-root',
+        verbosity: 'compact',
+        projectsRoot,
+        defaultWorkspace: bridgeWs,
+        statusThrottleMs: 50,
+      },
+      routing: { projects: {} },
+    };
+
+    const ctrl = createAcpTelegramController({ config, tgClient: tg, acpClient: acp });
+
+    // Start a session in bridgeWs
+    const turnPromise = ctrl.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: 'sync cross-project rules',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const sessionId = acp.calls.prompt[0].sessionId;
+
+    const allowOptions = [
+      { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+    ];
+
+    // 1. Sibling project edit inside projectsRoot -> auto-approved silently (no Telegram card)
+    const sentBeforeSibling = tg.sent.length;
+    await acp.triggerPermission({
+      id: 901,
+      params: {
+        sessionId,
+        toolCall: {
+          toolCallId: 'tc-sibling-edit',
+          name: 'edit_file',
+          kind: 'edit',
+          args: { Path: path.join(siblingWs, 'config', 'GEMINI.md') },
+        },
+        options: allowOptions,
+      },
+    });
+    assert.equal(acp.calls.respondPermission.at(-1)?.rpcId, 901);
+    assert.equal(acp.calls.respondPermission.at(-1)?.payload?.optionId, 'allow_once');
+    assert.equal(tg.sent.length, sentBeforeSibling, 'Sibling project edit must not prompt Telegram');
+
+    // 2. Sensitive file (.env) inside sibling project -> prompts Telegram fail-closed
+    await acp.triggerPermission({
+      id: 902,
+      params: {
+        sessionId,
+        toolCall: {
+          toolCallId: 'tc-sibling-env',
+          name: 'edit_file',
+          kind: 'edit',
+          args: { Path: path.join(siblingWs, '.env') },
+        },
+        options: allowOptions,
+      },
+    });
+    assert.equal(acp.calls.respondPermission.some((r) => r.rpcId === 902), false);
+    assert.ok(tg.sent.at(-1).html.includes('Permission Required'));
+
+    // 3. Edit outside projectsRoot -> prompts Telegram fail-closed
+    await acp.triggerPermission({
+      id: 903,
+      params: {
+        sessionId,
+        toolCall: {
+          toolCallId: 'tc-outside-edit',
+          name: 'write_file',
+          kind: 'edit',
+          args: { Path: path.join(outsideDir, 'notes.txt') },
+        },
+        options: allowOptions,
+      },
+    });
+    assert.equal(acp.calls.respondPermission.some((r) => r.rpcId === 903), false);
+    assert.ok(tg.sent.at(-1).html.includes('Permission Required'));
+
+    acp.resolveNextPrompt({ stopReason: 'end_turn' });
+    await turnPromise;
+
+    // 4. /status and /autonomy surface Edit Scope
+    await ctrl.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: '/status',
+    });
+    assert.ok(tg.sent.at(-1).html.includes('<b>Edit Scope:</b> <code>projects-root</code>'));
+
+    await ctrl.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: '/autonomy',
+    });
+    assert.ok(tg.sent.at(-1).html.includes('Edit Scope:</i> <code>projects-root</code>'));
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
