@@ -3408,7 +3408,7 @@ export function createAcpTelegramController({
             : []),
           `<b>State:</b> ${turn ? `⏳ Running (${Math.floor((Date.now() - turn.startedAt) / 1000)}s)` : '🟢 Idle'}${topicPerms.length > 0 ? ` · 🛡 ${topicPerms.length} pending approval` : ''}`,
           `<b>Model:</b> <code>${escapeHtml(binding?.model || config.acp?.defaultModel || 'server default')}</code> · <b>Effort:</b> <code>${escapeHtml(binding?.thoughtLevel || 'default')}</code>`,
-          `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${grantSuffix} · <b>Autonomy:</b> <code>${escapeHtml(autonomyPolicy)}</code> · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
+          `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${grantSuffix} · <b>Autonomy:</b> <code>${escapeHtml(autonomyPolicy)}</code> · <b>Edit Scope:</b> <code>${escapeHtml(config.acp?.editScope || 'workspace')}</code> · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
           `<b>Voice:</b> <code>${escapeHtml(voiceSummary)}</code> · <b>Video:</b> <code>${escapeHtml(videoSummary)}</code>`,
           `<b>Docs:</b> <code>${escapeHtml(docSummary)}</code> · <b>Outbound:</b> <code>${escapeHtml(outboundSummary)}</code>`,
           `<b>MD Replies (/md):</b> <code>${escapeHtml(mdFileSummary)}</code>`,
@@ -4264,13 +4264,18 @@ export function createAcpTelegramController({
           },
         ]);
 
+        const activeEditScope = String(config.acp?.editScope || 'workspace');
+        const editScopeDesc =
+          activeEditScope === 'projects-root'
+            ? `edits inside <code>${escapeHtml(config.acp?.projectsRoot || 'projectsRoot')}</code>`
+            : 'workspace edits';
         await tgClient.sendMessage({
           chatId,
           messageThreadId,
           html:
             `⚡ <b>3-Zone Autonomy Policy</b>\n` +
-            `<i>Current:</i> <code>${escapeHtml(current)}</code>\n` +
-            `<i>In <code>three-zone</code>, Zone A/B dev commands, workspace edits &amp; safe reads auto-approve while Zone C (sudo, rm -rf, force/main push, sensitive files, deletions) still prompts.</i>`,
+            `<i>Current:</i> <code>${escapeHtml(current)}</code> · <i>Edit Scope:</i> <code>${escapeHtml(activeEditScope)}</code>\n` +
+            `<i>In <code>three-zone</code>, Zone A/B dev commands, ${editScopeDesc} &amp; safe reads auto-approve while Zone C (sudo, rm -rf, force/main push, sensitive files, deletions) still prompts.</i>`,
           replyMarkup: { inline_keyboard: rows },
           disableNotification: true,
         });

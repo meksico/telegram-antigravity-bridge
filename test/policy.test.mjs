@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../src/config.mjs';
-import { evaluateToolCall, extractSafeCommandPrefix } from '../src/policy.mjs';
+import {
+  evaluateSessionEditEligibility,
+  evaluateToolCall,
+  extractSafeCommandPrefix,
+  resolveAllowedEditRoots,
+} from '../src/policy.mjs';
 
 const WORKSPACE = '/Users/eugenegarkavtcev/Documents/TgSync';
 const BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', 'conv-123');
@@ -201,5 +207,151 @@ test('protects sensitive files (.env, keys, hooks.json) while allowing .env.exam
     }, cfg);
     assert.equal(res.action, 'confirm', `Expected confirm for sensitive path: ${sensitive}`);
     assert.equal(res.deferDecision, 'force_ask');
+  }
+});
+
+test('REQ-ACP-025: resolveAllowedEditRoots & evaluateSessionEditEligibility support projects-root and permanentAllowedPaths fail-closed', () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-editscope-'));
+  const projectsRoot = path.join(tmpBase, 'projects');
+  const bridgeWs = path.join(projectsRoot, 'telegram-antigravity-bridge');
+  const siblingWs = path.join(projectsRoot, 'agentic-library');
+  const outsideDir = path.join(tmpBase, 'outside');
+  fs.mkdirSync(bridgeWs, { recursive: true });
+  fs.mkdirSync(siblingWs, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(outsideDir, 'secret-escape.txt'), 'outside', 'utf8');
+  fs.writeFileSync(path.join(siblingWs, '.env'), 'SECRET=1', 'utf8');
+  fs.writeFileSync(path.join(bridgeWs, 'config.local.json'), '{}', 'utf8');
+  fs.symlinkSync(path.join(outsideDir, 'secret-escape.txt'), path.join(siblingWs, 'escape-link.txt'));
+  fs.symlinkSync(path.join(siblingWs, '.env'), path.join(siblingWs, 'env-link.txt'));
+
+  try {
+    // 1. Default editScope ("workspace") blocks sibling project edits
+    const wsCfg = makeConfig({
+      rootDir: bridgeWs,
+      acp: { editScope: 'workspace', projectsRoot },
+    });
+    assert.equal(wsCfg.acp.editScope, 'workspace');
+    assert.equal(
+      evaluateSessionEditEligibility(
+        { name: 'edit_file', kind: 'edit', args: { Path: path.join(siblingWs, 'README.md') } },
+        { workspaceCwd: bridgeWs, config: wsCfg }
+      ).reason,
+      'outside_workspace'
+    );
+
+    // 2. editScope="projects-root" allows non-sensitive sibling project edits
+    const rootCfg = makeConfig({
+      rootDir: bridgeWs,
+      acp: { editScope: 'projects-root', projectsRoot },
+    });
+    assert.equal(rootCfg.acp.editScope, 'projects-root');
+    const siblingAllowed = evaluateSessionEditEligibility(
+      { name: 'edit_file', kind: 'edit', args: { Path: path.join(siblingWs, 'config', 'rule.md') } },
+      { workspaceCwd: bridgeWs, config: rootCfg }
+    );
+    assert.equal(siblingAllowed.eligible, true);
+    assert.equal(siblingAllowed.reason, 'eligible');
+
+    // 3. Zone C guardrails remain strictly fail-closed under projects-root
+    assert.equal(
+      evaluateSessionEditEligibility(
+        { name: 'edit_file', kind: 'edit', args: { Path: path.join(outsideDir, 'secret-escape.txt') } },
+        { workspaceCwd: bridgeWs, config: rootCfg }
+      ).reason,
+      'outside_workspace'
+    );
+    assert.equal(
+      evaluateSessionEditEligibility(
+        { name: 'edit_file', kind: 'edit', args: { Path: path.join(siblingWs, 'escape-link.txt') } },
+        { workspaceCwd: bridgeWs, config: rootCfg }
+      ).reason,
+      'outside_workspace'
+    );
+    assert.equal(
+      evaluateSessionEditEligibility(
+        { name: 'edit_file', kind: 'edit', args: { Path: path.join(siblingWs, '.env') } },
+        { workspaceCwd: bridgeWs, config: rootCfg }
+      ).reason,
+      'sensitive_file'
+    );
+    assert.equal(
+      evaluateSessionEditEligibility(
+        { name: 'edit_file', kind: 'edit', args: { Path: path.join(siblingWs, 'env-link.txt') } },
+        { workspaceCwd: bridgeWs, config: rootCfg }
+      ).reason,
+      'sensitive_file'
+    );
+    assert.equal(
+      evaluateSessionEditEligibility(
+        { name: 'edit_file', kind: 'edit', args: { Path: path.join(bridgeWs, 'config.local.json') } },
+        { workspaceCwd: siblingWs, config: rootCfg }
+      ).reason,
+      'tgsync_secret'
+    );
+    assert.equal(
+      evaluateSessionEditEligibility(
+        { name: 'delete_file', kind: 'delete', args: { Path: path.join(siblingWs, 'README.md') } },
+        { workspaceCwd: bridgeWs, config: rootCfg }
+      ).reason,
+      'file_deletion'
+    );
+
+    // 4. Explicit permanentAllowedPaths works even with editScope="workspace"
+    const allowlistCfg = makeConfig({
+      rootDir: bridgeWs,
+      acp: { editScope: 'workspace', projectsRoot },
+      permanentAllowedPaths: [siblingWs],
+    });
+    assert.equal(
+      evaluateSessionEditEligibility(
+        { name: 'write_file', kind: 'edit', args: { Path: path.join(siblingWs, 'notes.md') } },
+        { workspaceCwd: bridgeWs, config: allowlistCfg }
+      ).eligible,
+      true
+    );
+
+    // 5. Broad roots (/ and ~) are rejected fail-closed by resolveAllowedEditRoots
+    const broadRoots = resolveAllowedEditRoots({
+      workspaceCwd: bridgeWs,
+      config: {
+        acp: { editScope: 'projects-root', projectsRoot: os.homedir() },
+        permanentAllowedPaths: [path.sep],
+      },
+    });
+    assert.deepEqual(broadRoots, [fs.realpathSync(bridgeWs)]);
+
+    // 6. Legacy evaluateToolCall honors editScope="projects-root" while still guarding sensitive files
+    const legacySibling = evaluateToolCall(
+      {
+        workspacePaths: [bridgeWs],
+        toolCall: { name: 'edit_file', args: { Path: path.join(siblingWs, 'README.md') } },
+      },
+      rootCfg
+    );
+    assert.equal(legacySibling.action, 'pass');
+
+    const legacySensitive = evaluateToolCall(
+      {
+        workspacePaths: [bridgeWs],
+        toolCall: { name: 'edit_file', args: { Path: path.join(siblingWs, '.env') } },
+      },
+      rootCfg
+    );
+    assert.equal(legacySensitive.action, 'confirm');
+
+    // 7. TGSYNC_ACP_EDIT_SCOPE env override & invalid value fallback
+    const prevEnv = process.env.TGSYNC_ACP_EDIT_SCOPE;
+    try {
+      process.env.TGSYNC_ACP_EDIT_SCOPE = 'projects-root';
+      assert.equal(makeConfig().acp.editScope, 'projects-root');
+      process.env.TGSYNC_ACP_EDIT_SCOPE = 'invalid-value';
+      assert.equal(makeConfig().acp.editScope, 'workspace');
+    } finally {
+      if (prevEnv === undefined) delete process.env.TGSYNC_ACP_EDIT_SCOPE;
+      else process.env.TGSYNC_ACP_EDIT_SCOPE = prevEnv;
+    }
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });

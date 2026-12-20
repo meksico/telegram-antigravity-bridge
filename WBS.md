@@ -4,32 +4,32 @@
 ## 0. Project Executive Summary Card
 
 > **Project:** `telegram-antigravity-bridge` · **Archetype:** `cli-tooling` · **Status:** `ACTIVE` · **Milestone:** `v1.0.0`  
-> **Navigation:** [Global Portfolio (`PORTFOLIO.md`)](https://github.com/meksico/agentic-library/blob/main/PORTFOLIO.md) · [SRS Baseline](./SRS.md) · [Telemetry Ledger](./.wbs/telemetry.jsonl) · **Last Synced:** `2026-12-19 13:57 UTC`
+> **Navigation:** [Global Portfolio (`PORTFOLIO.md`)](https://github.com/meksico/agentic-library/blob/main/PORTFOLIO.md) · [SRS Baseline](./SRS.md) · [Telemetry Ledger](./.wbs/telemetry.jsonl) · **Last Synced:** `2026-12-20 17:42 UTC`
 
 | Delivery & Velocity | Value | PM / PO Health Score | Value | Band |
 | :--- | :--- | :--- | :---: | :---: |
-| **Progress (`SP`)** | `██████████` `100.0%` (`78 / 78 SP` · `18/18` stories) | **Value Delivery Ratio (`VDR`)** | `73.4%` | `GREEN` |
-| **Active Speed** | `1.2 min/SP` (`49.74 SP/hr`) | **Governance Overhead Tax (`OHT`)** | `13.1%` | `GREEN` |
-| **Unit Economics** | Pure `~$0.30/SP` · Loaded TCO `~$0.30/SP` | **Rework Ratio (`RWR`)** | `13.5%` | `GREEN` |
-| **Total Spend (TCO)** | `29.90M` tok (`729k/28.87M/306k`) · `~$12.92` · Cache `97.5%` | **Cost Perf. Index (`CPI`)** | `1.00` | `GREEN` |
-| **Remaining Forecast** | Completed | **Calibration Source** | `Completed` | `AMBER` |
+| **Progress (`SP`)** | `████████▌░` `84.2%` (`80 / 95 SP` · `19/23` stories) | **Value Delivery Ratio (`VDR`)** | `72.8%` | `GREEN` |
+| **Active Speed** | `1.2 min/SP` (`48.77 SP/hr`) | **Governance Overhead Tax (`OHT`)** | `13.5%` | `GREEN` |
+| **Unit Economics** | Pure `~$0.31/SP` · Loaded TCO `~$0.31/SP` | **Rework Ratio (`RWR`)** | `13.7%` | `GREEN` |
+| **Total Spend (TCO)** | `32.14M` tok (`795k/31.01M/326k`) · `~$13.87` · Cache `97.5%` | **Cost Perf. Index (`CPI`)** | `1.00` | `GREEN` |
+| **Remaining Forecast** | ~0.3h · ~$4.62 | **Calibration Source** | `Local (10 stories)` | `AMBER` |
 
 | Cost Decomposition Bucket | Absolute Tokens | API-Eq. USD | Share (`%`) | Distribution | Band |
 | :--- | :---: | :---: | :---: | :--- | :---: |
-| **1. Planning & Discovery** *(SRS, arch, reading, plans)* | `11.46M` | `~$4.44` | `34.4%` | `███▌░░░░░░` | `AMBER` |
-| **2. Delivery & Coding** *(production code, UI, first-pass tests)* | `9.39M` | `~$5.04` | `39.0%` | `████░░░░░░` | `AMBER` |
-| **3. Verification & Rework** *(QA runs, test-fix loops, bugs)* | `4.91M` | `~$1.74` | `13.5%` | `█▌░░░░░░░░` | `GREEN` |
-| **4. Governance & Ops** *(global rules, WBS/GitHub sync, git)* | `4.14M` | `~$1.70` | `13.1%` | `█▌░░░░░░░░` | `GREEN` |
-| **Total Project TCO (`Direct + Overhead`)** | **`29.90M`** | **`~$12.92`** | `100.0%` | `██████████` | **`AMBER`** |
+| **1. Planning & Discovery** *(SRS, arch, reading, plans)* | `12.39M` | `~$4.78` | `34.5%` | `███▌░░░░░░` | `AMBER` |
+| **2. Delivery & Coding** *(production code, UI, first-pass tests)* | `9.87M` | `~$5.31` | `38.3%` | `████░░░░░░` | `AMBER` |
+| **3. Verification & Rework** *(QA runs, test-fix loops, bugs)* | `5.34M` | `~$1.90` | `13.7%` | `█▌░░░░░░░░` | `GREEN` |
+| **4. Governance & Ops** *(global rules, WBS/GitHub sync, git)* | `4.53M` | `~$1.88` | `13.5%` | `█▌░░░░░░░░` | `GREEN` |
+| **Total Project TCO (`Direct + Overhead`)** | **`32.14M`** | **`~$13.87`** | `100.0%` | `██████████` | **`AMBER`** |
 <!-- WBS-SUMMARY-CARD:END -->
 
 ---
 
 ## 1. Executive Status Board
 
-- **Active Target:** `v2.19.0` Telegram Voice Reminder Caller — Isolated Python MTProto P2P VoIP Sidecar (`REQ-CALL-001..004`, Epic `#53`, `Σ 15 SP`) · *Shipped baseline: `v2.18.0` (`126/126` tests passing)*
+- **Active Target:** `v2.20.0` Telegram Voice Reminder Caller — Isolated Python MTProto P2P VoIP Sidecar (`REQ-CALL-001..004`, Epic `#53`, `Σ 15 SP`) · *Shipped baseline: `v2.19.0` (`128/128` tests passing)*
 - **Next Up (Queued):** [`#55`](https://github.com/meksico/telegram-antigravity-bridge/issues/55) (`3 SP`, `READY`) — `[SPIKE] Verify Telegram 1-on-1 P2P VoIP (ntgcalls / py-tgcalls v2) & edge-tts on Python 3.12` (followed by `#56` `5 SP`, `READY` — both runnable before eSIM warmup completes)
-- **Last Completed:** `v2.18.0` Story `#51` (`5 SP`) — Smart Hybrid Markdown (`.md`) Reply Delivery & `/md` Control (`REQ-ACP-024`)
+- **Last Completed:** `v2.19.0` Story `#62` (`2 SP`) — Cross-Project Tier-1 Edit Scope (`acp.editScope: "projects-root"` & `permanentAllowedPaths`, `REQ-ACP-025`)
 - **GitHub Project Board:** [telegram-antigravity-bridge Delivery Board (#8)](https://github.com/users/meksico/projects/8)
 - **Canonical Specification:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [ADR-001](docs/adr/ADR-001-telegram-voice-reminder-caller.md)
 
@@ -77,6 +77,7 @@
 | [`#32`](https://github.com/meksico/telegram-antigravity-bridge/issues/32) | Global Multi-Messenger Workspace & Channel Registry Adapter & Opt-In Git Sync (`REQ-ACP-016`) | Story | P1 - High | 5 | DONE | `2.16M (59k/2.08M/25k) · ~$0.96 ~est` | v2.9.0 |
 | [`#34`](https://github.com/meksico/telegram-antigravity-bridge/issues/34) | Unified Local Bot API lifecycle CLI, startup readiness wait & auto-cache pruning (`REQ-ACP-017`) | Story | P1 - High | 3 | DONE | `5.57M (58k/5.49M/23k) · ~$2.01 ~est` | v2.10.0 |
 | [`#51`](https://github.com/meksico/telegram-antigravity-bridge/issues/51) | Smart Hybrid Markdown (`.md`) File Delivery & `/md` Control (`REQ-ACP-024`) | Story | P1 - High | 5 | DONE | `4.10M (112k/3.96M/34k) · ~$1.71 ~est` | v2.18.0 |
+| [`#62`](https://github.com/meksico/telegram-antigravity-bridge/issues/62) | Cross-Project Tier-1 Edit Scope (`acp.editScope: "projects-root"` & `permanentAllowedPaths`, `REQ-ACP-025`) | Story | P1 - High | 2 | DONE | `2.23M (66k/2.15M/20k) · ~$0.95 ~est` | v2.19.0 |
 | [`#53`](https://github.com/meksico/telegram-antigravity-bridge/issues/53) | **[EPIC] Telegram Voice Reminder Caller (Userbot P2P VoIP, Scheduler & TTS)** (`REQ-CALL-001..004`) | Epic | P1 - High | Σ 15 | READY | — | v2.19.0 |
 | [`#54`](https://github.com/meksico/telegram-antigravity-bridge/issues/54) | **[FEAT] Voice Reminder Core, SQLite Scheduler, Anti-Spam Policy & TTS** (Parent: `#53`) | Feature | P1 - High | Σ 8 | READY | — | v2.19.0 |
 | [`#55`](https://github.com/meksico/telegram-antigravity-bridge/issues/55) | **[SPIKE]** Verify Telegram 1-on-1 P2P VoIP (`ntgcalls` / `py-tgcalls` v2) & `edge-tts` on Python 3.12 (`REQ-CALL-001`, `REQ-CALL-003`) — **Next Up** | Story | P1 - High | 3 | READY | — | v2.19.0 |

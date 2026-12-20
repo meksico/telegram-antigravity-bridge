@@ -129,7 +129,58 @@ export function normalizePayload(raw) {
   };
 }
 
-export function getAllowedRoots(norm) {
+function isSafeNonBroadRoot(candidatePath, { rejectHome = false } = {}) {
+  const raw = String(candidatePath ?? '').trim();
+  if (!raw) return false;
+  const canonical = resolveCanonical(raw);
+  if (!canonical) return false;
+  const parsedRoot = path.parse(canonical).root;
+  if (canonical === parsedRoot) return false;
+  if (rejectHome) {
+    const homeCanonical = resolveCanonical(os.homedir());
+    if (homeCanonical && canonical === homeCanonical) return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves the canonical Tier-1 / Zone A allowed file-edit roots (`REQ-ACP-025`):
+ * - always includes the active topic `workspaceCwd` when provided;
+ * - includes `config.acp.projectsRoot` when `config.acp.editScope === "projects-root"`
+ *   (fail-closed against filesystem root `/` and bare home directory `~`);
+ * - includes valid entries from `config.permanentAllowedPaths` (fail-closed against `/`).
+ */
+export function resolveAllowedEditRoots({ workspaceCwd = '', config = {} } = {}) {
+  const roots = [];
+  const seen = new Set();
+  const addRoot = (candidate, opts) => {
+    if (!isSafeNonBroadRoot(candidate, opts)) return;
+    const canonical = resolveCanonical(candidate);
+    if (!seen.has(canonical)) {
+      seen.add(canonical);
+      roots.push(canonical);
+    }
+  };
+
+  if (workspaceCwd) {
+    addRoot(workspaceCwd, { rejectHome: false });
+  }
+
+  const editScope = String(config?.acp?.editScope ?? 'workspace').trim().toLowerCase();
+  if (editScope === 'projects-root' && config?.acp?.projectsRoot) {
+    addRoot(config.acp.projectsRoot, { rejectHome: true });
+  }
+
+  if (Array.isArray(config?.permanentAllowedPaths)) {
+    for (const p of config.permanentAllowedPaths) {
+      addRoot(p, { rejectHome: false });
+    }
+  }
+
+  return roots;
+}
+
+export function getAllowedRoots(norm, config = null) {
   const roots = [
     ...norm.workspacePaths,
     '/tmp',
@@ -139,6 +190,14 @@ export function getAllowedRoots(norm) {
   ];
   if (norm.artifactDirectoryPath) {
     roots.push(norm.artifactDirectoryPath);
+  }
+  const editScope = String(config?.acp?.editScope ?? 'workspace').trim().toLowerCase();
+  if (
+    editScope === 'projects-root' &&
+    config?.acp?.projectsRoot &&
+    isSafeNonBroadRoot(config.acp.projectsRoot, { rejectHome: true })
+  ) {
+    roots.push(resolveCanonical(config.acp.projectsRoot));
   }
   return roots.filter(Boolean);
 }
@@ -237,7 +296,7 @@ export function evaluateToolCall(rawPayload, config, grants = { sessions: {}, pe
   }
 
   const baseDir = norm.workspacePaths[0] || process.cwd();
-  const allowedRoots = getAllowedRoots(norm);
+  const allowedRoots = getAllowedRoots(norm, config);
   const reasons = [];
   let requiresForceAskOnDefer = false;
   let hardSecurityGate = false;
@@ -589,10 +648,13 @@ export function extractToolTargetPaths(toolCall = {}) {
 
 /**
  * Evaluates whether an ACP `session/request_permission` tool call is eligible
- * for once-per-session workspace file-edit approval (`REQ-ACP-009`).
+ * for Tier-1 / Zone A file-edit auto-approval and once-per-session approval
+ * (`REQ-ACP-009`, `REQ-ACP-025`).
  *
  * Strictly fail-closed: only non-destructive file-edit tools whose target paths
- * all resolve inside `workspaceCwd` and match neither TgSync secrets nor
+ * all resolve inside `resolveAllowedEditRoots({ workspaceCwd, config })`
+ * (`workspaceCwd`, plus `acp.projectsRoot` when `acp.editScope === "projects-root"`
+ * and `config.permanentAllowedPaths`) and match neither TgSync secrets nor
  * `sensitiveFilePatterns` are eligible.
  */
 export function evaluateSessionEditEligibility(toolCall = {}, { workspaceCwd = '', config = {} } = {}) {
@@ -633,27 +695,36 @@ export function evaluateSessionEditEligibility(toolCall = {}, { workspaceCwd = '
     return { eligible: false, reason: 'missing_path', targetPaths: [] };
   }
 
-  if (!workspaceCwd) {
+  const allowedRoots = resolveAllowedEditRoots({ workspaceCwd, config });
+  if (allowedRoots.length === 0) {
     return { eligible: false, reason: 'no_workspace', targetPaths };
   }
 
-  const sensitivePatterns = Array.isArray(config?.sensitiveFilePatterns)
-    ? config.sensitiveFilePatterns
-    : DEFAULT_SENSITIVE_FILE_PATTERNS;
+  const baseDir = workspaceCwd || allowedRoots[0];
+  const sensitivePatterns = Array.from(
+    new Set([
+      ...DEFAULT_SENSITIVE_FILE_PATTERNS,
+      ...(Array.isArray(config?.sensitiveFilePatterns) ? config.sensitiveFilePatterns : []),
+    ])
+  );
 
   for (const targetPath of targetPaths) {
-    if (isProtectedTgSyncSecret(targetPath, config?.rootDir)) {
+    const resolved = resolveCanonical(targetPath, baseDir);
+    if (isProtectedTgSyncSecret(resolved, config?.rootDir)) {
       return { eligible: false, reason: 'tgsync_secret', targetPaths };
     }
-    if (matchesSensitiveFile(targetPath, sensitivePatterns)) {
+    if (
+      matchesSensitiveFile(targetPath, sensitivePatterns) ||
+      matchesSensitiveFile(resolved, sensitivePatterns)
+    ) {
       return { eligible: false, reason: 'sensitive_file', targetPaths };
     }
-    if (!isPathInside(targetPath, workspaceCwd, workspaceCwd)) {
+    if (!allowedRoots.some((root) => isPathInside(targetPath, root, baseDir))) {
       return { eligible: false, reason: 'outside_workspace', targetPaths };
     }
   }
 
-  return { eligible: true, reason: 'eligible', targetPaths };
+  return { eligible: true, reason: 'eligible', targetPaths, allowedRoots };
 }
 
 function extractCommandPathCandidates(commandLine) {

@@ -1,4 +1,4 @@
-# telegram-antigravity-bridge (`v2.18.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# telegram-antigravity-bridge (`v2.19.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)  
 > **Naming Note:** Formerly known as **TgSync**. Runtime identifiers (`bin/tgsync.mjs`, `tgsync.service`, `TGSYNC_*` env vars, `[tgsync:send-file ...]`, and `/tmp/tgsync-media-*`) keep the `tgsync` prefix for backward compatibility.
@@ -82,7 +82,8 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_DOWNLOAD_TIMEOUT_MS` | `20000` (`300000` local) | File download timeout in milliseconds |
 | `TGSYNC_UPLOAD_TIMEOUT_MS` | `60000` (`300000` local) | File upload timeout in milliseconds |
 | `TGSYNC_ACP_MODE` | `default` | Starting permission mode (`default`, `accept-edits`, `auto`, `plan`) |
-| `TGSYNC_ACP_AUTONOMY_POLICY` | `prompt` | Permission policy (`prompt` asks on commands; `three-zone` auto-approves Zone A/B commands, in-workspace edits & safe reads while prompting on Zone C) |
+| `TGSYNC_ACP_AUTONOMY_POLICY` | `prompt` | Permission policy (`prompt` asks on commands; `three-zone` auto-approves Zone A/B commands, in-scope edits & safe reads while prompting on Zone C) |
+| `TGSYNC_ACP_EDIT_SCOPE` | `workspace` | Tier-1 / Zone A file-edit scope (`workspace`: current topic workspace only; `projects-root`: all sibling workspaces under `TGSYNC_PROJECTS_ROOT`; Zone C secrets/deletions still prompt) (`REQ-ACP-025`) |
 | `TGSYNC_ACP_VERBOSITY` | `compact` | Tool display (`compact`, `quiet`, `verbose`) |
 | `TGSYNC_PROJECTS_ROOT` | parent of repo | Directory scanned by `/project` |
 | `TGSYNC_DEFAULT_WORKSPACE` | repo root | Initial workspace for unbound chats |

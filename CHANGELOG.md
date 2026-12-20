@@ -9,6 +9,15 @@ All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are
   - Added architectural decision record [docs/adr/ADR-001-telegram-voice-reminder-caller.md](docs/adr/ADR-001-telegram-voice-reminder-caller.md) documenting the VoIP/messenger deep-research comparison matrix, isolated Python 3.12 Hexagonal sidecar design (`services/voice-caller/`), anti-spam guardrails, and Stage 0 eSIM warm-up runbook.
   - Added `REQ-CALL-001..004` to `SRS.md`, sidecar architecture to `ARCHITECTURE.md`, and full GitHub WBS backlog (`#53`–`#60`, `Σ 15 SP`, Spike `#55` queued as `Next Up`) to `WBS.md`.
 
+## [2.19.0] — 2026-12-20
+
+### Added
+- **Cross-Project Tier-1 Edit Scope (`REQ-ACP-025`, `#62`):**
+  - Added `acp.editScope` (`"workspace"` safe default | `"projects-root"`) and `TGSYNC_ACP_EDIT_SCOPE` env override in `src/config.mjs`, `config.default.json`, and `.env.example`, plus `overrides.permanentAllowedPaths` / `overrides.permanentAllowedPrefixes` support in `loadConfig()`.
+  - Added canonical `resolveAllowedEditRoots()` in `src/policy.mjs` combining `workspaceCwd`, `acp.projectsRoot` (when `editScope === "projects-root"`, fail-closed against `/` and bare `os.homedir()`), and `permanentAllowedPaths` (fail-closed against `/`), and wired it into `evaluateSessionEditEligibility()` and legacy `getAllowedRoots()`/`evaluateToolCall()`.
+  - Preserved all Zone C fail-closed guardrails across sibling projects (TgSync secrets, combined `DEFAULT_SENSITIVE_FILE_PATTERNS` + `sensitiveFilePatterns`, `delete_file`, risky commands, and `fs.realpathSync` symlink-escape protection).
+  - Surfaced active `Edit Scope` in Telegram `/status`, `/autonomy`, daemon startup logs, and CLI `npm run status` (`src/acp-daemon.mjs`, `bin/tgsync.mjs`), and added unit & controller regression tests in `test/policy.test.mjs` and `test/acp-daemon.test.mjs`.
+
 ## [2.18.0] — 2026-12-19
 
 ### Added
