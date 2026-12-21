@@ -34,7 +34,7 @@ from tg_voice_caller.ports import (
 
 @dataclass(frozen=True)
 class DryRunReport:
-    """Structured result of `ReminderScheduler.dry_run`."""
+    """Structured result of `ReminderScheduler.dry_run` or `ReminderScheduler.test_call`."""
 
     target_user_id: int
     lang: ReminderLang
@@ -494,6 +494,140 @@ class ReminderScheduler:
             detail = reason
         except Exception as exc:
             reason = f"Dry-run delivery error: {exc}"
+            fb_res = await self._fallback.send_alert(target_user_id, preview, reason=reason)
+            fallback_sent = fb_res.delivered
+            call_outcome = CallOutcome.ERROR
+            detail = reason
+        finally:
+            if audio is not None:
+                audio_path = audio.path
+                audio.cleanup()
+                ephemeral_cleaned_up = not audio_path.exists()
+
+        return DryRunReport(
+            target_user_id=target_user_id,
+            lang=parsed_lang,
+            text=preview.text,
+            policy_action=decision.action,
+            policy_reason=decision.reason,
+            tts_synthesized=tts_synthesized,
+            voice=voice,
+            audio_duration_seconds=audio_duration,
+            ephemeral_cleaned_up=ephemeral_cleaned_up,
+            call_outcome=call_outcome,
+            fallback_sent=fallback_sent,
+            detail=detail,
+        )
+
+    async def test_call(
+        self,
+        *,
+        text: str,
+        lang: ReminderLang | str = ReminderLang.UK,
+    ) -> DryRunReport:
+        """Place a live end-to-end test call to `TARGET_USER_ID` honoring all policy guardrails."""
+        now = self._now()
+        parsed_lang = lang if isinstance(lang, ReminderLang) else ReminderLang.parse(lang)
+        target_user_id = self._policy.config.target_user_id
+        preview = Reminder.create(
+            target_user_id=target_user_id,
+            fire_at_utc=now,
+            text=text,
+            lang=parsed_lang,
+            now_utc=now,
+            reminder_id="test-call",
+        )
+        decision = self._policy.evaluate_call(
+            target_user_id=target_user_id,
+            now_utc=now,
+            calls_today=self._store.count_calls_for_day(day_utc=now),
+            last_call_at_utc=self._store.get_last_call_at(),
+            flood_wait_until_utc=self._store.get_flood_wait_until(),
+        )
+        if not decision.allowed:
+            fallback_sent = False
+            if decision.action in (PolicyAction.PAUSE_FLOOD_WAIT, PolicyAction.REJECT_DAILY_CAP):
+                fb_res = await self._fallback.send_alert(
+                    target_user_id,
+                    preview,
+                    reason=decision.reason,
+                )
+                fallback_sent = fb_res.delivered
+            return DryRunReport(
+                target_user_id=target_user_id,
+                lang=parsed_lang,
+                text=preview.text,
+                policy_action=decision.action,
+                policy_reason=decision.reason,
+                tts_synthesized=False,
+                voice=None,
+                audio_duration_seconds=0.0,
+                ephemeral_cleaned_up=True,
+                call_outcome=None,
+                fallback_sent=fallback_sent,
+                detail=decision.reason,
+            )
+
+        audio: SynthesizedAudio | None = None
+        ephemeral_cleaned_up = True
+        call_outcome: CallOutcome | None = None
+        fallback_sent = False
+        detail = "Test call completed."
+        voice: str | None = None
+        audio_duration = 0.0
+        tts_synthesized = False
+
+        try:
+            audio = await self._tts.synthesize_to_file(
+                preview.text,
+                lang=parsed_lang,
+                repeat_count=self._repeat_count,
+                pause_seconds=self._repeat_pause_seconds,
+            )
+            tts_synthesized = True
+            voice = audio.voice
+            audio_duration = audio.duration_seconds
+            call_res = await self._transport.place_call(
+                target_user_id,
+                audio,
+                ring_timeout_seconds=self._policy.config.ring_timeout_seconds,
+            )
+            call_outcome = call_res.outcome
+            detail = call_res.detail or f"Call outcome: {call_res.outcome.value}"
+            self._store.record_call_attempt(
+                reminder_id=preview.id,
+                target_user_id=target_user_id,
+                attempted_at_utc=now,
+                outcome=call_res.outcome,
+                detail=detail,
+            )
+            if call_res.outcome != CallOutcome.ANSWERED:
+                fb_res = await self._fallback.send_alert(
+                    target_user_id,
+                    preview,
+                    reason=detail,
+                )
+                fallback_sent = fb_res.delivered
+        except FloodWaitError as exc:
+            pause_until = self._policy.compute_flood_wait_until(now, exc.seconds)
+            self._store.set_flood_wait_until(pause_until, now_utc=now)
+            reason = (
+                f"Telegram FloodWait ({exc.seconds}s + "
+                f"{self._policy.config.flood_wait_buffer_seconds}s buffer)."
+            )
+            fb_res = await self._fallback.send_alert(target_user_id, preview, reason=reason)
+            fallback_sent = fb_res.delivered
+            call_outcome = CallOutcome.ERROR
+            detail = reason
+        except (CallTransportError, Exception) as exc:
+            reason = f"Live test call error: {exc}"
+            self._store.record_call_attempt(
+                reminder_id=preview.id,
+                target_user_id=target_user_id,
+                attempted_at_utc=now,
+                outcome=CallOutcome.ERROR,
+                detail=reason,
+            )
             fb_res = await self._fallback.send_alert(target_user_id, preview, reason=reason)
             fallback_sent = fb_res.delivered
             call_outcome = CallOutcome.ERROR

@@ -172,18 +172,23 @@ npm test                      # Run full unit & integration test suite
 
 ---
 
-## Voice Reminder Caller Sidecar (`services/voice-caller`, `REQ-CALL-001..002`)
+## Voice Reminder Caller Sidecar (`services/voice-caller`, `REQ-CALL-001..003`)
 
-An isolated Python 3.12 Hexagonal sidecar (`tg-voice-caller`) for scheduling and dry-running Telegram P2P voice reminders without affecting the zero-dependency Node.js `tgsync.service`:
+An isolated Python 3.12 Hexagonal sidecar (`tg-voice-caller`) for scheduling, authenticating, and running Telegram P2P voice reminder calls without affecting the zero-dependency Node.js `tgsync.service`:
 
 ```bash
 cd services/voice-caller
-cp .env.example .env && chmod 600 .env   # set TARGET_USER_ID (and optional FALLBACK_BOT_TOKEN)
+cp .env.example .env && chmod 600 .env   # set TARGET_USER_ID, TG_API_ID, TG_API_HASH, FALLBACK_BOT_TOKEN
+.venv/bin/tg-remind auth                 # one-time eSIM MTProto login -> .state/voice_caller.session (0600)
+.venv/bin/tg-remind auth --status        # inspect local .session existence & 0600 permissions
 .venv/bin/tg-remind add --in 5m --text "Перевір воду" --lang uk
 .venv/bin/tg-remind add --at 18:30 --text "Позвони маме" --lang ru
 .venv/bin/tg-remind list
 .venv/bin/tg-remind cancel <id>
 .venv/bin/tg-remind dry-run --text "Тест нагадування" --lang uk
+.venv/bin/tg-remind test-call --text "Тестовий дзвінок" --lang uk
+.venv/bin/tg-remind service install      # install & enable isolated tgsync-caller.service (systemd --user)
+.venv/bin/tg-remind service status       # inspect systemd user service status
 .venv/bin/pytest -v
 ```
 

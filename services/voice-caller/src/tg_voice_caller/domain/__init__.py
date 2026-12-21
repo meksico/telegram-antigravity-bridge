@@ -3,8 +3,10 @@
 from tg_voice_caller.domain.errors import (
     CallTransportError,
     FloodWaitError,
+    PrivacyRestrictedError,
     ReminderNotFoundError,
     ReminderValidationError,
+    SessionAuthError,
     TargetNotWhitelistedError,
     VoiceCallerError,
 )
@@ -37,6 +39,7 @@ __all__ = [
     "FloodWaitError",
     "PolicyAction",
     "PolicyDecision",
+    "PrivacyRestrictedError",
     "RateLimitConfig",
     "RateLimitPolicy",
     "Reminder",
@@ -44,6 +47,7 @@ __all__ = [
     "ReminderNotFoundError",
     "ReminderStatus",
     "ReminderValidationError",
+    "SessionAuthError",
     "SynthesizedAudio",
     "TargetNotWhitelistedError",
     "VoiceCallerError",
