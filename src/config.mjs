@@ -46,7 +46,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.22.0';
+export const APP_VERSION = '2.23.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -408,8 +408,8 @@ export function loadConfig(overrides = {}) {
     defaultWorkspace: ROOT_DIR,
     statusThrottleMs: 1800,
     streamEnabled: true,
-    streamThrottleMs: 1200,
-    streamMinChars: 24,
+    streamThrottleMs: 400,
+    streamMinChars: 1,
     pollTimeoutSeconds: 10,
     ...(defaultCfg.acp ?? {}),
     ...(localCfg.acp ?? {}),
@@ -483,20 +483,20 @@ export function loadConfig(overrides = {}) {
   else acp.streamEnabled = acp.streamEnabled !== false;
 
   const parsedStreamThrottle = Number.parseInt(
-    getEnv('TGSYNC_ACP_STREAM_THROTTLE_MS') || String(acp.streamThrottleMs ?? 1200),
+    getEnv('TGSYNC_ACP_STREAM_THROTTLE_MS') || String(acp.streamThrottleMs ?? 400),
     10
   );
   acp.streamThrottleMs = Number.isInteger(parsedStreamThrottle)
     ? Math.min(10_000, Math.max(200, parsedStreamThrottle))
-    : 1200;
+    : 400;
 
   const parsedStreamMinChars = Number.parseInt(
-    getEnv('TGSYNC_ACP_STREAM_MIN_CHARS') || String(acp.streamMinChars ?? 24),
+    getEnv('TGSYNC_ACP_STREAM_MIN_CHARS') || String(acp.streamMinChars ?? 1),
     10
   );
   acp.streamMinChars = Number.isInteger(parsedStreamMinChars)
     ? Math.min(500, Math.max(1, parsedStreamMinChars))
-    : 24;
+    : 1;
 
   const voice = {
     enabled: true,

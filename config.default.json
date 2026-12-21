@@ -26,8 +26,8 @@
     "defaultWorkspace": "",
     "statusThrottleMs": 1800,
     "streamEnabled": true,
-    "streamThrottleMs": 1200,
-    "streamMinChars": 24,
+    "streamThrottleMs": 400,
+    "streamMinChars": 1,
     "pollTimeoutSeconds": 10
   },
   "voice": {

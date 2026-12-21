@@ -290,8 +290,14 @@ test('multi-turn continuity, compact live status, permission buttons & session r
     acp.resolveNextPrompt({ stopReason: 'end_turn' });
     await turn1.turnPromise;
 
-    assert.ok(tg.deleted.some((d) => d.messageId === statusMsg.message_id), 'compact working status deleted on completion');
-    assert.ok(tg.sent.some((m) => m.html.includes('All tests <b>passed</b>!')));
+    // With default streaming enabled (streamMinChars=1), compact status bubble morphs in place into final reply
+    const morphedReply = tg.edited.some(
+      (e) => e.messageId === statusMsg.message_id && e.html.includes('All tests <b>passed</b>!')
+    );
+    const deletedAndSent =
+      tg.deleted.some((d) => d.messageId === statusMsg.message_id) &&
+      tg.sent.some((m) => m.html.includes('All tests <b>passed</b>!'));
+    assert.ok(morphedReply || deletedAndSent, 'compact working status must morph into reply or be replaced cleanly');
 
     // Turn 2: follow-up message in SAME topic continues sess-1 (NO newSession call!)
     const turn2 = await ctrl.handleMessage({
@@ -2082,21 +2088,24 @@ test('REQ-ACP-023: two-stage fast ACP voice pre-transcription echoes Message #1 
     assert.equal(voiceTurn.started, true);
 
     // Stage 1 session used isolated voice-stt-cwd, zero MCP servers, fastest Gemini + low effort, and closed!
-    assert.equal(acp.calls.newSession[0].cwd, voiceSttCwd);
-    assert.deepEqual(acp.calls.newSession[0].mcpServers, []);
+    const stage1Idx = acp.calls.newSession.findIndex((c) => c.cwd === voiceSttCwd);
+    assert.ok(stage1Idx >= 0, 'Stage 1 session must use isolated voice-stt-cwd');
+    const stage1Sid = `sess-${stage1Idx + 1}`;
+    const mainSid = voiceTurn.sessionId;
+    assert.deepEqual(acp.calls.newSession[stage1Idx].mcpServers, []);
     assert.ok(
-      acp.calls.setConfigOption.some((c) => c.sessionId === 'sess-1' && c.configId === 'model' && c.value === 'gemini-2.5-flash-lite'),
+      acp.calls.setConfigOption.some((c) => c.sessionId === stage1Sid && c.configId === 'model' && c.value === 'gemini-2.5-flash-lite'),
       'Stage 1 must pick fastest Gemini Flash Lite model'
     );
     assert.ok(
-      acp.calls.setConfigOption.some((c) => c.sessionId === 'sess-1' && c.configId === 'thought_level' && c.value === 'low'),
+      acp.calls.setConfigOption.some((c) => c.sessionId === stage1Sid && c.configId === 'thought_level' && c.value === 'low'),
       'Stage 1 must lower thought_level to low'
     );
-    assert.ok(closedSessions.includes('sess-1'), 'Stage 1 ephemeral session must be closed immediately');
+    assert.ok(closedSessions.includes(stage1Sid), 'Stage 1 ephemeral session must be closed immediately');
 
     // Permission request during Stage 1 was auto-cancelled and NEVER prompted Telegram!
     assert.ok(
-      acp.calls.respondPermission.some((r) => r.rpcId === 'rpc-stage1-perm-sess-1' && r.payload.cancelled === true),
+      acp.calls.respondPermission.some((r) => r.rpcId === `rpc-stage1-perm-${stage1Sid}` && r.payload.cancelled === true),
       'Stage 1 permission request must be auto-cancelled'
     );
     assert.equal(tg.sent.some((m) => m.html.includes('Approval Required')), false);
@@ -2108,7 +2117,7 @@ test('REQ-ACP-023: two-stage fast ACP voice pre-transcription echoes Message #1 
     assert.ok(msg1.html.includes('Gemini 2.5 Flash Lite'));
     assert.ok(msg1.html.includes('48s'));
 
-    // Stage 2 prompt on main session (sess-2) is text-only (no audio re-upload) and instructs not to repeat header
+    // Stage 2 prompt on main session is text-only (no audio re-upload) and instructs not to repeat header
     const stage2Prompt = stage2Resolvers[0].params.prompt;
     assert.equal(stage2Prompt.length, 1);
     assert.equal(stage2Prompt[0].type, 'text');
@@ -2118,7 +2127,7 @@ test('REQ-ACP-023: two-stage fast ACP voice pre-transcription echoes Message #1 
 
     // Complete Stage 2 and verify Message #2 arrives cleanly
     acp.emit('session_update', {
-      sessionId: 'sess-2',
+      sessionId: mainSid,
       update: {
         sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: 'Все тесты зелёные.' },
@@ -2131,9 +2140,9 @@ test('REQ-ACP-023: two-stage fast ACP voice pre-transcription echoes Message #1 
     // 2. /sessions hides internal Stage 1 transcription sessions (both by ID and by voice-stt-cwd)
     acp.listSessions = async () => ({
       sessions: [
-        { sessionId: 'sess-1', cwd: voiceSttCwd, title: 'Internal transcribe 1' },
+        { sessionId: stage1Sid, cwd: voiceSttCwd, title: 'Internal transcribe 1' },
         { sessionId: 'sess-old-transcribe', cwd: voiceSttCwd, title: 'Old transcribe before restart' },
-        { sessionId: 'sess-2', cwd: tmpWs, title: 'Main coding session' },
+        { sessionId: mainSid, cwd: tmpWs, title: 'Main coding session' },
       ],
     });
     await ctrl.handleMessage({ from: { id: 999 }, chat: { id: 999, type: 'private' }, text: '/sessions' });
@@ -2173,7 +2182,7 @@ test('REQ-ACP-023: two-stage fast ACP voice pre-transcription echoes Message #1 
       id: 'rpc-perm-voice-2step',
       method: 'session/request_permission',
       params: {
-        sessionId: 'sess-2',
+        sessionId: mainSid,
         toolCall: { name: 'run_command', kind: 'execute', args: { CommandLine: 'rm -rf build' } },
         options: [
           { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
@@ -3044,6 +3053,143 @@ test('REQ-ACP-027: parallel ACP voice pre-transcription runs Stage 1 STT and Sta
     stage1Pending.shift().reject(new Error('cancelled'));
     stage2Pending.shift().reject(new Error('cancelled'));
     await Promise.all([parRes2.prepPromise, parRes2.turnPromise]);
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-028: deduplicates concurrent ensureSession, pre-warms main session during voice download & parallelizes setConfigOption', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-prewarm-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-ws-prewarm-'));
+  try {
+    const tg = createMockTgClient();
+    let releaseDownload = null;
+    tg.getFile = async ({ fileId }) => ({ file_path: `voice/${fileId}.ogg` });
+    tg.downloadFileBuffer = () =>
+      new Promise((resolve) => {
+        releaseDownload = () => resolve(Buffer.from('fake-ogg-bytes'));
+      });
+
+    const acp = createMockAcpClient();
+    acp.agentCapabilities = { promptCapabilities: { image: true, audio: true } };
+
+    let maxConcurrentSetConfig = 0;
+    let activeSetConfig = 0;
+    const setConfigResolvers = [];
+    acp.setConfigOption = (params) => {
+      acp.calls.setConfigOption.push(params);
+      activeSetConfig += 1;
+      maxConcurrentSetConfig = Math.max(maxConcurrentSetConfig, activeSetConfig);
+      return new Promise((resolve) => {
+        setConfigResolvers.push(() => {
+          activeSetConfig -= 1;
+          resolve({ configOptions: [] });
+        });
+      });
+    };
+
+    const fullConfigOptions = [
+      {
+        id: 'model',
+        name: 'Model',
+        currentValue: 'default-m',
+        options: [
+          { value: 'default-m', name: 'Default' },
+          { value: 'gemini-neon-high', name: 'Gemini Neon' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        currentValue: 'medium',
+        options: [
+          { value: 'medium', name: 'Medium' },
+          { value: 'low', name: 'Low' },
+        ],
+      },
+      {
+        id: 'mode',
+        name: 'Mode',
+        currentValue: 'default',
+        options: [
+          { value: 'default', name: 'Default' },
+          { value: 'auto', name: 'Auto' },
+        ],
+      },
+    ];
+
+    let sessionSeq = 0;
+    acp.newSession = async (params) => {
+      acp.calls.newSession.push(params);
+      return { sessionId: `prewarm-${++sessionSeq}`, configOptions: structuredClone(fullConfigOptions) };
+    };
+    acp.prompt = async (params) => {
+      acp.calls.prompt.push(params);
+      return { stopReason: 'end_turn' };
+    };
+
+    const config = {
+      version: '2.23.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '999',
+      allowedUserIds: ['999'],
+      acp: {
+        defaultMode: 'auto',
+        defaultModel: 'gemini-neon-high',
+        defaultThoughtLevel: 'low',
+        autonomyPolicy: 'prompt',
+        verbosity: 'quiet',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+        streamEnabled: false,
+      },
+      voice: {
+        enabled: true,
+        provider: 'auto',
+        echoTranscript: false,
+        acpPreTranscribe: false,
+        parallelPreTranscribe: false,
+        maxBytes: 20 * 1024 * 1024,
+        maxDurationSeconds: 600,
+        sttCommand: '',
+      },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+      detectWhisperBinary: () => '',
+    });
+
+    // 1. Voice message kicks off ensureSession BEFORE downloadFileBuffer resolves!
+    const voicePromise = ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      voice: { file_id: 'v-prewarm-1', mime_type: 'audio/ogg; codecs=opus', duration: 5, file_size: 4000 },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(acp.calls.newSession.length, 1, 'Main session must be pre-warmed while audio is still downloading');
+    assert.equal(maxConcurrentSetConfig, 3, 'model, thought_level, and mode setConfigOption must run in parallel');
+
+    // Concurrent ensureSession on the same topic must reuse the in-flight promise (zero duplicate sessions!)
+    const dedupPromise = ctrl.ensureSession('999', null);
+    assert.equal(acp.calls.newSession.length, 1, 'Concurrent ensureSession must be deduplicated');
+
+    // Resolve all 3 parallel setConfigOption calls and finish download
+    while (setConfigResolvers.length > 0) setConfigResolvers.shift()();
+    releaseDownload();
+
+    const [voiceRes, dedupInfo] = await Promise.all([voicePromise, dedupPromise]);
+    assert.equal(voiceRes.started, true);
+    assert.equal(voiceRes.sessionId, dedupInfo.sessionId);
+    assert.equal(acp.calls.newSession.length, 1, 'Only 1 session created across pre-warm + dedup + launchPromptTurn');
+    await voiceRes.turnPromise;
   } finally {
     fs.rmSync(tmpState, { recursive: true, force: true });
     fs.rmSync(tmpWs, { recursive: true, force: true });

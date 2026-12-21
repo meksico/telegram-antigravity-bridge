@@ -2,6 +2,14 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
+## [2.23.0] — 2026-12-21
+
+### Added
+- **Session Pre-Warming During Voice Download & Parallel ACP Config Setup (`REQ-ACP-028`):**
+  - Added `inFlightEnsureSession` deduplication per `topicKey` in `src/acp-daemon.mjs` and overlapped `ensureSession()` with Telegram voice `getFile` / `downloadFile*` and non-blocking `sendPrepStatus` so cold/restarted sessions warm up during audio download.
+  - Parallelized `acpClient.setConfigOption` (`model`, `thought_level`, `mode`) via `Promise.allSettled` in `applySessionPreferences()` and `transcribeWithAcp()` (verified live on `agy acp`).
+  - Updated default streaming thresholds in `config.default.json`, `src/config.mjs`, and `.env.example` to `streamMinChars=1` and `streamThrottleMs=400` for immediate live-typing feedback.
+
 ## [2.22.0] — 2026-12-21
 
 ### Added

@@ -416,6 +416,7 @@ export function createAcpTelegramController({
   }
   const topicConfigOptions = new Map(); // topicKey -> latest ACP configOptions[]
   const activeTurns = new Map(); // topicKey -> turn state
+  const inFlightEnsureSession = new Map(); // topicKey -> Promise<sessionInfo> (REQ-ACP-028 dedup)
   const activeTranscribeSessions = new Map(); // sessionId -> { chunks: [], topicKey, cancelled }
   const activeVoicePrep = new Map(); // topicKey -> { sessionId, cancelled, cancel }
   const internalTranscribeSessionIds = new Set(); // hidden from /sessions
@@ -894,44 +895,55 @@ function sanitizeStreamDraftText(rawText) {
       let selectedModelLabel = String(currentModelMeta?.name || currentModelVal || '').trim();
 
       const pickedModel = selectFastTranscribeModel(initialOptions, voiceConfig.transcribeModel);
+      const currentThoughtVal = extractConfigValue(initialOptions, 'thought_level');
+      const lowestThought = selectLowestThoughtLevel(initialOptions);
+      const fallbackModelLabel = selectedModelLabel;
+      const overrideTasks = [];
+
       if (pickedModel) {
         selectedModelLabel = pickedModel.name || pickedModel.value;
         if (pickedModel.value !== currentModelVal && typeof acpClient.setConfigOption === 'function') {
-          try {
-            await acpClient.setConfigOption({
-              sessionId,
-              configId: 'model',
-              value: pickedModel.value,
-            });
-          } catch (err) {
-            console.error(
-              `[tgsync] Pre-transcribe model override (${pickedModel.value}) failed:`,
-              err?.message || err
-            );
-            selectedModelLabel = String(currentModelMeta?.name || currentModelVal || '').trim();
-          }
+          overrideTasks.push(
+            acpClient
+              .setConfigOption({
+                sessionId,
+                configId: 'model',
+                value: pickedModel.value,
+              })
+              .catch((err) => {
+                console.error(
+                  `[tgsync] Pre-transcribe model override (${pickedModel.value}) failed:`,
+                  err?.message || err
+                );
+                selectedModelLabel = fallbackModelLabel;
+              })
+          );
         }
       }
 
-      const currentThoughtVal = extractConfigValue(initialOptions, 'thought_level');
-      const lowestThought = selectLowestThoughtLevel(initialOptions);
       if (
         lowestThought &&
         lowestThought !== currentThoughtVal &&
         typeof acpClient.setConfigOption === 'function'
       ) {
-        try {
-          await acpClient.setConfigOption({
-            sessionId,
-            configId: 'thought_level',
-            value: lowestThought,
-          });
-        } catch (err) {
-          console.error(
-            `[tgsync] Pre-transcribe thought_level override (${lowestThought}) failed:`,
-            err?.message || err
-          );
-        }
+        overrideTasks.push(
+          acpClient
+            .setConfigOption({
+              sessionId,
+              configId: 'thought_level',
+              value: lowestThought,
+            })
+            .catch((err) => {
+              console.error(
+                `[tgsync] Pre-transcribe thought_level override (${lowestThought}) failed:`,
+                err?.message || err
+              );
+            })
+        );
+      }
+
+      if (overrideTasks.length > 0) {
+        await Promise.allSettled(overrideTasks);
       }
 
       if (prepEntry?.cancelled) {
@@ -2276,25 +2288,34 @@ function sanitizeStreamDraftText(rawText) {
     const desiredModel = binding?.model || config.acp?.defaultModel || '';
     const desiredThought = binding?.thoughtLevel || config.acp?.defaultThoughtLevel || '';
 
-    const applyIfDifferent = async (configId, desiredValue) => {
-      if (!desiredValue) return;
+    const desiredPairs = [
+      ['model', desiredModel],
+      ['thought_level', desiredThought],
+      ['mode', desiredMode],
+    ];
+    const tasks = [];
+    for (const [configId, desiredValue] of desiredPairs) {
+      if (!desiredValue) continue;
       const opt = findConfigOption(currentOptions, configId);
-      if (!opt) return;
+      if (!opt) continue;
       const valid = (opt.options ?? []).some((o) => o.value === desiredValue);
-      if (!valid || opt.currentValue === desiredValue) return;
-      try {
-        const res = await acpClient.setConfigOption({ sessionId, configId, value: desiredValue });
-        if (Array.isArray(res?.configOptions)) {
-          currentOptions = res.configOptions;
-        }
-      } catch (err) {
-        console.error(`[tgsync] Failed setting ${configId}=${desiredValue}:`, err?.message || err);
-      }
-    };
-
-    await applyIfDifferent('model', desiredModel);
-    await applyIfDifferent('thought_level', desiredThought);
-    await applyIfDifferent('mode', desiredMode);
+      if (!valid || opt.currentValue === desiredValue) continue;
+      tasks.push(
+        acpClient
+          .setConfigOption({ sessionId, configId, value: desiredValue })
+          .then((res) => {
+            if (Array.isArray(res?.configOptions)) {
+              currentOptions = res.configOptions;
+            }
+          })
+          .catch((err) => {
+            console.error(`[tgsync] Failed setting ${configId}=${desiredValue}:`, err?.message || err);
+          })
+      );
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
     updateConfigMetadata(topicKey, chatId, messageThreadId, currentOptions);
   }
 
@@ -2360,8 +2381,14 @@ function sanitizeStreamDraftText(rawText) {
     messageThreadId,
     { forceNew = false, overrideCwd = '', overrideRole = '', persistRoleOverride = false } = {}
   ) {
-    await acpClient.ensureReady();
     const topicKey = makeTopicKey(chatId, messageThreadId);
+    const canDeduplicate = !forceNew && !overrideCwd && !overrideRole;
+    if (canDeduplicate && inFlightEnsureSession.has(topicKey)) {
+      return inFlightEnsureSession.get(topicKey);
+    }
+
+    const work = (async () => {
+    await acpClient.ensureReady();
     const existing = getTopicBinding(chatId, messageThreadId, stateDir);
     const cwd = overrideCwd || resolveInitialCwd(chatId, messageThreadId);
     const projectName = path.basename(cwd) || cwd;
@@ -2522,6 +2549,18 @@ function sanitizeStreamDraftText(rawText) {
       binding: getTopicBinding(chatId, messageThreadId, stateDir) ?? saved,
       created: true,
     };
+    })();
+
+    if (canDeduplicate) {
+      inFlightEnsureSession.set(topicKey, work);
+    }
+    try {
+      return await work;
+    } finally {
+      if (canDeduplicate && inFlightEnsureSession.get(topicKey) === work) {
+        inFlightEnsureSession.delete(topicKey);
+      }
+    }
   }
 
   async function flushCompactStatus(turn, { force = false } = {}) {
@@ -2600,7 +2639,7 @@ function sanitizeStreamDraftText(rawText) {
     const minChars =
       Number.isFinite(Number(config.acp?.streamMinChars)) && Number(config.acp.streamMinChars) > 0
         ? Math.floor(Number(config.acp.streamMinChars))
-        : 24;
+        : 1;
     const rawText = turn.assistantChunks.join('');
     const dedupedText =
       turn.askedQuestions.length > 0
@@ -2613,7 +2652,7 @@ function sanitizeStreamDraftText(rawText) {
     const throttleMs =
       Number.isFinite(Number(config.acp?.streamThrottleMs)) && Number(config.acp.streamThrottleMs) >= 200
         ? Math.floor(Number(config.acp.streamThrottleMs))
-        : 1200;
+        : 400;
     if (!force && turn.streamMessageId && now - turn.lastStreamEditAt < throttleMs) {
       if (!turn.streamTimer) {
         const delay = Math.max(150, throttleMs - (now - turn.lastStreamEditAt));
@@ -3247,6 +3286,7 @@ function sanitizeStreamDraftText(rawText) {
     };
     sendTypingIfWorking();
     turn.typingTimer = setInterval(sendTypingIfWorking, 4500);
+    turn.typingTimer.unref?.();
 
     // Run turn asynchronously so Telegram polling stays responsive for permissions & /cancel
     const turnPromise = (async () => {
@@ -5626,25 +5666,39 @@ function sanitizeStreamDraftText(rawText) {
 
       const workspaceLabel = binding?.projectName || path.basename(resolveInitialCwd(chatId, messageThreadId)) || 'workspace';
       let prepStatusMsgId = null;
-      const sendPrepStatus = async (label) => {
-        try {
-          const sent = await tgClient.sendMessage({
-            chatId,
-            messageThreadId,
-            html: `${label} <code>[${escapeHtml(workspaceLabel)}]</code>`,
-            disableNotification: true,
-          });
-          prepStatusMsgId = sent?.message_id ?? null;
-        } catch {
-          prepStatusMsgId = null;
-        }
+      let prepStatusPromise = null;
+      const sendPrepStatus = (label) => {
+        prepStatusPromise = (async () => {
+          try {
+            const sent = await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `${label} <code>[${escapeHtml(workspaceLabel)}]</code>`,
+              disableNotification: true,
+            });
+            prepStatusMsgId = sent?.message_id ?? null;
+          } catch {
+            prepStatusMsgId = null;
+          }
+        })();
+        return prepStatusPromise;
       };
       const clearPrepStatus = async () => {
+        if (prepStatusPromise) {
+          await prepStatusPromise.catch(() => {});
+          prepStatusPromise = null;
+        }
         if (!prepStatusMsgId || typeof tgClient.deleteMessage !== 'function') return;
         const msgId = prepStatusMsgId;
         prepStatusMsgId = null;
         await tgClient.deleteMessage({ chatId, messageId: msgId }).catch(() => {});
       };
+
+      // REQ-ACP-028: Pre-warm main ACP session in parallel with Telegram audio download
+      // (deduplicated via inFlightEnsureSession; skipped for permission replies that need no new turn)
+      if (!matchingPerm && !topicActiveQuestion.has(topicKey)) {
+        ensureSession(chatId, messageThreadId).catch(() => {});
+      }
 
       let audioBuffer = null;
       let streamedAudioDir = '';
@@ -5663,7 +5717,7 @@ function sanitizeStreamDraftText(rawText) {
 
       try {
         if (resolved.mode === 'stt') {
-          await sendPrepStatus('🎙️ <b>Downloading &amp; transcribing voice note…</b>');
+          sendPrepStatus('🎙️ <b>Downloading &amp; transcribing voice note…</b>');
         }
         const fileMeta = await tgClient.getFile({ fileId: audioMeta.fileId });
         if (!fileMeta?.file_path) {
