@@ -130,3 +130,30 @@ def test_cli_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
         main(["--version"])
     assert exc_info.value.code == 0
     assert __version__ in capsys.readouterr().out
+
+
+def test_cli_respects_custom_voice_env_overrides(tmp_path: Path) -> None:
+    """Verify `TG_CALLER_VOICE_UK` / `TG_CALLER_VOICE_RU` override default EdgeTTS voices."""
+    from tg_voice_caller.adapters import EdgeTtsAdapter
+    from tg_voice_caller.config import VoiceCallerConfig
+    from tg_voice_caller.domain import ReminderLang
+
+    env_file = tmp_path / "caller.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "TARGET_USER_ID=555",
+                "TG_CALLER_VOICE_UK=uk-UA-OstapNeural",
+                "TG_CALLER_VOICE_RU=ru-RU-DmitryNeural",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cfg = VoiceCallerConfig.from_env(env_file=env_file, environ={})
+    assert cfg.voice_uk == "uk-UA-OstapNeural"
+    assert cfg.voice_ru == "ru-RU-DmitryNeural"
+    adapter = EdgeTtsAdapter(voices=cfg.voice_overrides())
+    assert adapter.resolve_voice(ReminderLang.UK) == "uk-UA-OstapNeural"
+    assert adapter.resolve_voice(ReminderLang.RU) == "ru-RU-DmitryNeural"

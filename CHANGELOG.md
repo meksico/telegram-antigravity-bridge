@@ -2,6 +2,11 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Configurable EdgeTTS Voice Overrides (`REQ-CALL-002`, `tg-voice-caller` `0.4.0`):** Added optional `TG_CALLER_VOICE_UK` and `TG_CALLER_VOICE_RU` environment overrides in `VoiceCallerConfig` (`services/voice-caller/src/tg_voice_caller/config.py`), wired into `EdgeTtsAdapter` in `cli/main.py` and documented in `services/voice-caller/.env.example`, with unit test coverage in `tests/test_cli.py`.
+
 ## [2.20.0] — 2026-12-21
 
 ### Added

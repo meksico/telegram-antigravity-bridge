@@ -94,6 +94,17 @@ class VoiceCallerConfig:
     poll_interval_seconds: float = 2.0
     presynth_lead_seconds: int = 25
     stale_firing_seconds: int = 300
+    voice_uk: str | None = None
+    voice_ru: str | None = None
+
+    def voice_overrides(self) -> dict[str, str]:
+        """Return configured Edge Neural voice overrides keyed by language tag."""
+        overrides: dict[str, str] = {}
+        if self.voice_uk:
+            overrides[ReminderLang.UK.value] = self.voice_uk
+        if self.voice_ru:
+            overrides[ReminderLang.RU.value] = self.voice_ru
+        return overrides
 
     def require_mtproto_credentials(self) -> tuple[int, str]:
         """Return validated `(tg_api_id, tg_api_hash)` or raise `SessionAuthError`."""
@@ -197,6 +208,9 @@ class VoiceCallerConfig:
         if stale_firing_seconds <= 0:
             raise ValueError("TG_CALLER_STALE_FIRING_SECONDS must be > 0")
 
+        voice_uk = _get_str(merged, ("TG_CALLER_VOICE_UK",)) or None
+        voice_ru = _get_str(merged, ("TG_CALLER_VOICE_RU",)) or None
+
         return cls(
             db_path=db_path,
             rate_limit=rate_limit,
@@ -210,4 +224,6 @@ class VoiceCallerConfig:
             poll_interval_seconds=poll_interval_seconds,
             presynth_lead_seconds=presynth_lead_seconds,
             stale_firing_seconds=stale_firing_seconds,
+            voice_uk=voice_uk,
+            voice_ru=voice_ru,
         )

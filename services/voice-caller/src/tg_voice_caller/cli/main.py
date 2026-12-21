@@ -584,7 +584,7 @@ def _execute_command(args: argparse.Namespace, *, now_utc: datetime | None = Non
     store = SqliteReminderStore(config.db_path)
     try:
         policy = RateLimitPolicy(config.rate_limit)
-        tts = EdgeTtsAdapter()
+        tts = EdgeTtsAdapter(voices=config.voice_overrides())
 
         if args.command == "daemon":
             logging.basicConfig(
