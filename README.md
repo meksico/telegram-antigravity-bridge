@@ -1,4 +1,4 @@
-# telegram-antigravity-bridge (`v2.19.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# telegram-antigravity-bridge (`v2.20.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)  
 > **Naming Note:** Formerly known as **TgSync**. Runtime identifiers (`bin/tgsync.mjs`, `tgsync.service`, `TGSYNC_*` env vars, `[tgsync:send-file ...]`, and `/tmp/tgsync-media-*`) keep the `tgsync` prefix for backward compatibility.
@@ -52,6 +52,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/limits` | Live Antigravity model quota informer (Gemini & Claude/GPT 5h + weekly limits, progress bars, reset timers & inline **🔄 Refresh** button; zero LLM tokens spent) |
 | `/project [name\|path]` | Interactive workspace picker (scans `TGSYNC_PROJECTS_ROOT`) or direct path switch |
 | `/files [subpath]` | Programmatic zero-LLM VPS file navigator: browse configured allowed roots with inline buttons, toggle between 1-tap uncompressed file downloads (`>20 MiB` confirm) and 1-tap full absolute path copying (`📋 Tap: Copy` + `📋 Copy folder`), and upload files directly into the browsed folder (armed `📤 Upload here` mode or reply-to-navigator with Overwrite/Rename/Cancel) |
+| `/remind [time text\|list\|cancel\|status]` | Zero-LLM Telegram voice call reminder scheduler (`REQ-CALL-004`): schedule calls via EN/UK/RU relative durations (`5m`, `10хв`, `1h30m`) or wall-clock times (`18:30`), cancel via inline buttons, and inspect `tgsync-caller.service` health (fail-soft when stopped) |
 | `/sessions` | List recent `agy` sessions with inline buttons to resume any session in the current chat/topic |
 | `/new` | Start a fresh Antigravity session in the current workspace |
 | `/fork [note]` | Branch a new chat (`<Topic>-<ID>`, inheriting parent topic icon) with full cloned conversation history, same role/MCP profile, and bidirectional deep links (`/branch` alias, `/fork here` for in-place) |

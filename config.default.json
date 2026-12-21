@@ -97,6 +97,15 @@
     "maxUploadBytes": 20971520,
     "maxStateEntries": 100
   },
+  "remind": {
+    "enabled": true,
+    "bin": "",
+    "envFile": "",
+    "dbPath": "",
+    "defaultLang": "",
+    "timezone": "Europe/Kyiv",
+    "timeoutMs": 10000
+  },
   "daemon": {
     "engine": "acp",
     "defaultModel": "flash",

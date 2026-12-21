@@ -80,6 +80,7 @@ import {
   resolveConfiguredFileRoots,
 } from '../src/file-navigator.mjs';
 import { formatMarkdownFileConfigSummary } from '../src/markdown.mjs';
+import { formatRemindConfigSummary } from '../src/remind.mjs';
 import {
   DEFAULT_OUTBOUND_MAX_BYTES,
   DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
@@ -587,6 +588,9 @@ async function runStatus() {
     `File Navigator : enabled=${cfg.files?.enabled !== false}, roots=${navRootSummary}, ` +
     `maxDownload=${cfg.files?.maxDownloadBytes ?? DEFAULT_OUTBOUND_MAX_BYTES}, ` +
     `maxUpload=${cfg.files?.maxUploadBytes ?? 20971520}`
+  );
+  console.log(
+    `Voice Reminders: ${formatRemindConfigSummary(cfg.remind ?? {}, cfg.rootDir)}`
   );
   console.log(
     `Daemon Process : ${

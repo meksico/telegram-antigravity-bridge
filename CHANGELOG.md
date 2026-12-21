@@ -2,9 +2,14 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.20.0] — 2026-12-21
 
 ### Added
+- **Zero-LLM Telegram `/remind` Command, Inline Cancel Flow & Antigravity `voice-reminder` Skill (`#60`, `REQ-CALL-004`, completes Feature `#59` & Epic `#53`):**
+  - Added `src/remind.mjs` (zero external npm dependencies): EN/UK/RU human duration & wall-clock/ISO parser (`5m`, `10хв`, `через 1 год 30 хв`, `18:30`, `--lang uk|ru`), strict flag-safe reminder ID validation, zero-shell `execFile` local `tg-remind` CLI client, local timezone/countdown HTML formatters, inline `❌ Cancel Reminder` / `📋 Active Reminders` keyboards, and fail-soft `tgsync-caller.service` health warnings when the caller daemon is stopped.
+  - Wired `/remind` into `BOT_COMMANDS`, `/help`, `/status`, `handleCommand`, and `ac:rem:cancel:*` / `ac:rem:list` callback handlers in `src/acp-daemon.mjs`, plus `remind` configuration & `TGSYNC_REMIND_*` env overrides in `src/config.mjs`, `config.default.json`, `.env.example`, and `bin/tgsync.mjs status`.
+  - Created portable Antigravity skill `skills/voice-reminder/SKILL.md` + `skills/voice-reminder/scripts/tg_remind_wrapper.sh` (synced to `agentic-library` shared skills) for natural-language voice/text call scheduling.
+  - Added comprehensive unit, real-CLI SQLite integration, and controller tests in `test/remind.test.mjs` and `test/acp-daemon.test.mjs` (`136/136` Node.js tests + `40/40` Python sidecar tests passing).
 - **Live Telegram Userbot P2P Caller, Session Auth, Background Daemon & `tgsync-caller.service` (`#58`, `REQ-CALL-003`, `tg-voice-caller` `0.3.0`):**
   - Added `TelegramP2PCallAdapter` + `PyTgCallsBackend` (`services/voice-caller/src/tg_voice_caller/adapters/telegram_p2p_call.py`) placing 1-on-1 P2P VoIP calls strictly to whitelisted `TARGET_USER_ID` using zero-FFmpeg raw `Stream(MediaSource.FILE)` PCM playback, `35s` ring timeout, clean `leave_call` hangup on `StreamEnded`/remote hangup/safety timeout, and deterministic `FloodWaitError` / `USER_PRIVACY_RESTRICTED` (`PrivacyRestrictedError`) mapping into `RateLimitPolicy` and `TelegramBotFallbackAdapter`.
   - Added interactive one-time `tg-remind auth` (plus `auth --status`) persisting a single `0o600` MTProto `.session` file under `services/voice-caller/.state/` (`0o700`), with 2FA support, phone redaction, and dialog entity warm-up.

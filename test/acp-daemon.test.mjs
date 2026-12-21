@@ -2530,3 +2530,191 @@ test('REQ-ACP-025: editScope="projects-root" auto-approves sibling project edits
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
+
+test('REQ-CALL-004 (#60): zero-LLM /remind schedules, cancels via inline button, and fails soft when caller daemon is stopped', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-remind-ctrl-'));
+  const tmpState = path.join(tmpBase, 'state');
+  const tmpWs = path.join(tmpBase, 'ws');
+  fs.mkdirSync(tmpState, { recursive: true });
+  fs.mkdirSync(tmpWs, { recursive: true });
+
+  const store = new Map();
+  let daemonActive = false;
+  const mockRemind = {
+    binPath: '/mock/tg-remind',
+    defaultTimezone: 'Europe/Kyiv',
+    async add({ mode, timingSpec, text, lang }) {
+      const id = 'rem001122334';
+      const rec = {
+        id,
+        target_user_id: 777,
+        fire_at_utc: '2026-12-21T14:00:00+00:00',
+        text,
+        lang: lang || 'uk',
+        status: 'scheduled',
+        mode,
+        timingSpec,
+      };
+      store.set(id, rec);
+      return rec;
+    },
+    async list({ includeAll = false } = {}) {
+      return Array.from(store.values()).filter(
+        (r) =>
+          includeAll ||
+          r.status === 'scheduled' ||
+          r.status === 'retried' ||
+          r.status === 'firing'
+      );
+    },
+    async cancel(id) {
+      const rec = store.get(id);
+      if (!rec || (rec.status !== 'scheduled' && rec.status !== 'retried')) {
+        return { id, cancelled: false };
+      }
+      rec.status = 'cancelled';
+      return { id, cancelled: true };
+    },
+    async serviceStatus() {
+      return {
+        ok: true,
+        service: 'tgsync-caller.service',
+        installed: true,
+        active: daemonActive,
+        state: daemonActive ? 'active' : 'inactive',
+        unitPath: '/tmp/tgsync-caller.service',
+        error: '',
+      };
+    },
+    async authStatus() {
+      return {
+        ok: true,
+        exists: true,
+        securePermissions: true,
+        mtprotoConfigured: true,
+        targetUserId: 777,
+        sessionPath: '/tmp/voice_caller.session',
+        error: '',
+      };
+    },
+  };
+
+  try {
+    const tg = createMockTgClient();
+    const acp = createMockAcpClient();
+    const config = {
+      version: '2.20.0',
+      rootDir: tmpWs,
+      stateDir: tmpState,
+      chatId: '777',
+      allowedUserIds: ['777'],
+      acp: {
+        defaultMode: 'default',
+        verbosity: 'compact',
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 50,
+      },
+      remind: {
+        enabled: true,
+        timezone: 'Europe/Kyiv',
+      },
+      routing: { projects: {} },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      remindClient: mockRemind,
+    });
+
+    // 1. BOT_COMMANDS includes remind
+    assert.ok(BOT_COMMANDS.some((c) => c.command === 'remind'));
+
+    // 2. Schedule via zero-LLM /remind while daemon is stopped -> succeeds + fail-soft warning + Cancel button
+    const addRes = await ctrl.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: '/remind 5m Перевірити воду',
+    });
+    assert.equal(addRes.handled, true);
+    assert.equal(addRes.command, 'remind');
+    assert.equal(addRes.subaction, 'add');
+    assert.equal(addRes.serviceActive, false);
+    assert.equal(acp.calls.prompt.length, 0, '/remind must never invoke ACP/LLM');
+
+    const createdMsg = tg.sent.at(-1);
+    assert.ok(createdMsg.html.includes('Voice Reminder Scheduled'));
+    assert.ok(createdMsg.html.includes('2026-12-21 16:00:00'));
+    assert.ok(createdMsg.html.includes('Перевірити воду'));
+    assert.ok(createdMsg.html.includes('Caller daemon is stopped'));
+    assert.equal(
+      createdMsg.replyMarkup.inline_keyboard[0][0].callback_data,
+      'ac:rem:cancel:rem001122334'
+    );
+
+    // 3. /remind list renders active reminder + per-item Cancel button
+    daemonActive = true;
+    await ctrl.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: '/remind list',
+    });
+    const listMsg = tg.sent.at(-1);
+    assert.ok(listMsg.html.includes('Active Voice Reminders (1)'));
+    assert.ok(!listMsg.html.includes('Caller daemon is stopped'));
+    assert.equal(
+      listMsg.replyMarkup.inline_keyboard[0][0].callback_data,
+      'ac:rem:cancel:rem001122334'
+    );
+
+    // 4. Tap inline Cancel button -> cancels reminder and edits message in place
+    const cancelCb = await ctrl.handleCallbackQuery({
+      id: 'cb-rem-cancel-1',
+      from: { id: 777 },
+      data: 'ac:rem:cancel:rem001122334',
+      message: {
+        message_id: 501,
+        chat: { id: 777, type: 'private' },
+      },
+    });
+    assert.equal(cancelCb.handled, true);
+    assert.equal(cancelCb.kind, 'remind_cancel');
+    assert.equal(cancelCb.cancelled, true);
+    assert.ok(tg.edited.at(-1).html.includes('Voice Reminder Cancelled'));
+
+    // 5. Tap inline Active Reminders refresh -> shows 0 active reminders
+    const listCb = await ctrl.handleCallbackQuery({
+      id: 'cb-rem-list-1',
+      from: { id: 777 },
+      data: 'ac:rem:list',
+      message: {
+        message_id: 501,
+        chat: { id: 777, type: 'private' },
+      },
+    });
+    assert.equal(listCb.handled, true);
+    assert.equal(listCb.count, 0);
+    assert.ok(tg.edited.at(-1).html.includes('Active Voice Reminders (0)'));
+
+    // 6. /remind status & /help & /status surface voice reminders
+    await ctrl.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: '/remind status',
+    });
+    assert.ok(tg.sent.at(-1).html.includes('Voice Caller Status'));
+    assert.ok(tg.sent.at(-1).html.includes('✅ Active'));
+
+    await ctrl.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: '/help',
+    });
+    assert.ok(tg.sent.at(-1).html.includes('/remind'));
+
+    assert.equal(acp.calls.prompt.length, 0, 'Zero ACP prompts across entire /remind lifecycle');
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
