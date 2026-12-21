@@ -2,6 +2,17 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
+## [2.22.0] — 2026-12-21
+
+### Added
+- **Throttled Incremental Agent Reply Streaming (`REQ-ACP-026`):**
+  - Added throttled `flushStreamDraft()` in `src/acp-daemon.mjs` streaming `agent_message_chunk` updates to Telegram in real time (`acp.streamEnabled=true`, `acp.streamThrottleMs=1200`, `acp.streamMinChars=24`; `TGSYNC_ACP_STREAM_*` env overrides).
+  - Added single-bubble handoff (morphing compact `Working…` status bubbles into live reply drafts), incomplete `[tgsync:` directive holdback, non-fatal Telegram HTTP `429` `retry_after` backoff, and final reconciliation (in-place edit for inline replies, clean draft deletion on `.md` file delivery or `/cancel`).
+- **Parallel ACP Voice Pre-Transcription & Native Audio Execution (`REQ-ACP-027`):**
+  - Added `voice.parallelPreTranscribe=true` (`TGSYNC_VOICE_PARALLEL_PRE_TRANSCRIBE`) launching Stage 1 fast STT echo (`transcribeWithAcp`) and Stage 2 main native-audio turn (`launchPromptTurn`) concurrently with `0ms` ordering delay for normal voice prompts.
+  - Added `separateTranscriptSent` mode to `buildAcpAudioPromptBlocks()` (`src/voice.mjs`) preserving read-only confirm-first voice safety without repeating `🎙️ Transcript:` headers, while keeping permission-card and `ask_question` voice replies sequential and unifying `/cancel` across both branches.
+  - Verified with `140/140` Node.js tests (`test/acp-daemon.test.mjs`, `test/voice.test.mjs`).
+
 ## [2.21.0] — 2026-12-21
 
 ### Added

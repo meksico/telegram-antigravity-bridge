@@ -25,6 +25,9 @@
     "projectsRoot": "",
     "defaultWorkspace": "",
     "statusThrottleMs": 1800,
+    "streamEnabled": true,
+    "streamThrottleMs": 1200,
+    "streamMinChars": 24,
     "pollTimeoutSeconds": 10
   },
   "voice": {
@@ -32,6 +35,7 @@
     "provider": "auto",
     "echoTranscript": true,
     "acpPreTranscribe": true,
+    "parallelPreTranscribe": true,
     "transcribeModel": "",
     "transcribeTimeoutSeconds": 45,
     "language": "",

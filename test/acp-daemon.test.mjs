@@ -2053,6 +2053,7 @@ test('REQ-ACP-023: two-stage fast ACP voice pre-transcription echoes Message #1 
         provider: 'auto',
         echoTranscript: true,
         acpPreTranscribe: true,
+        parallelPreTranscribe: false,
         transcribeModel: '',
         transcribeTimeoutSeconds: 30,
         language: 'ru',
@@ -2724,5 +2725,327 @@ test('REQ-CALL-004 (#60): zero-LLM /remind schedules, cancels via inline button,
     assert.equal(acp.calls.prompt.length, 0, 'Zero ACP prompts across entire /remind lifecycle');
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-026: throttled incremental streaming delivers first tokens early, holds back directives, handles 429 & reconciles inline/.md replies', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-stream-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-ws-stream-'));
+  try {
+    const tg = createMockTgClient();
+    let failNextEditWith429 = false;
+    const origEdit = tg.editMessageText;
+    tg.editMessageText = async (msg) => {
+      if (failNextEditWith429) {
+        failNextEditWith429 = false;
+        const err = new Error('Too Many Requests: retry after 1');
+        err.statusCode = 429;
+        err.retryAfter = 1;
+        throw err;
+      }
+      return origEdit(msg);
+    };
+
+    const acp = createMockAcpClient();
+    const promptResolvers = [];
+    acp.prompt = (params) => {
+      acp.calls.prompt.push(params);
+      return new Promise((resolve) => {
+        promptResolvers.push({ params, resolve });
+      });
+    };
+
+    const config = {
+      version: '2.22.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '999',
+      allowedUserIds: ['999'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        verbosity: 'compact',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+        streamEnabled: true,
+        streamThrottleMs: 200,
+        streamMinChars: 15,
+      },
+      outbound: {
+        enabled: true,
+        maxBytes: 50 * 1024 * 1024,
+        maxFilesPerTurn: 5,
+        markdownFile: { mode: 'auto', minChars: 120, minHeadings: 3, tablesAsFile: true },
+      },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+    });
+
+    // 1. Streamed inline turn: morphs compact Working status bubble, holds back incomplete [tgsync: tail, reconciles on finish
+    const turn1 = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      text: 'stream test',
+    });
+    assert.equal(turn1.started, true);
+    const sid = turn1.sessionId;
+
+    // Emit a tool call so compact status bubble is created first
+    acp.emit('session_update', {
+      sessionId: sid,
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'read_file', status: 'in_progress' },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const statusMsg = tg.sent.find((m) => m.html.includes('Working'));
+    assert.ok(statusMsg, 'Compact status bubble should be created');
+
+    // Emit first chunk >= streamMinChars with an incomplete [tgsync: directive tail
+    acp.emit('session_update', {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'First streamed tokens arriving [tgsync:send-file /tmp/a' },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Must morph existing status bubble (editMessageText, NOT a second sendMessage!) and hide incomplete directive
+    const firstStreamEdit = tg.edited.find((e) => e.messageId === statusMsg.message_id && e.html.includes('First streamed tokens arriving'));
+    assert.ok(firstStreamEdit, 'First streamed draft must morph existing status bubble before prompt finishes');
+    assert.equal(firstStreamEdit.html.includes('[tgsync:'), false, 'Incomplete directive tail must be held back');
+
+    // Trigger a 429 on an intermediate edit — must be non-fatal
+    failNextEditWith429 = true;
+    await new Promise((r) => setTimeout(r, 210));
+    acp.emit('session_update', {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: '.txt] — complete answer.' },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Finish turn — final reconciliation edits the same bubble cleanly without cursor
+    promptResolvers.shift().resolve({ stopReason: 'end_turn' });
+    await turn1.turnPromise;
+
+    const finalEdit = tg.edited.at(-1);
+    assert.equal(finalEdit.messageId, statusMsg.message_id);
+    assert.ok(finalEdit.html.includes('First streamed tokens arriving'));
+    assert.ok(finalEdit.html.includes('complete answer.'));
+    assert.equal(finalEdit.html.includes('▍'), false, 'Final reconciled reply must remove streaming cursor');
+
+    // 2. When final reply triggers .md document delivery, draft bubble is deleted cleanly
+    const sentBefore2 = tg.sent.length;
+    const deletedBefore2 = tg.deleted.length;
+    const turn2 = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      text: 'long table reply',
+    });
+    acp.emit('session_update', {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: '# Report\n\n| Col A | Col B |\n| :--- | :--- |\n| val1 | val2 |\n\nDetailed summary text for markdown file.',
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(tg.sent.length > sentBefore2, 'Draft bubble must be sent during streaming');
+    const draftMsgId = tg.sent.at(-1).message_id;
+
+    promptResolvers.shift().resolve({ stopReason: 'end_turn' });
+    await turn2.turnPromise;
+
+    assert.ok(tg.uploads.some((u) => u.method === 'sendDocument' && u.mimeType === 'text/markdown'));
+    assert.ok(
+      tg.deleted.slice(deletedBefore2).some((d) => d.messageId === draftMsgId),
+      'Draft bubble must be deleted after switching to .md document delivery'
+    );
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-027: parallel ACP voice pre-transcription runs Stage 1 STT and Stage 2 main audio turn concurrently, keeps permission/question sequential & unifies /cancel', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-parvoice-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-ws-parvoice-'));
+  try {
+    const tg = createMockTgClient();
+    tg.getFile = async ({ fileId }) => ({ file_path: `voice/${fileId}.ogg` });
+    tg.downloadFileBuffer = async () => Buffer.from('fake-ogg-opus-bytes');
+
+    const acp = createMockAcpClient();
+    acp.agentCapabilities = { promptCapabilities: { image: true, audio: true } };
+    const closedSessions = [];
+    acp.closeSession = async ({ sessionId }) => {
+      closedSessions.push(sessionId);
+    };
+
+    const flashConfigOptions = [
+      {
+        id: 'model',
+        name: 'Model',
+        currentValue: 'gemini-neon-high',
+        options: [
+          { value: 'gemini-neon-high', name: 'Gemini Neon (High)' },
+          { value: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        currentValue: 'high',
+        options: [
+          { value: 'high', name: 'High' },
+          { value: 'low', name: 'Low' },
+        ],
+      },
+      {
+        id: 'mode',
+        name: 'Mode',
+        currentValue: 'default',
+        options: [{ value: 'default', name: 'Default' }],
+      },
+    ];
+
+    let sessionSeq = 0;
+    acp.newSession = async (params) => {
+      acp.calls.newSession.push(params);
+      return { sessionId: `psess-${++sessionSeq}`, configOptions: structuredClone(flashConfigOptions) };
+    };
+
+    const stage1Pending = [];
+    const stage2Pending = [];
+    acp.prompt = (params) => {
+      acp.calls.prompt.push(params);
+      const isStage1 =
+        Array.isArray(params.prompt) &&
+        params.prompt[0]?.type === 'audio' &&
+        /Output ONLY the plain transcript text/.test(params.prompt[1]?.text || '');
+
+      return new Promise((resolve, reject) => {
+        if (isStage1) {
+          stage1Pending.push({ params, resolve, reject });
+        } else {
+          stage2Pending.push({ params, resolve, reject });
+        }
+      });
+    };
+
+    const config = {
+      version: '2.22.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '999',
+      allowedUserIds: ['999'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        verbosity: 'quiet',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+        streamEnabled: false,
+      },
+      voice: {
+        enabled: true,
+        provider: 'auto',
+        echoTranscript: true,
+        acpPreTranscribe: true,
+        parallelPreTranscribe: true,
+        transcribeModel: '',
+        transcribeTimeoutSeconds: 30,
+        language: 'uk',
+        maxBytes: 20 * 1024 * 1024,
+        maxDurationSeconds: 600,
+        sttCommand: '',
+        sttTimeoutSeconds: 60,
+      },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+      detectWhisperBinary: () => '',
+    });
+
+    // 1. Normal voice note launches Stage 1 AND Stage 2 in parallel without waiting for Stage 1!
+    const parRes = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      voice: { file_id: 'v-par-1', mime_type: 'audio/ogg; codecs=opus', duration: 12, file_size: 12000 },
+    });
+    assert.equal(parRes.started, true);
+    assert.equal(parRes.parallelPreTranscribe, true);
+
+    // Wait a tick for both newSession -> prompt calls to reach acp.prompt concurrently
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(stage1Pending.length, 1, 'Stage 1 STT prompt must be in-flight');
+    assert.equal(stage2Pending.length, 1, 'Stage 2 main audio prompt must ALREADY be in-flight before Stage 1 resolves');
+
+    const s2 = stage2Pending.shift();
+    assert.equal(s2.params.prompt[0].type, 'audio', 'Stage 2 must receive native audio block');
+    assert.match(s2.params.prompt[1].text, /do NOT repeat a "🎙️ Transcript:" header/);
+    assert.match(s2.params.prompt[1].text, /read-only confirm-first voice safety/);
+
+    // Stage 2 finishes EVEN BEFORE Stage 1 finishes (0ms ordering delay)!
+    acp.emit('session_update', {
+      sessionId: s2.params.sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Готово паралельно.' } },
+    });
+    s2.resolve({ stopReason: 'end_turn' });
+    await parRes.turnPromise;
+    assert.ok(tg.sent.some((m) => m.html.includes('Готово паралельно.')));
+
+    // Now Stage 1 resolves and still echoes Message #1 transcript cleanly
+    const s1 = stage1Pending.shift();
+    acp.emit('session_update', {
+      sessionId: s1.params.sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Перевір статус сервісу' } },
+    });
+    s1.resolve({ stopReason: 'end_turn' });
+    await parRes.prepPromise;
+    assert.ok(tg.sent.some((m) => m.html.includes('🎙️ <b>Transcript</b>') && m.html.includes('Перевір статус сервісу')));
+    assert.ok(closedSessions.includes(s1.params.sessionId));
+
+    // 2. Unified /cancel aborts BOTH parallel branches cleanly
+    const parRes2 = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      voice: { file_id: 'v-par-2', mime_type: 'audio/ogg; codecs=opus', duration: 9, file_size: 9000 },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(stage1Pending.length, 1);
+    assert.equal(stage2Pending.length, 1);
+
+    await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      text: '/cancel',
+    });
+    const cancelSids = acp.calls.cancel.map((c) => c.sessionId);
+    assert.ok(cancelSids.includes(stage1Pending[0].params.sessionId), '/cancel must cancel Stage 1 STT session');
+    assert.ok(cancelSids.includes(stage2Pending[0].params.sessionId), '/cancel must cancel Stage 2 main session');
+
+    stage1Pending.shift().reject(new Error('cancelled'));
+    stage2Pending.shift().reject(new Error('cancelled'));
+    await Promise.all([parRes2.prepPromise, parRes2.turnPromise]);
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
