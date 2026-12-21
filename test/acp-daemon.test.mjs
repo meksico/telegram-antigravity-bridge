@@ -3195,3 +3195,113 @@ test('REQ-ACP-028: deduplicates concurrent ensureSession, pre-warms main session
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test('REQ-ACP-029: native sendMessageDraft streams smoothly with same draftId and falls back cleanly to editMessageText when rejected', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-draft-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-ws-draft-'));
+  try {
+    const tg = createMockTgClient();
+    const drafts = [];
+    let rejectDraft = false;
+    tg.sendMessageDraft = async (msg) => {
+      if (rejectDraft) {
+        const err = new Error('Bad Request: sendMessageDraft is only available in private chats');
+        err.statusCode = 400;
+        throw err;
+      }
+      drafts.push(msg);
+      return true;
+    };
+
+    const acp = createMockAcpClient();
+    const promptResolvers = [];
+    acp.prompt = (params) => {
+      acp.calls.prompt.push(params);
+      return new Promise((resolve) => {
+        promptResolvers.push({ params, resolve });
+      });
+    };
+
+    const config = {
+      version: '2.24.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '999',
+      allowedUserIds: ['999'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        verbosity: 'compact',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+        streamEnabled: true,
+        streamNativeDraft: true,
+        streamThrottleMs: 200,
+        streamMinChars: 1,
+      },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+    });
+
+    // 1. Native draft succeeds: sends animated drafts with consistent draftId, then final sendMessage
+    const turn1 = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      text: 'native draft test',
+    });
+    acp.emit('session_update', {
+      sessionId: turn1.sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Part 1 ' } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(drafts.length, 1);
+    assert.ok(Number.isInteger(drafts[0].draftId) && drafts[0].draftId > 0);
+    assert.ok(drafts[0].html.includes('Part 1'));
+    assert.equal(drafts[0].html.includes('▍'), false, 'Native draft omits manual cursor');
+
+    await new Promise((r) => setTimeout(r, 210));
+    acp.emit('session_update', {
+      sessionId: turn1.sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'and Part 2.' } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(drafts.length, 2);
+    assert.equal(drafts[1].draftId, drafts[0].draftId, 'Same turn must reuse identical draftId');
+
+    promptResolvers.shift().resolve({ stopReason: 'end_turn' });
+    await turn1.turnPromise;
+    assert.ok(tg.sent.some((m) => m.html.includes('Part 1 and Part 2.')), 'Final reply delivered via sendMessage');
+
+    // 2. When Telegram rejects sendMessageDraft (400), automatically falls back to sendMessage/editMessageText and caches chat
+    rejectDraft = true;
+    const sentBeforeFallback = tg.sent.length;
+    const turn2 = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      text: 'fallback test',
+    });
+    acp.emit('session_update', {
+      sessionId: turn2.sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Fallback streaming text' } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(tg.sent.length > sentBeforeFallback, 'Must fall back to sendMessage on same turn');
+    const fallbackMsgId = tg.sent.at(-1).message_id;
+
+    promptResolvers.shift().resolve({ stopReason: 'end_turn' });
+    await turn2.turnPromise;
+    assert.ok(
+      tg.edited.some((e) => e.messageId === fallbackMsgId && e.html.includes('Fallback streaming text')),
+      'Fallback draft reconciled cleanly via editMessageText'
+    );
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

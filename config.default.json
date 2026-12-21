@@ -26,6 +26,7 @@
     "defaultWorkspace": "",
     "statusThrottleMs": 1800,
     "streamEnabled": true,
+    "streamNativeDraft": true,
     "streamThrottleMs": 400,
     "streamMinChars": 1,
     "pollTimeoutSeconds": 10
