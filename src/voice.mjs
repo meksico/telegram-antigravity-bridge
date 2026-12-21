@@ -334,6 +334,7 @@ export function buildAcpAudioPromptBlocks({
   caption = '',
   duration = 0,
   echoTranscript = true,
+  separateTranscriptSent = false,
   language = '',
 } = {}) {
   const normalizedMime = normalizeAudioMimeType(mimeType);
@@ -342,7 +343,12 @@ export function buildAcpAudioPromptBlocks({
   const durationNote = duration > 0 ? ` (${formatDurationCompact(duration)})` : '';
 
   const instructions = [];
-  if (echoTranscript) {
+  if (separateTranscriptSent) {
+    instructions.push(
+      `The user sent a Telegram voice message${durationNote}.`,
+      'A separate verbatim transcript is being delivered to the user as a first message — do NOT repeat a "🎙️ Transcript:" header. Directly answer or propose options in the speaker\'s language while keeping read-only confirm-first voice safety on new requests.'
+    );
+  } else if (echoTranscript) {
     instructions.push(
       `The user sent a Telegram voice message${durationNote}.`,
       'Start your reply with a concise verbatim transcript in the speaker\'s original language on its own line prefixed with "🎙️ **Transcript:**" (or localized equivalent, e.g. "🎙️ **Розшифровка:**" for Ukrainian), followed by a blank line, then directly answer or execute the request.'

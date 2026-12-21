@@ -362,11 +362,32 @@ test('REQ-ACP-023: pre-transcribe prompt builders, cleaner, resolution & config 
     localConfigFile: '/nonexistent/config.local.json',
     env: {
       TGSYNC_VOICE_ACP_PRE_TRANSCRIBE: 'false',
+      TGSYNC_VOICE_PARALLEL_PRE_TRANSCRIBE: 'false',
       TGSYNC_VOICE_TRANSCRIBE_MODEL: 'gemini-flash-lite',
       TGSYNC_VOICE_TRANSCRIBE_TIMEOUT_SECONDS: '25',
+      TGSYNC_ACP_STREAM_ENABLED: 'false',
+      TGSYNC_ACP_STREAM_THROTTLE_MS: '850',
+      TGSYNC_ACP_STREAM_MIN_CHARS: '40',
     },
   });
   assert.equal(cfg.voice.acpPreTranscribe, false);
+  assert.equal(cfg.voice.parallelPreTranscribe, false);
   assert.equal(cfg.voice.transcribeModel, 'gemini-flash-lite');
   assert.equal(cfg.voice.transcribeTimeoutSeconds, 25);
+  assert.equal(cfg.acp.streamEnabled, false);
+  assert.equal(cfg.acp.streamThrottleMs, 850);
+  assert.equal(cfg.acp.streamMinChars, 40);
+
+  const parallelBlocks = buildAcpAudioPromptBlocks({
+    audioBuffer: Buffer.from('ogg-bytes'),
+    mimeType: 'audio/ogg',
+    duration: 15,
+    echoTranscript: false,
+    separateTranscriptSent: true,
+    language: 'uk',
+  });
+  assert.equal(parallelBlocks.length, 2);
+  assert.equal(parallelBlocks[0].type, 'audio');
+  assert.match(parallelBlocks[1].text, /do NOT repeat a "🎙️ Transcript:" header/);
+  assert.match(parallelBlocks[1].text, /read-only confirm-first voice safety/);
 });

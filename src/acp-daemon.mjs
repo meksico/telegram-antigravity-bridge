@@ -634,6 +634,19 @@ export function createAcpTelegramController({
     };
   }
 
+function sanitizeStreamDraftText(rawText) {
+  let text = extractOutboundDirectives(String(rawText ?? '')).cleanedText;
+  const partialFenceIdx = text.lastIndexOf('```tgsync');
+  if (partialFenceIdx !== -1 && text.indexOf('```', partialFenceIdx + 9) === -1) {
+    text = text.slice(0, partialFenceIdx);
+  }
+  const partialBracketIdx = text.lastIndexOf('[tgsync:');
+  if (partialBracketIdx !== -1 && text.indexOf(']', partialBracketIdx + 8) === -1) {
+    text = text.slice(0, partialBracketIdx);
+  }
+  return text.trim();
+}
+
   async function deliverAgentReply({
     chatId,
     messageThreadId,
@@ -641,6 +654,7 @@ export function createAcpTelegramController({
     text,
     binding = null,
     disableNotification = false,
+    streamMessageId = null,
   }) {
     const { effective: mdCfg } = getMarkdownFileState(binding);
     const decision = shouldSendAsMarkdownFile(text, mdCfg);
@@ -667,6 +681,25 @@ export function createAcpTelegramController({
           parseMode: 'HTML',
           disableNotification,
         });
+        if (streamMessageId) {
+          if (typeof tgClient.deleteMessage === 'function') {
+            await tgClient.deleteMessage({ chatId, messageId: streamMessageId }).catch(async () => {
+              if (typeof tgClient.editMessageText === 'function') {
+                await tgClient.editMessageText({
+                  chatId,
+                  messageId: streamMessageId,
+                  html: `📄 <b>Sent as file:</b> <code>${escapeHtml(fileName)}</code>`,
+                }).catch(() => {});
+              }
+            });
+          } else if (typeof tgClient.editMessageText === 'function') {
+            await tgClient.editMessageText({
+              chatId,
+              messageId: streamMessageId,
+              html: `📄 <b>Sent as file:</b> <code>${escapeHtml(fileName)}</code>`,
+            }).catch(() => {});
+          }
+        }
         return { deliveredAs: 'document', fileName, reason: decision.reason };
       } catch (err) {
         console.error(
@@ -679,6 +712,31 @@ export function createAcpTelegramController({
       workspaceLabel,
       text,
     });
+    if (streamMessageId && chunks.length > 0 && typeof tgClient.editMessageText === 'function') {
+      let editedFirst = false;
+      try {
+        await tgClient.editMessageText({
+          chatId,
+          messageId: streamMessageId,
+          html: chunks[0],
+        });
+        editedFirst = true;
+      } catch (err) {
+        if (/message is not modified/i.test(String(err?.message ?? ''))) {
+          editedFirst = true;
+        }
+      }
+      const remaining = editedFirst ? chunks.slice(1) : chunks;
+      for (const html of remaining) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html,
+          disableNotification,
+        });
+      }
+      return { deliveredAs: 'message', chunks: chunks.length, reason: decision.reason, reconciledStream: editedFirst };
+    }
     for (const html of chunks) {
       await tgClient.sendMessage({
         chatId,
@@ -696,6 +754,7 @@ export function createAcpTelegramController({
       provider: 'auto',
       echoTranscript: true,
       acpPreTranscribe: true,
+      parallelPreTranscribe: true,
       transcribeModel: '',
       transcribeTimeoutSeconds: DEFAULT_VOICE_TRANSCRIBE_TIMEOUT_SECONDS,
       language: '',
@@ -2466,7 +2525,7 @@ export function createAcpTelegramController({
   }
 
   async function flushCompactStatus(turn, { force = false } = {}) {
-    if (!turn || turn.finished || turn.verbosity !== 'compact') return;
+    if (!turn || turn.finished || turn.verbosity !== 'compact' || turn.streamMessageId) return;
     const now = Date.now();
     const throttleMs = config.acp?.statusThrottleMs ?? 1800;
     if (!force && turn.statusMessageId && now - turn.lastStatusEditAt < throttleMs) {
@@ -2520,6 +2579,128 @@ export function createAcpTelegramController({
         html,
       }).catch(() => {});
     }
+  }
+
+  async function flushStreamDraft(turn, { force = false } = {}) {
+    if (!turn || turn.finished || turn.cancelled) return;
+    if (config.acp?.streamEnabled === false) return;
+
+    const now = Date.now();
+    if (turn.streamBackoffUntil && now < turn.streamBackoffUntil) {
+      if (!turn.streamTimer) {
+        const delay = Math.max(150, turn.streamBackoffUntil - now);
+        turn.streamTimer = setTimeout(() => {
+          turn.streamTimer = null;
+          flushStreamDraft(turn, { force: true }).catch(() => {});
+        }, delay);
+      }
+      return;
+    }
+
+    const minChars =
+      Number.isFinite(Number(config.acp?.streamMinChars)) && Number(config.acp.streamMinChars) > 0
+        ? Math.floor(Number(config.acp.streamMinChars))
+        : 24;
+    const rawText = turn.assistantChunks.join('');
+    const dedupedText =
+      turn.askedQuestions.length > 0
+        ? stripDuplicateAskQuestionText(rawText, turn.askedQuestions)
+        : rawText;
+    if (!turn.streamMessageId && !force && dedupedText.trim().length < minChars) {
+      return;
+    }
+
+    const throttleMs =
+      Number.isFinite(Number(config.acp?.streamThrottleMs)) && Number(config.acp.streamThrottleMs) >= 200
+        ? Math.floor(Number(config.acp.streamThrottleMs))
+        : 1200;
+    if (!force && turn.streamMessageId && now - turn.lastStreamEditAt < throttleMs) {
+      if (!turn.streamTimer) {
+        const delay = Math.max(150, throttleMs - (now - turn.lastStreamEditAt));
+        turn.streamTimer = setTimeout(() => {
+          turn.streamTimer = null;
+          flushStreamDraft(turn, { force: true }).catch(() => {});
+        }, delay);
+      }
+      return;
+    }
+
+    if (turn.streamTimer) {
+      clearTimeout(turn.streamTimer);
+      turn.streamTimer = null;
+    }
+
+    const previewText = sanitizeStreamDraftText(dedupedText);
+    if (!previewText) return;
+
+    const previewWithCursor =
+      previewText.length > 3400 ? `${previewText.slice(0, 3400)}… ▍` : `${previewText} ▍`;
+    const chunks = formatAgentMessageChunks({
+      workspaceLabel: turn.projectName,
+      text: previewWithCursor,
+    });
+    const html = chunks[0];
+    if (!html || html === turn.lastStreamHtml) return;
+
+    if (turn.sendingStream) {
+      turn.streamDirty = true;
+      return;
+    }
+
+    // Single-bubble handoff: morph existing compact status message into the live streaming reply
+    if (!turn.streamMessageId && turn.statusMessageId) {
+      if (turn.statusTimer) {
+        clearTimeout(turn.statusTimer);
+        turn.statusTimer = null;
+      }
+      turn.streamMessageId = turn.statusMessageId;
+      turn.statusMessageId = null;
+    }
+
+    turn.sendingStream = true;
+    turn.lastStreamHtml = html;
+    turn.lastStreamEditAt = now;
+
+    const op = (async () => {
+      try {
+        if (!turn.streamMessageId) {
+          const sent = await tgClient.sendMessage({
+            chatId: turn.chatId,
+            messageThreadId: turn.messageThreadId,
+            html,
+            disableNotification: true,
+          });
+          turn.streamMessageId = sent?.message_id ?? null;
+        } else if (typeof tgClient.editMessageText === 'function') {
+          await tgClient.editMessageText({
+            chatId: turn.chatId,
+            messageId: turn.streamMessageId,
+            html,
+          });
+        }
+      } catch (err) {
+        const msg = String(err?.message ?? '');
+        const isRateLimit =
+          err?.statusCode === 429 ||
+          err?.errorCode === 429 ||
+          /429|Too Many Requests/i.test(msg);
+        if (isRateLimit) {
+          const retryAfterSec = Number(err?.retryAfter ?? err?.parameters?.retry_after ?? 3);
+          const backoffMs = Math.max(1000, (Number.isFinite(retryAfterSec) ? retryAfterSec : 3) * 1000);
+          turn.streamBackoffUntil = Date.now() + backoffMs;
+        }
+      } finally {
+        turn.sendingStream = false;
+        turn.streamInFlightPromise = null;
+        if (turn.streamDirty && !turn.finished && !turn.cancelled) {
+          turn.streamDirty = false;
+          flushStreamDraft(turn).catch(() => {});
+        }
+      }
+    })();
+
+    turn.streamInFlightPromise = op;
+    await op;
   }
 
   async function cleanupWorkingStatus(turn) {
@@ -2716,6 +2897,7 @@ export function createAcpTelegramController({
       const text = update.content?.text;
       if (typeof text === 'string' && text.length > 0) {
         turn.assistantChunks.push(text);
+        flushStreamDraft(turn).catch(() => {});
       }
       return;
     }
@@ -3030,6 +3212,14 @@ export function createAcpTelegramController({
       lastStatusEditAt: 0,
       lastStatusHtml: '',
       statusTimer: null,
+      streamMessageId: null,
+      sendingStream: false,
+      streamDirty: false,
+      lastStreamEditAt: 0,
+      lastStreamHtml: '',
+      streamTimer: null,
+      streamBackoffUntil: 0,
+      streamInFlightPromise: null,
       typingTimer: null,
       seenAskIds: new Set(),
       askedQuestionEntries: new Map(),
@@ -3066,6 +3256,13 @@ export function createAcpTelegramController({
           prompt: promptBlocks,
         });
         turn.finished = true;
+        if (turn.streamTimer) {
+          clearTimeout(turn.streamTimer);
+          turn.streamTimer = null;
+        }
+        if (turn.streamInFlightPromise) {
+          await turn.streamInFlightPromise.catch(() => {});
+        }
         await cleanupWorkingStatus(turn);
 
         const rawAssistantText = turn.assistantChunks.join('');
@@ -3086,7 +3283,15 @@ export function createAcpTelegramController({
             text: renderedText,
             binding: latestBinding,
             disableNotification: false,
+            streamMessageId: turn.streamMessageId,
           });
+          turn.streamMessageId = null;
+        } else if (turn.streamMessageId) {
+          const staleStreamId = turn.streamMessageId;
+          turn.streamMessageId = null;
+          if (typeof tgClient.deleteMessage === 'function') {
+            await tgClient.deleteMessage({ chatId: turn.chatId, messageId: staleStreamId }).catch(() => {});
+          }
         }
 
         if (outboundDirectives.length > 0 && !turn.cancelled) {
@@ -3143,10 +3348,22 @@ export function createAcpTelegramController({
         }
       } catch (err) {
         turn.finished = true;
+        if (turn.streamTimer) {
+          clearTimeout(turn.streamTimer);
+          turn.streamTimer = null;
+        }
+        if (turn.streamInFlightPromise) {
+          await turn.streamInFlightPromise.catch(() => {});
+        }
         await cleanupWorkingStatus(turn);
         activeTurns.delete(topicKey);
 
         if (turn.cancelled) {
+          if (turn.streamMessageId && typeof tgClient.deleteMessage === 'function') {
+            const staleStreamId = turn.streamMessageId;
+            turn.streamMessageId = null;
+            await tgClient.deleteMessage({ chatId: turn.chatId, messageId: staleStreamId }).catch(() => {});
+          }
           await tgClient.sendMessage({
             chatId: turn.chatId,
             messageThreadId: turn.messageThreadId,
@@ -5506,6 +5723,87 @@ export function createAcpTelegramController({
       if (resolved.mode === 'acp') {
         cleanupStreamedAudio();
         if (willUseAcpPreTranscribe) {
+          const hasActiveQuestion = topicActiveQuestion.has(topicKey);
+          const canParallelPreTranscribe =
+            voiceCfg.parallelPreTranscribe !== false &&
+            !matchingPerm &&
+            !hasActiveQuestion;
+
+          if (canParallelPreTranscribe) {
+            // REQ-ACP-027: Run Stage 1 fast STT echo and Stage 2 main native-audio turn in parallel (0ms delay)
+            const prepEntry = {
+              sessionId: '',
+              cancelled: false,
+              cancel: async () => {
+                prepEntry.cancelled = true;
+                if (prepEntry.sessionId) {
+                  const active = activeTranscribeSessions.get(prepEntry.sessionId);
+                  if (active) active.cancelled = true;
+                  await acpClient.cancel({ sessionId: prepEntry.sessionId }).catch(() => {});
+                }
+              },
+            };
+            activeVoicePrep.set(topicKey, prepEntry);
+
+            const prepPromise = (async () => {
+              try {
+                const acpSttResult = await transcribeWithAcp({
+                  audioBuffer,
+                  mimeType: audioMeta.mimeType,
+                  duration: audioMeta.duration,
+                  language: voiceCfg.language,
+                  voiceConfig: voiceCfg,
+                  topicKey,
+                  prepEntry,
+                });
+                if (acpSttResult?.cancelled || prepEntry.cancelled) {
+                  return { cancelled: true };
+                }
+                const preTranscript = String(acpSttResult?.text ?? '').trim();
+                if (preTranscript) {
+                  await tgClient.sendMessage({
+                    chatId,
+                    messageThreadId,
+                    html: formatVoiceTranscriptHtml({
+                      workspaceLabel,
+                      transcript: preTranscript,
+                      duration: audioMeta.duration,
+                      engine: acpSttResult?.engine || 'ACP Gemini',
+                    }),
+                    disableNotification: true,
+                  }).catch(() => {});
+                }
+                return { cancelled: false, transcript: preTranscript };
+              } catch (err) {
+                console.error(
+                  '[tgsync] Parallel Stage 1 ACP voice pre-transcription failed (non-fatal):',
+                  err?.message || err
+                );
+                return { cancelled: false, error: err?.message || String(err) };
+              } finally {
+                if (activeVoicePrep.get(topicKey) === prepEntry) {
+                  activeVoicePrep.delete(topicKey);
+                }
+              }
+            })();
+
+            const promptBlocks = buildAcpAudioPromptBlocks({
+              audioBuffer,
+              mimeType: audioMeta.mimeType,
+              caption: text,
+              duration: audioMeta.duration,
+              echoTranscript: false,
+              separateTranscriptSent: true,
+              language: voiceCfg.language,
+            });
+            const turnRes = await launchPromptTurn({ chatId, messageThreadId, promptBlocks });
+            if (!turnRes?.started) {
+              prepEntry.cancelled = true;
+              await prepEntry.cancel().catch(() => {});
+            }
+            return { ...turnRes, parallelPreTranscribe: true, prepPromise };
+          }
+
           await sendPrepStatus('🎙️ <b>Transcribing voice note…</b>');
           const prepEntry = {
             sessionId: '',
@@ -6089,6 +6387,10 @@ export function createAcpTelegramController({
     activeTranscribeSessions.clear();
     for (const turn of activeTurns.values()) {
       turn.cancelled = true;
+      if (turn.streamTimer) {
+        clearTimeout(turn.streamTimer);
+        turn.streamTimer = null;
+      }
       await cleanupWorkingStatus(turn).catch(() => {});
       await acpClient.cancel({ sessionId: turn.sessionId }).catch(() => {});
       if (typeof turn.cleanupStagedMedia === 'function') {
