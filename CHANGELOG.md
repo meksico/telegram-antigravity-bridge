@@ -5,6 +5,10 @@ All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are
 ## [2.21.0] — 2026-12-21
 
 ### Added
+- **Natural Voice Call Greeting & Body-Only Repeat (`REQ-CALL-002`, `tg-voice-caller` `0.4.2`):**
+  - Added optional `TG_CALLER_GREETING_UK`, `TG_CALLER_GREETING_RU`, `TG_CALLER_PREFIX_UK`, and `TG_CALLER_PREFIX_RU` overrides in `VoiceCallerConfig` (`config.py`) and `.env.example`, wired into `EdgeTtsAdapter` (`cli/main.py`).
+  - Added `build_call_pcm()` (`audio.py`) and `compose_spoken_parts()` (`adapters/edge_tts.py`) so the configured greeting plays **once** at call start (with a `0.5s` breath pause), followed by the reminder body repeated `2×` (`1.5s` pause), with automatic deduplication when the text already starts with the greeting or lead-in prefix.
+  - Updated `skills/voice-reminder/SKILL.md` for natural conversational meeting/event phrasing and added unit tests in `test_spike_voip_tts.py`, `test_adapters_and_scheduler.py`, and `test_cli.py`.
 - **Unified Systemd Stack Coupling (`Wants=`) & Automatic Telegram Service Failure Alerts (`#69`, `REQ-OPS-001`, `tg-voice-caller` `0.4.1`):**
   - Added soft `Wants=network-online.target tgsync-caller.service` and `OnFailure=tgsync-alert@%n.service` to `tgsync.service` (`src/service.mjs`) and `OnFailure=tgsync-alert@%n.service` to `tgsync-caller.service` (`services/voice-caller/src/tg_voice_caller/systemd.py` + template), preserving full process fault isolation while managing both services as a unified stack.
   - Added independent oneshot `tgsync-alert@.service` (managed automatically by `npm run install-service` / `uninstall-service`) and CLI `node bin/tgsync.mjs service-alert <unit> [--dry-run] [--force]` with secret-redacted `systemctl`/`journalctl` diagnostics and a persisted `.state/service_alerts.json` (`0o600`) cooldown.

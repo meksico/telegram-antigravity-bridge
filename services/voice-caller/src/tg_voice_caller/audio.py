@@ -101,6 +101,46 @@ def build_repeated_pcm(
     return PcmAudio(data=repeated, sample_rate=pcm.sample_rate, channels=pcm.channels)
 
 
+def build_call_pcm(
+    body_pcm: PcmAudio,
+    *,
+    greeting_pcm: PcmAudio | None = None,
+    repeat_count: int = 2,
+    greeting_pause_seconds: float = 0.5,
+    repeat_pause_seconds: float = 1.5,
+) -> PcmAudio:
+    """Assemble call PCM with an optional one-time greeting followed by repeated reminder body."""
+    if greeting_pause_seconds < 0:
+        raise ValueError("greeting_pause_seconds must be >= 0")
+
+    repeated_body = build_repeated_pcm(
+        body_pcm,
+        repeat_count=repeat_count,
+        pause_seconds=repeat_pause_seconds,
+    )
+    if greeting_pcm is None:
+        return repeated_body
+
+    if greeting_pcm.sample_rate != body_pcm.sample_rate:
+        raise ValueError(
+            f"Greeting sample_rate ({greeting_pcm.sample_rate}) must match "
+            f"body sample_rate ({body_pcm.sample_rate})"
+        )
+    if greeting_pcm.channels != body_pcm.channels:
+        raise ValueError(
+            f"Greeting channels ({greeting_pcm.channels}) must match "
+            f"body channels ({body_pcm.channels})"
+        )
+
+    greeting_pause_frames = int(round(body_pcm.sample_rate * greeting_pause_seconds))
+    greeting_silence = b"\x00" * (greeting_pause_frames * body_pcm.channels * SAMPLE_WIDTH_BYTES)
+    return PcmAudio(
+        data=greeting_pcm.data + greeting_silence + repeated_body.data,
+        sample_rate=body_pcm.sample_rate,
+        channels=body_pcm.channels,
+    )
+
+
 async def synthesize_edge_tts_mp3(
     text: str,
     *,

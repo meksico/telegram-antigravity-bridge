@@ -96,6 +96,10 @@ class VoiceCallerConfig:
     stale_firing_seconds: int = 300
     voice_uk: str | None = None
     voice_ru: str | None = None
+    greeting_uk: str | None = None
+    greeting_ru: str | None = None
+    body_prefix_uk: str | None = None
+    body_prefix_ru: str | None = None
 
     def voice_overrides(self) -> dict[str, str]:
         """Return configured Edge Neural voice overrides keyed by language tag."""
@@ -104,6 +108,24 @@ class VoiceCallerConfig:
             overrides[ReminderLang.UK.value] = self.voice_uk
         if self.voice_ru:
             overrides[ReminderLang.RU.value] = self.voice_ru
+        return overrides
+
+    def greeting_overrides(self) -> dict[str, str]:
+        """Return configured one-time call greetings keyed by language tag."""
+        overrides: dict[str, str] = {}
+        if self.greeting_uk:
+            overrides[ReminderLang.UK.value] = self.greeting_uk
+        if self.greeting_ru:
+            overrides[ReminderLang.RU.value] = self.greeting_ru
+        return overrides
+
+    def body_prefix_overrides(self) -> dict[str, str]:
+        """Return configured reminder lead-in prefixes keyed by language tag."""
+        overrides: dict[str, str] = {}
+        if self.body_prefix_uk:
+            overrides[ReminderLang.UK.value] = self.body_prefix_uk
+        if self.body_prefix_ru:
+            overrides[ReminderLang.RU.value] = self.body_prefix_ru
         return overrides
 
     def require_mtproto_credentials(self) -> tuple[int, str]:
@@ -210,6 +232,10 @@ class VoiceCallerConfig:
 
         voice_uk = _get_str(merged, ("TG_CALLER_VOICE_UK",)) or None
         voice_ru = _get_str(merged, ("TG_CALLER_VOICE_RU",)) or None
+        greeting_uk = _get_str(merged, ("TG_CALLER_GREETING_UK",)) or None
+        greeting_ru = _get_str(merged, ("TG_CALLER_GREETING_RU",)) or None
+        body_prefix_uk = _get_str(merged, ("TG_CALLER_PREFIX_UK",)) or None
+        body_prefix_ru = _get_str(merged, ("TG_CALLER_PREFIX_RU",)) or None
 
         return cls(
             db_path=db_path,
@@ -226,4 +252,8 @@ class VoiceCallerConfig:
             stale_firing_seconds=stale_firing_seconds,
             voice_uk=voice_uk,
             voice_ru=voice_ru,
+            greeting_uk=greeting_uk,
+            greeting_ru=greeting_ru,
+            body_prefix_uk=body_prefix_uk,
+            body_prefix_ru=body_prefix_ru,
         )

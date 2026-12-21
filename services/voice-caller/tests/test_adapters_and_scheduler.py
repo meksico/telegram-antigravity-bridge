@@ -113,6 +113,56 @@ async def test_edge_tts_adapter_pcm_wav_and_cleanup(tmp_path: Path) -> None:
     assert not audio_uk.path.exists()
 
 
+async def test_edge_tts_adapter_one_time_greeting_and_prefix_dedup(tmp_path: Path) -> None:
+    """Verify greeting speaks once, body repeats, and manual greeting/prefix do not duplicate."""
+    from tg_voice_caller.adapters.edge_tts import compose_spoken_parts
+
+    assert compose_spoken_parts(
+        "Перевірити воду",
+        greeting="Євген, бажаю міцного.",
+        body_prefix="Маю вам нагадати:",
+    ) == ("Євген, бажаю міцного.", "Маю вам нагадати: Перевірити воду")
+
+    assert compose_spoken_parts(
+        "Маю вам нагадати, що за 5 хвилин вас чекає зустріч.",
+        greeting="Євген, бажаю міцного.",
+        body_prefix="Маю вам нагадати:",
+    ) == ("Євген, бажаю міцного.", "Маю вам нагадати, що за 5 хвилин вас чекає зустріч.")
+
+    assert compose_spoken_parts(
+        "Євген, бажаю міцного! Маю вам нагадати, що зараз починається подія.",
+        greeting="Євген, бажаю міцного.",
+        body_prefix="Маю вам нагадати:",
+    ) == ("Євген, бажаю міцного.", "Маю вам нагадати, що зараз починається подія.")
+
+    synthesized_inputs: list[tuple[str, str, str | None]] = []
+
+    async def recording_synth(text: str, lang: str, voice: str | None) -> PcmAudio:
+        synthesized_inputs.append((text, lang, voice))
+        return await _fake_synth_fn(text, lang, voice)
+
+    adapter = EdgeTtsAdapter(
+        temp_dir=tmp_path / "tts-greet",
+        greetings={"uk": "Євген, бажаю міцного."},
+        body_prefixes={"uk": "Маю вам нагадати:"},
+        greeting_pause_seconds=0.5,
+        synth_fn=recording_synth,
+    )
+    audio = await adapter.synthesize_to_file(
+        "Перевірка календаря",
+        lang=ReminderLang.UK,
+        repeat_count=2,
+        pause_seconds=1.5,
+    )
+    assert synthesized_inputs == [
+        ("Євген, бажаю міцного.", "uk", "uk-UA-PolinaNeural"),
+        ("Маю вам нагадати: Перевірка календаря", "uk", "uk-UA-PolinaNeural"),
+    ]
+    # 0.25s greeting + 0.5s pause + 0.25s body + 1.5s pause + 0.25s body = 2.75s
+    assert 2.70 <= audio.duration_seconds <= 2.80
+    audio.cleanup()
+
+
 async def test_telegram_bot_fallback_adapter_payload_and_token_redaction() -> None:
     """Verify Bot API HTML fallback formatting, error handling, and token redaction (#56)."""
     captured: list[tuple[str, dict[str, Any], float]] = []
