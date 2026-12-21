@@ -4,6 +4,13 @@ All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are
 
 ## [Unreleased]
 
+### Added
+- **Voice Reminder Core, SQLite Scheduler, Anti-Spam Policy, EdgeTTS, Fallback & CLI (`#56`, `REQ-CALL-001`, `REQ-CALL-002`, `tg-voice-caller` `0.2.0`):**
+  - Implemented the Hexagonal Python 3.12 package under `services/voice-caller/src/tg_voice_caller/`: `domain/` (`Reminder`, `RateLimitPolicy`, `coalesce_reminder_texts`), `ports/` (`ReminderStore`, `TtsSynthesizer`, `CallTransport`, `FallbackNotifier`), `application/` (`ReminderScheduler`), `adapters/`, `config.py`, and `cli/`.
+  - Added `SqliteReminderStore` (WAL mode, `.state/reminders.db`, `0o600` file / `0o700` dir permissions) persisting all lifecycle states (`scheduled`, `firing`, `completed`, `retried`, `failed`, `cancelled`), call audit attempts, `FloodWait` pause windows, and stale `firing` recovery across restarts.
+  - Enforced fail-closed `RateLimitPolicy` invariants: hard single-target `TARGET_USER_ID` whitelist, `>= 120s` minimum cooldown with collision coalescing, configurable daily cap (default `30/day`), max `1` retry after `120s` on missed calls, and immediate `FloodWaitError` pause (`seconds + buffer`).
+  - Added `EdgeTtsAdapter` (`ru-RU-SvetlanaNeural` / `uk-UA-PolinaNeural` with ephemeral `0o600` PCM/WAV cleanup), `TelegramBotFallbackAdapter` (HTML Bot API alerts on call errors or `FloodWait` deferrals with token redaction), `DryRunCallTransport`, `services/voice-caller/.env.example`, and `tg-remind add|list|cancel|dry-run` CLI (`23/23` Python tests, `ruff`, AST type check, `128/128` Node.js tests).
+
 ### Verified / Scaffolded
 - **Voice Reminder Caller Compatibility Spike (`#55`, `REQ-CALL-001`, `REQ-CALL-003`):**
   - Verified isolated Python 3.12.3 (`aarch64`) sidecar stack (`py-tgcalls==3.0.1`, `ntgcalls==3.0.7`, `telethon==1.46.0`, `edge-tts==7.4.2`, `av==19.1.0`) under `services/voice-caller/` with zero extra OS packages (`ffmpeg`/`ffprobe` not required) and zero impact on `tgsync.service`.

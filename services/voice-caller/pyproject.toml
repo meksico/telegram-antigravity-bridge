@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tg-voice-caller"
-version = "0.1.0"
+version = "0.2.0"
 description = "Isolated Python 3.12 MTProto P2P VoIP voice reminder sidecar for telegram-antigravity-bridge"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -16,6 +16,9 @@ dependencies = [
     # PyAV bundles FFmpeg C libs as an aarch64/x86_64 wheel; removes OS ffmpeg/ffprobe dependency.
     "av==19.1.0",
 ]
+
+[project.scripts]
+tg-remind = "tg_voice_caller.cli.main:main"
 
 [project.optional-dependencies]
 dev = [
