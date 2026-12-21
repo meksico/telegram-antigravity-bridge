@@ -20,6 +20,11 @@ import {
   OUTBOUND_MAX_FILES_CEILING,
 } from './outbound.mjs';
 import {
+  DEFAULT_REMIND_TIMEOUT_MS,
+  DEFAULT_REMIND_TIMEZONE,
+  VALID_REMIND_LANGS,
+} from './remind.mjs';
+import {
   DEFAULT_MACHINE_LOCAL_FILE,
   DEFAULT_REGISTRY_DIR,
   VALID_REGISTRY_SYNC_MODES,
@@ -41,7 +46,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.19.0';
+export const APP_VERSION = '2.20.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -827,6 +832,35 @@ export function loadConfig(overrides = {}) {
     ? Math.min(500, parsedFilesMaxState)
     : 100;
 
+  // Voice Reminder Caller (/remind) configuration (v2.20.0, REQ-CALL-004)
+  const remind = {
+    ...(defaultCfg.remind ?? {}),
+    ...(localCfg.remind ?? {}),
+    ...(overrides.remind ?? {}),
+  };
+  const envRemindEnabled = getEnv('TGSYNC_REMIND_ENABLED').trim().toLowerCase();
+  if (envRemindEnabled === 'false' || envRemindEnabled === '0') remind.enabled = false;
+  else if (envRemindEnabled === 'true' || envRemindEnabled === '1') remind.enabled = true;
+  else remind.enabled = remind.enabled !== false;
+
+  remind.bin = String(getEnv('TGSYNC_REMIND_BIN') || remind.bin || '').trim();
+  remind.envFile = String(getEnv('TGSYNC_REMIND_ENV_FILE') || remind.envFile || '').trim();
+  remind.dbPath = String(getEnv('TGSYNC_REMIND_DB_PATH') || remind.dbPath || '').trim();
+  const rawRemindLang = String(
+    getEnv('TGSYNC_REMIND_DEFAULT_LANG') || remind.defaultLang || ''
+  ).trim().toLowerCase();
+  remind.defaultLang = VALID_REMIND_LANGS.has(rawRemindLang) ? rawRemindLang : '';
+  remind.timezone = String(
+    getEnv('TGSYNC_REMIND_TIMEZONE') || remind.timezone || DEFAULT_REMIND_TIMEZONE
+  ).trim() || DEFAULT_REMIND_TIMEZONE;
+  const parsedRemindTimeout = Number.parseInt(
+    getEnv('TGSYNC_REMIND_TIMEOUT_MS') || String(remind.timeoutMs ?? DEFAULT_REMIND_TIMEOUT_MS),
+    10
+  );
+  remind.timeoutMs = Number.isInteger(parsedRemindTimeout) && parsedRemindTimeout >= 2000
+    ? Math.min(60_000, parsedRemindTimeout)
+    : DEFAULT_REMIND_TIMEOUT_MS;
+
   return {
     version: APP_VERSION,
     rootDir: overrides.rootDir ?? ROOT_DIR,
@@ -844,6 +878,7 @@ export function loadConfig(overrides = {}) {
     document,
     outbound,
     files,
+    remind,
     daemon,
     routing,
     registry,

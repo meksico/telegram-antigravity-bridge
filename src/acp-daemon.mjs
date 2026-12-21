@@ -131,6 +131,20 @@ import {
   extractOutboundDirectives,
 } from './outbound.mjs';
 import {
+  buildRemindCreatedKeyboard,
+  buildRemindListKeyboard,
+  buildRemindPostCancelKeyboard,
+  createRemindClient,
+  formatRemindCancelledHtml,
+  formatRemindConfigSummary,
+  formatRemindCreatedHtml,
+  formatRemindHelpHtml,
+  formatRemindListHtml,
+  formatRemindStatusHtml,
+  isValidReminderId,
+  parseRemindCommandArgs,
+} from './remind.mjs';
+import {
   buildVideoPromptBlocks,
   extractTelegramVideo,
   isStagedMediaReadPermission,
@@ -162,6 +176,7 @@ const BOT_COMMANDS = [
   { command: 'limits', description: 'Show live Antigravity model quotas & reset timers' },
   { command: 'project', description: 'Switch project workspace directory' },
   { command: 'files', description: 'Browse, download, upload & copy VPS file paths (zero LLM)' },
+  { command: 'remind', description: 'Schedule, list & cancel Telegram voice call reminders (zero LLM)' },
   { command: 'role', description: 'Switch active role & isolated MCP profile' },
   { command: 'sessions', description: 'List & resume recent Antigravity sessions' },
   { command: 'new', description: 'Start a fresh session in the current workspace' },
@@ -346,6 +361,7 @@ export function createAcpTelegramController({
   tgClient,
   acpClient,
   limitsProvider = null,
+  remindClient = null,
   transcribeVoice = transcribeWithLocalStt,
   detectWhisperBinary = detectLocalWhisperBinary,
   sharedSkillsDir = DEFAULT_SHARED_SKILLS_DIR,
@@ -358,6 +374,7 @@ export function createAcpTelegramController({
       agyBin: config.acp?.agyBin || 'agy',
       cwd: config.acp?.defaultWorkspace || config.rootDir || process.cwd(),
     });
+  const remind = remindClient ?? createRemindClient({ config });
 
   // Runtime maps
   const liveSessions = new Set(); // sessionIds currently loaded in live acpClient
@@ -3277,6 +3294,7 @@ export function createAcpTelegramController({
           '• /limits — live Gemini &amp; Claude/GPT quotas &amp; reset timers (zero tokens)',
           '• /project [name|path] — list or switch workspace directory',
           '• /files [subpath] — browse, download, upload &amp; copy VPS file paths (zero LLM)',
+          '• /remind [5m|18:30 &lt;text&gt;|list|cancel|status] — voice call reminders (zero LLM)',
           '• /role [role_id] — view or switch active role &amp; isolated MCP profile',
           '• /sessions — list &amp; resume recent Antigravity sessions',
           '• /new — start a fresh session in the current workspace',
@@ -3413,6 +3431,7 @@ export function createAcpTelegramController({
           `<b>Docs:</b> <code>${escapeHtml(docSummary)}</code> · <b>Outbound:</b> <code>${escapeHtml(outboundSummary)}</code>`,
           `<b>MD Replies (/md):</b> <code>${escapeHtml(mdFileSummary)}</code>`,
           `<b>Files (/files):</b> <code>${escapeHtml(formatFilesStatusSummary())}</code>`,
+          `<b>Reminders (/remind):</b> <code>${escapeHtml(formatRemindConfigSummary(config.remind ?? {}, config.rootDir))}</code>`,
           `<b>Context:</b> <code>${escapeHtml(usageStr)}</code>`,
           `<b>Quotas:</b> <code>${escapeHtml(quotaSummary)}</code>`,
         ];
@@ -3432,6 +3451,164 @@ export function createAcpTelegramController({
           messageThreadId,
           rawArg: cmd.args,
         });
+      }
+
+      case 'remind': {
+        if (config.remind?.enabled === false) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '⚠️ <b>Voice reminders are disabled</b> (<code>TGSYNC_REMIND_ENABLED=false</code>).',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'remind', reason: 'disabled' };
+        }
+
+        const parsed = parseRemindCommandArgs(cmd.args, {
+          defaultLang: config.remind?.defaultLang || '',
+        });
+        const tz = config.remind?.timezone || remind.defaultTimezone || 'Europe/Kyiv';
+
+        if (parsed.action === 'help') {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: formatRemindHelpHtml(),
+            replyMarkup: buildRemindPostCancelKeyboard(),
+            disableNotification: true,
+          });
+          return { handled: true, command: 'remind', subaction: 'help' };
+        }
+
+        if (parsed.action === 'error') {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `⚠️ ${parsed.message}`,
+            disableNotification: true,
+          });
+          return { handled: true, command: 'remind', subaction: 'error' };
+        }
+
+        if (parsed.action === 'status') {
+          const [serviceStatus, authStatus] = await Promise.all([
+            remind.serviceStatus(),
+            remind.authStatus(),
+          ]);
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: formatRemindStatusHtml({
+              serviceStatus,
+              authStatus,
+              binPath: remind.binPath || 'tg-remind',
+              timezone: tz,
+            }),
+            replyMarkup: buildRemindPostCancelKeyboard(),
+            disableNotification: true,
+          });
+          return { handled: true, command: 'remind', subaction: 'status', serviceStatus };
+        }
+
+        if (parsed.action === 'list') {
+          try {
+            const [reminders, serviceStatus] = await Promise.all([
+              remind.list({ includeAll: parsed.includeAll }),
+              remind.serviceStatus(),
+            ]);
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: formatRemindListHtml({
+                reminders,
+                includeAll: parsed.includeAll,
+                serviceStatus,
+                timezone: tz,
+              }),
+              replyMarkup: buildRemindListKeyboard(reminders),
+              disableNotification: true,
+            });
+            return { handled: true, command: 'remind', subaction: 'list', count: reminders.length };
+          } catch (err) {
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `❌ <b>Failed to list voice reminders:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+              disableNotification: true,
+            });
+            return { handled: true, command: 'remind', subaction: 'list', error: true };
+          }
+        }
+
+        if (parsed.action === 'cancel') {
+          try {
+            const res = await remind.cancel(parsed.reminderId);
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: formatRemindCancelledHtml({
+                reminderId: res.id,
+                cancelled: res.cancelled,
+              }),
+              replyMarkup: buildRemindPostCancelKeyboard(),
+              disableNotification: true,
+            });
+            return {
+              handled: true,
+              command: 'remind',
+              subaction: 'cancel',
+              cancelled: res.cancelled,
+            };
+          } catch (err) {
+            await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `❌ <b>Failed to cancel reminder:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+              disableNotification: true,
+            });
+            return { handled: true, command: 'remind', subaction: 'cancel', error: true };
+          }
+        }
+
+        // Schedule new voice reminder (add)
+        try {
+          const [created, serviceStatus] = await Promise.all([
+            remind.add({
+              mode: parsed.mode,
+              timingSpec: parsed.timingSpec,
+              text: parsed.text,
+              lang: parsed.lang,
+              tz,
+            }),
+            remind.serviceStatus(),
+          ]);
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: formatRemindCreatedHtml({
+              reminder: created,
+              serviceStatus,
+              timezone: tz,
+            }),
+            replyMarkup: buildRemindCreatedKeyboard(created.id),
+            disableNotification: false,
+          });
+          return {
+            handled: true,
+            command: 'remind',
+            subaction: 'add',
+            reminderId: created.id,
+            serviceActive: Boolean(serviceStatus?.active),
+          };
+        } catch (err) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `❌ <b>Failed to schedule voice reminder:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+            disableNotification: true,
+          });
+          return { handled: true, command: 'remind', subaction: 'add', error: true };
+        }
       }
 
       case 'limits': {
@@ -4599,6 +4776,116 @@ export function createAcpTelegramController({
 
       if (subkind === 'fs') {
         return handleFilesCallback({ cq, parts, chatId, messageThreadId, messageId });
+      }
+
+      if (subkind === 'rem') {
+        if (config.remind?.enabled === false) {
+          await tgClient.answerCallbackQuery({
+            callbackQueryId: cq.id,
+            text: '⚠️ Voice reminders are disabled',
+            showAlert: true,
+          }).catch(() => {});
+          return { handled: true, kind: 'remind', reason: 'disabled' };
+        }
+        const remAction = parts[2] || '';
+        const tz = config.remind?.timezone || remind.defaultTimezone || 'Europe/Kyiv';
+
+        if (remAction === 'cancel') {
+          const reminderId = parts[3] || '';
+          if (!isValidReminderId(reminderId)) {
+            await tgClient.answerCallbackQuery({
+              callbackQueryId: cq.id,
+              text: '⚠️ Invalid reminder ID',
+              showAlert: true,
+            }).catch(() => {});
+            return { handled: true, kind: 'remind_cancel', reason: 'invalid_id' };
+          }
+          try {
+            const res = await remind.cancel(reminderId);
+            await tgClient.answerCallbackQuery({
+              callbackQueryId: cq.id,
+              text: res.cancelled ? '🗑 Reminder cancelled' : '⚠️ Already inactive',
+            }).catch(() => {});
+            const html = formatRemindCancelledHtml({
+              reminderId: res.id,
+              cancelled: res.cancelled,
+            });
+            if (messageId) {
+              await tgClient.editMessageText({
+                chatId,
+                messageId,
+                html,
+                replyMarkup: buildRemindPostCancelKeyboard(),
+              }).catch(() => {});
+            } else {
+              await tgClient.sendMessage({
+                chatId,
+                messageThreadId,
+                html,
+                replyMarkup: buildRemindPostCancelKeyboard(),
+                disableNotification: true,
+              }).catch(() => {});
+            }
+            return { handled: true, kind: 'remind_cancel', cancelled: res.cancelled, reminderId: res.id };
+          } catch (err) {
+            await tgClient.answerCallbackQuery({
+              callbackQueryId: cq.id,
+              text: `❌ ${String(err?.message || err).slice(0, 140)}`,
+              showAlert: true,
+            }).catch(() => {});
+            return { handled: true, kind: 'remind_cancel', error: true };
+          }
+        }
+
+        if (remAction === 'list') {
+          try {
+            const [reminders, serviceStatus] = await Promise.all([
+              remind.list({ includeAll: false }),
+              remind.serviceStatus(),
+            ]);
+            await tgClient.answerCallbackQuery({
+              callbackQueryId: cq.id,
+              text: `📋 ${reminders.length} active reminder(s)`,
+            }).catch(() => {});
+            const html = formatRemindListHtml({
+              reminders,
+              includeAll: false,
+              serviceStatus,
+              timezone: tz,
+            });
+            const replyMarkup = buildRemindListKeyboard(reminders);
+            if (messageId) {
+              await tgClient.editMessageText({
+                chatId,
+                messageId,
+                html,
+                replyMarkup,
+              }).catch(() => {});
+            } else {
+              await tgClient.sendMessage({
+                chatId,
+                messageThreadId,
+                html,
+                replyMarkup,
+                disableNotification: true,
+              }).catch(() => {});
+            }
+            return { handled: true, kind: 'remind_list', count: reminders.length };
+          } catch (err) {
+            await tgClient.answerCallbackQuery({
+              callbackQueryId: cq.id,
+              text: `❌ ${String(err?.message || err).slice(0, 140)}`,
+              showAlert: true,
+            }).catch(() => {});
+            return { handled: true, kind: 'remind_list', error: true };
+          }
+        }
+
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '⚠️ Unknown reminder action',
+        }).catch(() => {});
+        return { handled: true, kind: 'remind', reason: 'unknown' };
       }
 
       if (subkind === 'limits') {
