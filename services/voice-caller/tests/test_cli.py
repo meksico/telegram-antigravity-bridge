@@ -157,3 +157,40 @@ def test_cli_respects_custom_voice_env_overrides(tmp_path: Path) -> None:
     adapter = EdgeTtsAdapter(voices=cfg.voice_overrides())
     assert adapter.resolve_voice(ReminderLang.UK) == "uk-UA-OstapNeural"
     assert adapter.resolve_voice(ReminderLang.RU) == "ru-RU-DmitryNeural"
+
+
+def test_cli_respects_greeting_and_prefix_env_overrides(tmp_path: Path) -> None:
+    """Verify `TG_CALLER_GREETING_*` and `TG_CALLER_PREFIX_*` load into EdgeTtsAdapter."""
+    from tg_voice_caller.adapters import EdgeTtsAdapter
+    from tg_voice_caller.config import VoiceCallerConfig
+    from tg_voice_caller.domain import ReminderLang
+
+    env_file = tmp_path / "caller.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "TARGET_USER_ID=555",
+                'TG_CALLER_GREETING_UK="Євген, бажаю міцного."',
+                'TG_CALLER_PREFIX_UK="Маю вам нагадати:"',
+                'TG_CALLER_GREETING_RU="Евгений, добрый день."',
+                'TG_CALLER_PREFIX_RU="Напоминаю:"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cfg = VoiceCallerConfig.from_env(env_file=env_file, environ={})
+    assert cfg.greeting_uk == "Євген, бажаю міцного."
+    assert cfg.body_prefix_uk == "Маю вам нагадати:"
+    assert cfg.greeting_ru == "Евгений, добрый день."
+    assert cfg.body_prefix_ru == "Напоминаю:"
+
+    adapter = EdgeTtsAdapter(
+        greetings=cfg.greeting_overrides(),
+        body_prefixes=cfg.body_prefix_overrides(),
+    )
+    assert adapter.resolve_greeting(ReminderLang.UK) == "Євген, бажаю міцного."
+    assert adapter.resolve_body_prefix(ReminderLang.UK) == "Маю вам нагадати:"
+    assert adapter.resolve_greeting(ReminderLang.RU) == "Евгений, добрый день."
+    assert adapter.resolve_body_prefix(ReminderLang.RU) == "Напоминаю:"

@@ -54,7 +54,7 @@ Extract:
 - **Timing (for `add`):**
   - Relative delay -> `--in=<spec>` (e.g., `5m`, `30s`, `1h30m`, `2d`).
   - Wall-clock or ISO time -> `--at=<spec>` (e.g., `18:30`, `09:00`, `2026-12-22T09:00`).
-- **Spoken text:** Clean, concise phrase spoken aloud when the user picks up (<= 500 chars). Strip filler like *"Позвони мне через 5 минут и скажи..."* so the voice says *"Перевір воду"* / *"Проверь воду"*.
+- **Spoken text:** Natural, conversational phrase spoken aloud when the user picks up (<= 500 chars). Strip command filler (*"Подзвони через 5 хвилин і скажи..."*). For meetings/events, phrase naturally (e.g., *"Маю вам нагадати, що за 5 хвилин вас чекає зустріч «...»"* or *"Маю вам нагадати, що зараз починається подія «...»"*). If `TG_CALLER_GREETING_<LANG>` / `TG_CALLER_PREFIX_<LANG>` are configured in `services/voice-caller/.env`, the sidecar automatically speaks the greeting once at call start and deduplicates matching prefixes while repeating only the reminder body.
 - **Language (`--lang`):** Match the user's message language (`uk` for Ukrainian, `ru` for Russian).
 
 ### 2. Execute Local CLI (`--json`)

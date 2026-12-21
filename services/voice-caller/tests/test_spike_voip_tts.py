@@ -28,6 +28,7 @@ from tg_voice_caller.audio import (
     DEFAULT_SAMPLE_RATE,
     SAMPLE_WIDTH_BYTES,
     PcmAudio,
+    build_call_pcm,
     build_repeated_pcm,
     decode_audio_to_pcm_48k,
     synthesize_edge_tts_to_pcm,
@@ -65,7 +66,7 @@ def _encode_synthetic_mp3(duration_seconds: float = 0.5, freq_hz: float = 440.0)
 
 def test_voip_and_tts_stack_imports_and_protocol() -> None:
     """Verify pinned wheels load cleanly on Python 3.12 and NTgCalls initializes (#55)."""
-    assert __version__ == "0.4.1"
+    assert __version__ == "0.4.2"
     assert ntgcalls.__version__ == "3.0.7"
     assert pytgcalls.__version__ == "3.0.1"
     assert telethon.__version__ == "1.46.0"
@@ -119,6 +120,23 @@ def test_offline_mp3_to_pcm_48k_and_repetition() -> None:
     repeated = build_repeated_pcm(pcm, repeat_count=2, pause_seconds=1.5)
     expected_pause_bytes = int(round(DEFAULT_SAMPLE_RATE * 1.5)) * SAMPLE_WIDTH_BYTES
     assert len(repeated.data) == len(pcm.data) * 2 + expected_pause_bytes
+
+    greeting_pcm = PcmAudio(
+        data=b"\x02\x00" * (DEFAULT_SAMPLE_RATE // 4),
+        sample_rate=DEFAULT_SAMPLE_RATE,
+        channels=DEFAULT_CHANNELS,
+    )
+    call_pcm = build_call_pcm(
+        pcm,
+        greeting_pcm=greeting_pcm,
+        repeat_count=2,
+        greeting_pause_seconds=0.5,
+        repeat_pause_seconds=1.5,
+    )
+    expected_greeting_pause = int(round(DEFAULT_SAMPLE_RATE * 0.5)) * SAMPLE_WIDTH_BYTES
+    assert len(call_pcm.data) == (
+        len(greeting_pcm.data) + expected_greeting_pause + len(repeated.data)
+    )
 
 
 def test_decode_rejects_empty_input() -> None:
