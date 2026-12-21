@@ -3305,3 +3305,135 @@ test('REQ-ACP-029: native sendMessageDraft streams smoothly with same draftId an
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test('REQ-ACP-030: 1-slot warm STT pool reuses pre-warmed clean session immediately, replenishes in background & closes on shutdown', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-warmstt-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-ws-warmstt-'));
+  try {
+    const tg = createMockTgClient();
+    tg.getFile = async ({ fileId }) => ({ file_path: `voice/${fileId}.ogg` });
+    tg.downloadFileBuffer = async () => Buffer.from('fake-ogg-bytes');
+
+    const acp = createMockAcpClient();
+    acp.agentCapabilities = { promptCapabilities: { image: true, audio: true } };
+    const closedSessions = [];
+    acp.closeSession = async ({ sessionId }) => {
+      closedSessions.push(sessionId);
+    };
+
+    const flashOpts = [
+      {
+        id: 'model',
+        name: 'Model',
+        currentValue: 'gemini-neon-high',
+        options: [
+          { value: 'gemini-neon-high', name: 'Gemini Neon (High)' },
+          { value: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        currentValue: 'high',
+        options: [
+          { value: 'high', name: 'High' },
+          { value: 'low', name: 'Low' },
+        ],
+      },
+    ];
+
+    let seq = 0;
+    const voiceSttCwd = path.join(tmpState, 'voice-stt-cwd');
+    acp.newSession = async (params) => {
+      acp.calls.newSession.push(params);
+      return { sessionId: `warm-${++seq}`, configOptions: structuredClone(flashOpts) };
+    };
+    acp.prompt = async (params) => {
+      acp.calls.prompt.push(params);
+      if (Array.isArray(params.prompt) && /Output ONLY the plain transcript text/.test(params.prompt[1]?.text || '')) {
+        acp.emit('session_update', {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Тест теплого пулу' } },
+        });
+      }
+      return { stopReason: 'end_turn' };
+    };
+
+    const config = {
+      version: '2.25.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '999',
+      allowedUserIds: ['999'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        verbosity: 'quiet',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+        streamEnabled: false,
+      },
+      voice: {
+        enabled: true,
+        provider: 'auto',
+        echoTranscript: true,
+        acpPreTranscribe: true,
+        parallelPreTranscribe: true,
+        warmSttPool: true,
+        transcribeModel: '',
+        transcribeTimeoutSeconds: 30,
+        language: 'uk',
+        maxBytes: 20 * 1024 * 1024,
+        maxDurationSeconds: 600,
+        sttCommand: '',
+      },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+      detectWhisperBinary: () => '',
+    });
+
+    // 1. Pre-warm 1 clean STT session ahead of time
+    const slot1 = await ctrl.prewarmTranscribeSession();
+    assert.ok(slot1?.sessionId);
+    assert.equal(slot1.engine, 'Gemini 2.5 Flash Lite');
+    assert.equal(acp.calls.newSession.length, 1);
+    assert.equal(acp.calls.newSession[0].cwd, voiceSttCwd);
+    assert.deepEqual(acp.calls.newSession[0].mcpServers, []);
+
+    // Calling prewarmTranscribeSession again is a no-op while slot1 is fresh
+    const slot1Again = await ctrl.prewarmTranscribeSession();
+    assert.equal(slot1Again.sessionId, slot1.sessionId);
+    assert.equal(acp.calls.newSession.length, 1);
+
+    // 2. Voice message consumes slot1 directly for Stage 1, closes it, and replenishes a fresh slot in background
+    const res = await ctrl.handleMessage({
+      from: { id: 999 },
+      chat: { id: 999, type: 'private' },
+      voice: { file_id: 'v-warm-1', mime_type: 'audio/ogg; codecs=opus', duration: 4, file_size: 4000 },
+    });
+    await Promise.all([res.prepPromise, res.turnPromise]);
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.ok(
+      acp.calls.prompt.some((p) => p.sessionId === slot1.sessionId),
+      'Stage 1 must reuse pre-warmed slot1 immediately'
+    );
+    assert.ok(closedSessions.includes(slot1.sessionId), 'Consumed warm slot must be closed (zero context leakage)');
+
+    // A fresh replenished slot must now be warm and closed cleanly on shutdown()
+    const sttSessions = acp.calls.newSession.filter((c) => c.cwd === voiceSttCwd);
+    assert.equal(sttSessions.length, 2, 'Exactly 1 fresh warm STT slot replenished in background');
+
+    await ctrl.shutdown();
+    assert.equal(closedSessions.length, 2, 'shutdown() must close the idle replenished warm STT slot cleanly');
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
