@@ -46,7 +46,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.20.0';
+export const APP_VERSION = '2.21.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -861,6 +861,37 @@ export function loadConfig(overrides = {}) {
     ? Math.min(60_000, parsedRemindTimeout)
     : DEFAULT_REMIND_TIMEOUT_MS;
 
+  // Unified Systemd Stack Watchdog & Failure Alerts (v2.21.0, REQ-OPS-001)
+  const serviceWatchdog = {
+    ...(defaultCfg.serviceWatchdog ?? {}),
+    ...(localCfg.serviceWatchdog ?? {}),
+    ...(overrides.serviceWatchdog ?? {}),
+  };
+  const envWatchdogEnabled = getEnv('TGSYNC_WATCHDOG_ENABLED').trim().toLowerCase();
+  if (envWatchdogEnabled === 'false' || envWatchdogEnabled === '0') {
+    serviceWatchdog.enabled = false;
+  } else if (envWatchdogEnabled === 'true' || envWatchdogEnabled === '1') {
+    serviceWatchdog.enabled = true;
+  } else {
+    serviceWatchdog.enabled = serviceWatchdog.enabled !== false;
+  }
+  const parsedWatchdogInterval = Number.parseInt(
+    getEnv('TGSYNC_WATCHDOG_INTERVAL_MS') || String(serviceWatchdog.intervalMs ?? 60_000),
+    10
+  );
+  serviceWatchdog.intervalMs =
+    Number.isInteger(parsedWatchdogInterval) && parsedWatchdogInterval >= 10_000
+      ? Math.min(3_600_000, parsedWatchdogInterval)
+      : 60_000;
+  const parsedAlertCooldown = Number.parseInt(
+    getEnv('TGSYNC_ALERT_COOLDOWN_SECONDS') || String(serviceWatchdog.alertCooldownSeconds ?? 300),
+    10
+  );
+  serviceWatchdog.alertCooldownSeconds =
+    Number.isInteger(parsedAlertCooldown) && parsedAlertCooldown >= 30
+      ? Math.min(86_400, parsedAlertCooldown)
+      : 300;
+
   return {
     version: APP_VERSION,
     rootDir: overrides.rootDir ?? ROOT_DIR,
@@ -879,6 +910,7 @@ export function loadConfig(overrides = {}) {
     outbound,
     files,
     remind,
+    serviceWatchdog,
     daemon,
     routing,
     registry,

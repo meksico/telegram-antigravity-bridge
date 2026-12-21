@@ -2,9 +2,14 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.21.0] — 2026-12-21
 
 ### Added
+- **Unified Systemd Stack Coupling (`Wants=`) & Automatic Telegram Service Failure Alerts (`#69`, `REQ-OPS-001`, `tg-voice-caller` `0.4.1`):**
+  - Added soft `Wants=network-online.target tgsync-caller.service` and `OnFailure=tgsync-alert@%n.service` to `tgsync.service` (`src/service.mjs`) and `OnFailure=tgsync-alert@%n.service` to `tgsync-caller.service` (`services/voice-caller/src/tg_voice_caller/systemd.py` + template), preserving full process fault isolation while managing both services as a unified stack.
+  - Added independent oneshot `tgsync-alert@.service` (managed automatically by `npm run install-service` / `uninstall-service`) and CLI `node bin/tgsync.mjs service-alert <unit> [--dry-run] [--force]` with secret-redacted `systemctl`/`journalctl` diagnostics and a persisted `.state/service_alerts.json` (`0o600`) cooldown.
+  - Added runtime `createServiceWatchdog` (`serviceWatchdog` config + `TGSYNC_WATCHDOG_*` / `TGSYNC_ALERT_COOLDOWN_SECONDS` overrides) inside `src/acp-daemon.mjs` alerting once on `tgsync-caller.service` drop and once on recovery, and surfaced live `Caller Service` health in Telegram `/status` and CLI `npm run status`.
+  - Verified with `138/138` Node.js tests and `41/41` Python tests.
 - **Configurable EdgeTTS Voice Overrides (`REQ-CALL-002`, `tg-voice-caller` `0.4.0`):** Added optional `TG_CALLER_VOICE_UK` and `TG_CALLER_VOICE_RU` environment overrides in `VoiceCallerConfig` (`services/voice-caller/src/tg_voice_caller/config.py`), wired into `EdgeTtsAdapter` in `cli/main.py` and documented in `services/voice-caller/.env.example`, with unit test coverage in `tests/test_cli.py`.
 
 ## [2.20.0] — 2026-12-21

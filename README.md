@@ -1,4 +1,4 @@
-# telegram-antigravity-bridge (`v2.20.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
+# telegram-antigravity-bridge (`v2.21.0`) — Telegram-Only Workspace for Google Antigravity (`agy`)
 
 > **Docs & Delivery:** [SRS.md](SRS.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [WBS.md](WBS.md) · [CHANGELOG.md](CHANGELOG.md) · [GitHub Project Board](https://github.com/users/meksico/projects/8)  
 > **Naming Note:** Formerly known as **TgSync**. Runtime identifiers (`bin/tgsync.mjs`, `tgsync.service`, `TGSYNC_*` env vars, `[tgsync:send-file ...]`, and `/tmp/tgsync-media-*`) keep the `tgsync` prefix for backward compatibility.

@@ -145,6 +145,10 @@ import {
   parseRemindCommandArgs,
 } from './remind.mjs';
 import {
+  createServiceWatchdog,
+  inspectCallerSystemdService,
+} from './service.mjs';
+import {
   buildVideoPromptBlocks,
   extractTelegramVideo,
   isStagedMediaReadPermission,
@@ -362,6 +366,7 @@ export function createAcpTelegramController({
   acpClient,
   limitsProvider = null,
   remindClient = null,
+  inspectCallerService = inspectCallerSystemdService,
   transcribeVoice = transcribeWithLocalStt,
   detectWhisperBinary = detectLocalWhisperBinary,
   sharedSkillsDir = DEFAULT_SHARED_SKILLS_DIR,
@@ -3405,6 +3410,17 @@ export function createAcpTelegramController({
         const roleSummaryLine = statusRole.roleId
           ? `<code>${escapeHtml(statusRole.roleId)}</code> (<code>${escapeHtml(statusRole.source)}</code> · <code>${statusMcpServers.length} MCP</code>)`
           : '<code>none</code>';
+        let callerSvcSummary = 'not installed';
+        try {
+          const callerSvc = inspectCallerService();
+          if (callerSvc?.active) {
+            callerSvcSummary = '✅ active';
+          } else if (callerSvc?.installed) {
+            callerSvcSummary = `⚠️ ${callerSvc.state || 'inactive'}`;
+          }
+        } catch {
+          callerSvcSummary = 'unavailable';
+        }
         const lines = [
           `📊 <b>TgSync Status</b> <code>v${escapeHtml(APP_VERSION)}</code>`,
           '',
@@ -3431,7 +3447,7 @@ export function createAcpTelegramController({
           `<b>Docs:</b> <code>${escapeHtml(docSummary)}</code> · <b>Outbound:</b> <code>${escapeHtml(outboundSummary)}</code>`,
           `<b>MD Replies (/md):</b> <code>${escapeHtml(mdFileSummary)}</code>`,
           `<b>Files (/files):</b> <code>${escapeHtml(formatFilesStatusSummary())}</code>`,
-          `<b>Reminders (/remind):</b> <code>${escapeHtml(formatRemindConfigSummary(config.remind ?? {}, config.rootDir))}</code>`,
+          `<b>Reminders (/remind):</b> <code>${escapeHtml(formatRemindConfigSummary(config.remind ?? {}, config.rootDir))}</code> · <b>Caller Service:</b> <code>${escapeHtml(callerSvcSummary)}</code>`,
           `<b>Context:</b> <code>${escapeHtml(usageStr)}</code>`,
           `<b>Quotas:</b> <code>${escapeHtml(quotaSummary)}</code>`,
         ];
@@ -6220,6 +6236,16 @@ export async function runAcpDaemon(
     console.error('[tgsync] Could not register Telegram bot commands:', err?.message || err);
   });
 
+  // Lightweight runtime watchdog for tgsync-caller.service state transitions (REQ-OPS-001)
+  let serviceWatchdog = null;
+  if (config.serviceWatchdog?.enabled !== false && process.platform === 'linux') {
+    serviceWatchdog = createServiceWatchdog({
+      config,
+      tgClient,
+    });
+    serviceWatchdog.start();
+  }
+
   let stopping = Boolean(signal?.aborted);
   const onStop = () => {
     stopping = true;
@@ -6297,6 +6323,7 @@ export async function runAcpDaemon(
     }
   } finally {
     if (cachePruneTimer) clearInterval(cachePruneTimer);
+    if (serviceWatchdog) serviceWatchdog.stop();
     process.removeListener('SIGINT', onStop);
     process.removeListener('SIGTERM', onStop);
     if (signal) signal.removeEventListener('abort', onStop);

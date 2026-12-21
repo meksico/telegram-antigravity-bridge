@@ -250,6 +250,7 @@ def test_systemd_unit_generation_install_inspect_and_uninstall(tmp_path: Path) -
     assert f"WorkingDirectory={service_root.resolve()}" in unit
     assert f"ExecStart={exec_path.resolve()} --env-file" in unit
     assert " daemon" in unit
+    assert "OnFailure=tgsync-alert@%n.service" in unit
     assert "tgsync.service" not in unit
 
     recorded_cmds: list[list[str]] = []
