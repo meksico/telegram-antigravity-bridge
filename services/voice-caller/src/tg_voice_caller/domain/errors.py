@@ -23,6 +23,14 @@ class CallTransportError(VoiceCallerError):
     """Raised when placing or streaming an outbound voice call fails."""
 
 
+class PrivacyRestrictedError(CallTransportError):
+    """Raised when Telegram rejects a P2P call due to `USER_PRIVACY_RESTRICTED` (`#58`)."""
+
+
+class SessionAuthError(CallTransportError):
+    """Raised when MTProto API credentials or persisted `.session` auth are missing/invalid."""
+
+
 class FloodWaitError(CallTransportError):
     """Raised when Telegram enforces a temporary `FloodWait` cooldown in seconds."""
 

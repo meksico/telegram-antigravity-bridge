@@ -1,10 +1,13 @@
-"""`tg-remind` CLI entrypoint (`add`, `list`, `cancel`, `dry-run`) (`#56`, `REQ-CALL-001/002`)."""
+"""`tg-remind` CLI entrypoint (`add`, `list`, `cancel`, `dry-run`, `auth`, `test-call`, `daemon`,
+`service`) (`#56`, `#58`, `REQ-CALL-001..003`).
+"""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import logging
 import re
 import sys
 from collections.abc import Sequence
@@ -20,9 +23,13 @@ from tg_voice_caller.adapters import (
     NoOpFallbackAdapter,
     SqliteReminderStore,
     TelegramBotFallbackAdapter,
+    TelegramP2PCallAdapter,
+    authenticate_mtproto_session,
+    inspect_session_file,
 )
-from tg_voice_caller.application import ReminderScheduler
+from tg_voice_caller.application import DryRunReport, ReminderScheduler
 from tg_voice_caller.config import VoiceCallerConfig
+from tg_voice_caller.daemon import VoiceCallerDaemon
 from tg_voice_caller.domain import (
     CallOutcome,
     RateLimitPolicy,
@@ -32,7 +39,14 @@ from tg_voice_caller.domain import (
     VoiceCallerError,
 )
 from tg_voice_caller.domain.models import ensure_utc
-from tg_voice_caller.ports import FallbackNotifier
+from tg_voice_caller.ports import CallTransport, FallbackNotifier
+from tg_voice_caller.systemd import (
+    CALLER_SERVICE_NAME,
+    generate_systemd_unit,
+    inspect_systemd_service,
+    install_systemd_service,
+    uninstall_systemd_service,
+)
 
 _DURATION_TOKEN_RE: re.Pattern[str] = re.compile(r"(\d+)\s*([smhd])", re.IGNORECASE)
 _CLOCK_TIME_RE: re.Pattern[str] = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
@@ -137,6 +151,23 @@ def _reminder_to_dict(reminder: Reminder) -> dict[str, Any]:
     }
 
 
+def _report_to_dict(report: DryRunReport) -> dict[str, Any]:
+    return {
+        "target_user_id": report.target_user_id,
+        "lang": report.lang.value,
+        "text": report.text,
+        "policy_action": report.policy_action.value,
+        "policy_reason": report.policy_reason,
+        "tts_synthesized": report.tts_synthesized,
+        "voice": report.voice,
+        "audio_duration_seconds": round(report.audio_duration_seconds, 3),
+        "ephemeral_cleaned_up": report.ephemeral_cleaned_up,
+        "call_outcome": report.call_outcome.value if report.call_outcome else None,
+        "fallback_sent": report.fallback_sent,
+        "detail": report.detail,
+    }
+
+
 def _build_dry_run_transport(outcome_flag: str) -> DryRunCallTransport:
     if outcome_flag == "answered":
         return DryRunCallTransport(simulated_outcome=CallOutcome.ANSWERED)
@@ -149,11 +180,37 @@ def _build_dry_run_transport(outcome_flag: str) -> DryRunCallTransport:
     raise ReminderValidationError(f"Unsupported --simulate-outcome value: {outcome_flag}")
 
 
+def _build_fallback_notifier(
+    config: VoiceCallerConfig,
+    *,
+    allow_live: bool,
+) -> FallbackNotifier:
+    if allow_live and config.fallback_bot_token:
+        return TelegramBotFallbackAdapter(
+            bot_token=config.fallback_bot_token,
+            api_base_url=config.telegram_api_base_url,
+        )
+    return NoOpFallbackAdapter()
+
+
+def _build_live_p2p_transport(config: VoiceCallerConfig) -> TelegramP2PCallAdapter:
+    api_id, api_hash = config.require_mtproto_credentials()
+    return TelegramP2PCallAdapter(
+        allowed_target_user_id=config.rate_limit.target_user_id,
+        session_path=config.session_path,
+        api_id=api_id,
+        api_hash=api_hash,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the `tg-remind` CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="tg-remind",
-        description="Schedule, list, cancel, and dry-run Telegram voice reminders.",
+        description=(
+            "Schedule, list, cancel, authenticate, test-call, and run the "
+            "Telegram voice reminder caller daemon."
+        ),
     )
     parser.add_argument(
         "--version",
@@ -165,6 +222,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Override SQLite reminders DB path (default: .state/reminders.db).",
+    )
+    parser.add_argument(
+        "--session",
+        type=Path,
+        default=None,
+        help="Override MTProto .session path (default: .state/voice_caller.session).",
     )
     parser.add_argument(
         "--target-user-id",
@@ -265,6 +328,86 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dry_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    auth_parser = subparsers.add_parser(
+        "auth",
+        help="Interactive one-time MTProto login creating a chmod 600 .session file.",
+    )
+    auth_parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Inspect local .session file existence and 0600 permissions without connecting.",
+    )
+    auth_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    test_call_parser = subparsers.add_parser(
+        "test-call",
+        help="Place a live 1-on-1 P2P voice test call to whitelisted TARGET_USER_ID.",
+    )
+    test_call_parser.add_argument(
+        "--text",
+        type=str,
+        default=None,
+        help="Spoken reminder text for the test call.",
+    )
+    test_call_parser.add_argument(
+        "--lang",
+        type=str,
+        default=None,
+        choices=["ru", "uk"],
+        help="TTS speech language (ru or uk).",
+    )
+    test_call_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    daemon_parser = subparsers.add_parser(
+        "daemon",
+        help="Run the background reminder polling daemon with TTS pre-synthesis and retry.",
+    )
+    daemon_parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=None,
+        help="Polling interval in seconds (overrides TG_CALLER_POLL_INTERVAL_SECONDS).",
+    )
+    daemon_parser.add_argument(
+        "--presynth-lead",
+        type=int,
+        default=None,
+        help="TTS pre-synthesis lead seconds (overrides TG_CALLER_PRESYNTH_LEAD_SECONDS).",
+    )
+    daemon_parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Execute a single poll tick and exit cleanly.",
+    )
+    daemon_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Use DryRunCallTransport instead of live MTProto P2P calling.",
+    )
+    daemon_parser.add_argument(
+        "--log-level",
+        type=str,
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Daemon log verbosity.",
+    )
+
+    service_parser = subparsers.add_parser(
+        "service",
+        help="Manage the isolated systemd --user service (tgsync-caller.service).",
+    )
+    service_parser.add_argument(
+        "service_action",
+        choices=["install", "uninstall", "status", "render"],
+        help="Service management action.",
+    )
+    service_parser.add_argument(
+        "--no-enable",
+        action="store_true",
+        help="Write unit file without calling systemctl --user enable --now.",
+    )
+    service_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     return parser
 
 
@@ -283,30 +426,245 @@ def _format_table(reminders: list[Reminder], *, tz_name: str) -> str:
     return "\n".join(lines)
 
 
+def _execute_service_command(args: argparse.Namespace) -> int:
+    action = args.service_action
+    if action == "render":
+        unit = generate_systemd_unit(env_file=args.env_file)
+        if args.json:
+            print(json.dumps({"service": CALLER_SERVICE_NAME, "unit": unit}, ensure_ascii=False))
+        else:
+            print(unit, end="")
+        return 0
+
+    if action == "install":
+        res = install_systemd_service(
+            env_file=args.env_file,
+            enable_now=not args.no_enable,
+        )
+        payload = {
+            "service": CALLER_SERVICE_NAME,
+            "unit_path": str(res.unit_path),
+            "service_root": str(res.service_root),
+            "exec_path": str(res.exec_path),
+            "systemctl_active": res.systemctl_active,
+            "systemctl_error": res.systemctl_error,
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"Wrote systemd user service: {res.unit_path}")
+            if res.systemctl_active:
+                print(f"Enabled and started {CALLER_SERVICE_NAME} via systemctl --user")
+            elif args.no_enable:
+                print("Skipped systemctl --user enable (--no-enable).")
+            else:
+                print(
+                    f"Unit written, but systemctl failed: {res.systemctl_error}\n"
+                    f"Try: systemctl --user daemon-reload && "
+                    f"systemctl --user enable --now {CALLER_SERVICE_NAME}"
+                )
+        return 0
+
+    if action == "uninstall":
+        res = uninstall_systemd_service()
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "service": CALLER_SERVICE_NAME,
+                        "unit_path": str(res.unit_path),
+                        "removed": res.removed,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        elif res.removed:
+            print(f"Stopped and removed {CALLER_SERVICE_NAME} ({res.unit_path})")
+        else:
+            print(f"{CALLER_SERVICE_NAME} was not installed ({res.unit_path})")
+        return 0
+
+    status = inspect_systemd_service()
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "service": CALLER_SERVICE_NAME,
+                    "installed": status.installed,
+                    "active": status.active,
+                    "state": status.state,
+                    "unit_path": str(status.unit_path),
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(
+            f"{CALLER_SERVICE_NAME}: installed={status.installed} "
+            f"active={status.active} state={status.state} unit={status.unit_path}"
+        )
+    return 0
+
+
+def _execute_auth_command(args: argparse.Namespace, config: VoiceCallerConfig) -> int:
+    if args.status:
+        status = inspect_session_file(config.session_path)
+        payload = {
+            "session_path": str(status.session_path),
+            "exists": status.exists,
+            "size_bytes": status.size_bytes,
+            "mode_octal": status.mode_octal,
+            "secure_permissions": status.secure_permissions,
+            "mtproto_configured": bool(config.tg_api_id and config.tg_api_hash),
+            "target_user_id": config.rate_limit.target_user_id,
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(
+                f"Session: {status.session_path} exists={status.exists} "
+                f"mode={status.mode_octal or 'n/a'} secure={status.secure_permissions} "
+                f"mtproto_configured={payload['mtproto_configured']} "
+                f"target={config.rate_limit.target_user_id}"
+            )
+        return 0 if status.exists and status.secure_permissions else 1
+
+    api_id, api_hash = config.require_mtproto_credentials()
+    info = asyncio.run(
+        authenticate_mtproto_session(
+            session_path=config.session_path,
+            api_id=api_id,
+            api_hash=api_hash,
+            target_user_id=config.rate_limit.target_user_id,
+        )
+    )
+    payload = {
+        "session_path": str(info.session_path),
+        "user_id": info.user_id,
+        "username": info.username,
+        "phone_masked": info.phone_masked,
+        "target_user_id": info.target_user_id,
+        "target_resolvable": info.target_resolvable,
+        "mode_octal": info.mode_octal,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(
+            f"Authenticated MTProto session at {info.session_path} (mode {info.mode_octal}): "
+            f"account_id={info.user_id} phone={info.phone_masked} "
+            f"target_resolvable={info.target_resolvable}"
+        )
+        if not info.target_resolvable:
+            print(
+                f"Warning: TARGET_USER_ID ({info.target_user_id}) was not found in recent "
+                "dialogs. Ensure both accounts are mutual contacts and exchanged messages."
+            )
+    return 0
+
+
 def _execute_command(args: argparse.Namespace, *, now_utc: datetime | None = None) -> int:
+    if args.command == "service":
+        return _execute_service_command(args)
+
     now = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
     env_kwargs: dict[str, Any] = {
         "db_path_override": args.db,
         "target_user_id_override": args.target_user_id,
+        "session_path_override": args.session,
     }
     if args.env_file is not None:
         env_kwargs["env_file"] = args.env_file
 
     config = VoiceCallerConfig.from_env(**env_kwargs)
+
+    if args.command == "auth":
+        return _execute_auth_command(args, config)
+
     store = SqliteReminderStore(config.db_path)
     try:
         policy = RateLimitPolicy(config.rate_limit)
         tts = EdgeTtsAdapter()
-        transport = DryRunCallTransport()
-        fallback: FallbackNotifier
-        if config.fallback_bot_token and getattr(args, "send_live_fallback", False):
-            fallback = TelegramBotFallbackAdapter(
-                bot_token=config.fallback_bot_token,
-                api_base_url=config.telegram_api_base_url,
-            )
-        else:
-            fallback = NoOpFallbackAdapter()
 
+        if args.command == "daemon":
+            logging.basicConfig(
+                level=getattr(logging, args.log_level, logging.INFO),
+                format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+            )
+            daemon_transport: CallTransport = (
+                DryRunCallTransport()
+                if args.dry_run
+                else _build_live_p2p_transport(config)
+            )
+            daemon_fallback = _build_fallback_notifier(
+                config,
+                allow_live=not args.dry_run,
+            )
+            daemon = VoiceCallerDaemon(
+                store=store,
+                policy=policy,
+                tts=tts,
+                transport=daemon_transport,
+                fallback=daemon_fallback,
+                poll_interval_seconds=(
+                    args.poll_interval
+                    if args.poll_interval is not None
+                    else config.poll_interval_seconds
+                ),
+                presynth_lead_seconds=(
+                    args.presynth_lead
+                    if args.presynth_lead is not None
+                    else config.presynth_lead_seconds
+                ),
+                stale_firing_seconds=config.stale_firing_seconds,
+                clock=(lambda: now) if now_utc is not None else None,
+            )
+            asyncio.run(
+                daemon.run_forever(
+                    max_ticks=1 if args.once else None,
+                    install_signal_handlers=not args.once,
+                )
+            )
+            return 0
+
+        if args.command == "test-call":
+            lang = ReminderLang.parse(args.lang) if args.lang else config.default_lang
+            sample_text = args.text or _DRY_RUN_DEFAULT_TEXT[lang]
+            live_transport = _build_live_p2p_transport(config)
+            live_fallback = _build_fallback_notifier(config, allow_live=True)
+            scheduler = ReminderScheduler(
+                store=store,
+                policy=policy,
+                tts=tts,
+                transport=live_transport,
+                fallback=live_fallback,
+                clock=lambda: now,
+            )
+
+            async def _run_test_call() -> DryRunReport:
+                async with live_transport:
+                    return await scheduler.test_call(text=sample_text, lang=lang)
+
+            report = asyncio.run(_run_test_call())
+            payload = _report_to_dict(report)
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False))
+            else:
+                outcome_text = report.call_outcome.value if report.call_outcome else "blocked"
+                print(
+                    f"Test-call [{report.policy_action.value}] outcome={outcome_text} "
+                    f"target={report.target_user_id} lang={report.lang.value} "
+                    f"duration={report.audio_duration_seconds:.2f}s "
+                    f"cleaned={report.ephemeral_cleaned_up} fallback={report.fallback_sent}\n"
+                    f"Detail: {report.detail}"
+                )
+            return 0 if report.call_outcome == CallOutcome.ANSWERED else 1
+
+        transport: CallTransport = DryRunCallTransport()
+        fallback = _build_fallback_notifier(
+            config,
+            allow_live=bool(getattr(args, "send_live_fallback", False)),
+        )
         if args.command == "dry-run":
             transport = _build_dry_run_transport(args.simulate_outcome)
 
@@ -383,20 +741,7 @@ def _execute_command(args: argparse.Namespace, *, now_utc: datetime | None = Non
                     synthesize=not args.no_tts,
                 )
             )
-            payload = {
-                "target_user_id": report.target_user_id,
-                "lang": report.lang.value,
-                "text": report.text,
-                "policy_action": report.policy_action.value,
-                "policy_reason": report.policy_reason,
-                "tts_synthesized": report.tts_synthesized,
-                "voice": report.voice,
-                "audio_duration_seconds": round(report.audio_duration_seconds, 3),
-                "ephemeral_cleaned_up": report.ephemeral_cleaned_up,
-                "call_outcome": report.call_outcome.value if report.call_outcome else None,
-                "fallback_sent": report.fallback_sent,
-                "detail": report.detail,
-            }
+            payload = _report_to_dict(report)
             if args.json:
                 print(json.dumps(payload, ensure_ascii=False))
             else:
@@ -420,7 +765,7 @@ def main(argv: Sequence[str] | None = None, *, now_utc: datetime | None = None) 
     args = parser.parse_args(argv)
     try:
         return _execute_command(args, now_utc=now_utc)
-    except (VoiceCallerError, ValueError) as exc:
+    except (VoiceCallerError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

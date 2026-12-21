@@ -1,0 +1,25 @@
+# Reference template for `tgsync-caller.service` (`systemd --user`, Story #58 / REQ-CALL-003).
+# Install automatically via:
+#   services/voice-caller/.venv/bin/tg-remind service install
+#
+# Isolated from Node.js `tgsync.service`: runs only the Python 3.12 voice-caller sidecar.
+
+[Unit]
+Description=TgSync Voice Reminder Caller Sidecar (Isolated Python MTProto P2P VoIP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{SERVICE_ROOT}}
+Environment="PATH={{VENV_BIN_DIR}}:/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart={{VENV_BIN_DIR}}/tg-remind --env-file {{SERVICE_ROOT}}/.env daemon
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

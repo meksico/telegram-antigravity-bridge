@@ -7,12 +7,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from tg_voice_caller.domain.errors import SessionAuthError
 from tg_voice_caller.domain.models import ReminderLang
 from tg_voice_caller.domain.policy import RateLimitConfig
 
 _PACKAGE_ROOT: Path = Path(__file__).resolve().parents[2]
 DEFAULT_STATE_DIR: Path = _PACKAGE_ROOT / ".state"
 DEFAULT_DB_PATH: Path = DEFAULT_STATE_DIR / "reminders.db"
+DEFAULT_SESSION_PATH: Path = DEFAULT_STATE_DIR / "voice_caller.session"
 DEFAULT_ENV_PATH: Path = _PACKAGE_ROOT / ".env"
 
 
@@ -48,12 +50,32 @@ def _get_int(env: Mapping[str, str], keys: tuple[str, ...], default: int) -> int
     return default
 
 
+def _get_float(env: Mapping[str, str], keys: tuple[str, ...], default: float) -> float:
+    for key in keys:
+        raw = env.get(key, "").strip()
+        if raw:
+            try:
+                return float(raw)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Environment variable {key} must be a number, got {raw!r}"
+                ) from exc
+    return default
+
+
 def _get_str(env: Mapping[str, str], keys: tuple[str, ...], default: str = "") -> str:
     for key in keys:
         raw = env.get(key, "").strip()
         if raw:
             return raw
     return default
+
+
+def _resolve_path(raw: str) -> Path:
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = (_PACKAGE_ROOT / path).resolve()
+    return path
 
 
 @dataclass(frozen=True)
@@ -66,6 +88,21 @@ class VoiceCallerConfig:
     timezone_name: str = "UTC"
     fallback_bot_token: str | None = None
     telegram_api_base_url: str = "https://api.telegram.org"
+    tg_api_id: int | None = None
+    tg_api_hash: str | None = None
+    session_path: Path = DEFAULT_SESSION_PATH
+    poll_interval_seconds: float = 2.0
+    presynth_lead_seconds: int = 25
+    stale_firing_seconds: int = 300
+
+    def require_mtproto_credentials(self) -> tuple[int, str]:
+        """Return validated `(tg_api_id, tg_api_hash)` or raise `SessionAuthError`."""
+        if self.tg_api_id is None or self.tg_api_id <= 0 or not self.tg_api_hash:
+            raise SessionAuthError(
+                "TG_API_ID and TG_API_HASH must be configured in services/voice-caller/.env "
+                "(obtained from https://my.telegram.org for the dedicated secondary eSIM account)."
+            )
+        return self.tg_api_id, self.tg_api_hash
 
     @classmethod
     def from_env(
@@ -75,6 +112,7 @@ class VoiceCallerConfig:
         env_file: Path | None = DEFAULT_ENV_PATH,
         db_path_override: Path | str | None = None,
         target_user_id_override: int | None = None,
+        session_path_override: Path | str | None = None,
     ) -> VoiceCallerConfig:
         """Load config from `.env` (lowest precedence), environment, and explicit CLI overrides."""
         merged: dict[str, str] = {}
@@ -98,9 +136,14 @@ class VoiceCallerConfig:
             if db_path_override is not None
             else _get_str(merged, ("TG_CALLER_DB_PATH",), str(DEFAULT_DB_PATH))
         )
-        db_path = Path(raw_db_path).expanduser()
-        if not db_path.is_absolute():
-            db_path = (_PACKAGE_ROOT / db_path).resolve()
+        db_path = _resolve_path(raw_db_path)
+
+        raw_session_path = (
+            str(session_path_override)
+            if session_path_override is not None
+            else _get_str(merged, ("TG_CALLER_SESSION_PATH",), str(DEFAULT_SESSION_PATH))
+        )
+        session_path = _resolve_path(raw_session_path)
 
         rate_limit = RateLimitConfig(
             target_user_id=target_user_id,
@@ -126,6 +169,33 @@ class VoiceCallerConfig:
             ("TG_CALLER_TELEGRAM_API_BASE_URL", "TELEGRAM_API_BASE_URL"),
             "https://api.telegram.org",
         )
+        raw_api_id = _get_int(merged, ("TG_API_ID",), 0)
+        tg_api_id = raw_api_id if raw_api_id > 0 else None
+        tg_api_hash = _get_str(merged, ("TG_API_HASH",)) or None
+
+        poll_interval_seconds = _get_float(
+            merged,
+            ("TG_CALLER_POLL_INTERVAL_SECONDS",),
+            2.0,
+        )
+        if poll_interval_seconds <= 0:
+            raise ValueError("TG_CALLER_POLL_INTERVAL_SECONDS must be > 0")
+
+        presynth_lead_seconds = _get_int(
+            merged,
+            ("TG_CALLER_PRESYNTH_LEAD_SECONDS",),
+            25,
+        )
+        if presynth_lead_seconds < 0:
+            raise ValueError("TG_CALLER_PRESYNTH_LEAD_SECONDS must be >= 0")
+
+        stale_firing_seconds = _get_int(
+            merged,
+            ("TG_CALLER_STALE_FIRING_SECONDS",),
+            300,
+        )
+        if stale_firing_seconds <= 0:
+            raise ValueError("TG_CALLER_STALE_FIRING_SECONDS must be > 0")
 
         return cls(
             db_path=db_path,
@@ -134,4 +204,10 @@ class VoiceCallerConfig:
             timezone_name=timezone_name,
             fallback_bot_token=fallback_bot_token,
             telegram_api_base_url=api_base_url,
+            tg_api_id=tg_api_id,
+            tg_api_hash=tg_api_hash,
+            session_path=session_path,
+            poll_interval_seconds=poll_interval_seconds,
+            presynth_lead_seconds=presynth_lead_seconds,
+            stale_firing_seconds=stale_firing_seconds,
         )
