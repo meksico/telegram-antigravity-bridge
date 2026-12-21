@@ -423,6 +423,10 @@ export function createAcpTelegramController({
   const activeVoicePrep = new Map(); // topicKey -> { sessionId, cancelled, cancel }
   const internalTranscribeSessionIds = new Set(); // hidden from /sessions
   const voiceSttCwd = path.join(stateDir, 'voice-stt-cwd');
+  const WARM_TRANSCRIBE_TTL_MS = 15 * 60 * 1000;
+  let warmTranscribeSlot = null; // { sessionId, engine, modelOverride, createdAt } (REQ-ACP-030)
+  let warmTranscribeInFlight = null;
+  let controllerShuttingDown = false;
   const pendingPermissions = new Map(); // reqId -> permission record
   const sessionEditGrants = new Set(); // sessionIds with one-time workspace edit approval
   const sessionZoneAGrants = new Set(); // sessionIds with one-time Zone A command approval
@@ -758,6 +762,7 @@ function sanitizeStreamDraftText(rawText) {
       echoTranscript: true,
       acpPreTranscribe: true,
       parallelPreTranscribe: true,
+      warmSttPool: true,
       transcribeModel: '',
       transcribeTimeoutSeconds: DEFAULT_VOICE_TRANSCRIBE_TIMEOUT_SECONDS,
       language: '',
@@ -853,11 +858,157 @@ function sanitizeStreamDraftText(rawText) {
     upsertTopicBinding(chatId, messageThreadId, { zoneAGrantSessionId: '' }, stateDir);
   }
 
+  async function createPreparedTranscribeSession(voiceConfig = {}) {
+    fs.mkdirSync(voiceSttCwd, { recursive: true, mode: 0o700 });
+    const created = await acpClient.newSession({ cwd: voiceSttCwd, mcpServers: [] });
+    const sessionId = String(created?.sessionId ?? '');
+    if (!sessionId) {
+      throw new Error('ACP session/new for pre-transcription did not return a sessionId');
+    }
+    internalTranscribeSessionIds.add(sessionId);
+
+    const initialOptions = Array.isArray(created?.configOptions) ? created.configOptions : [];
+    const currentModelVal = extractConfigValue(initialOptions, 'model');
+    const modelOpt = findConfigOption(initialOptions, 'model');
+    const currentModelMeta = (modelOpt?.options ?? []).find((o) => o?.value === currentModelVal);
+    let selectedModelLabel = String(currentModelMeta?.name || currentModelVal || '').trim();
+
+    const pickedModel = selectFastTranscribeModel(initialOptions, voiceConfig.transcribeModel);
+    const currentThoughtVal = extractConfigValue(initialOptions, 'thought_level');
+    const lowestThought = selectLowestThoughtLevel(initialOptions);
+    const fallbackModelLabel = selectedModelLabel;
+    const overrideTasks = [];
+
+    if (pickedModel) {
+      selectedModelLabel = pickedModel.name || pickedModel.value;
+      if (pickedModel.value !== currentModelVal && typeof acpClient.setConfigOption === 'function') {
+        overrideTasks.push(
+          acpClient
+            .setConfigOption({
+              sessionId,
+              configId: 'model',
+              value: pickedModel.value,
+            })
+            .catch((err) => {
+              console.error(
+                `[tgsync] Pre-transcribe model override (${pickedModel.value}) failed:`,
+                err?.message || err
+              );
+              selectedModelLabel = fallbackModelLabel;
+            })
+        );
+      }
+    }
+
+    if (
+      lowestThought &&
+      lowestThought !== currentThoughtVal &&
+      typeof acpClient.setConfigOption === 'function'
+    ) {
+      overrideTasks.push(
+        acpClient
+          .setConfigOption({
+            sessionId,
+            configId: 'thought_level',
+            value: lowestThought,
+          })
+          .catch((err) => {
+            console.error(
+              `[tgsync] Pre-transcribe thought_level override (${lowestThought}) failed:`,
+              err?.message || err
+            );
+          })
+      );
+    }
+
+    if (overrideTasks.length > 0) {
+      await Promise.allSettled(overrideTasks);
+    }
+
+    return {
+      sessionId,
+      engine: selectedModelLabel || 'ACP Gemini',
+      modelOverride: String(voiceConfig.transcribeModel ?? '').trim(),
+      createdAt: Date.now(),
+    };
+  }
+
   /**
-   * Stage 1 of two-stage ACP voice pre-transcription (`REQ-ACP-023`):
-   * opens an ephemeral zero-MCP ACP session inside an isolated empty cwd, selects
-   * the fastest audio-capable Gemini model + lowest thinking effort, captures the
-   * verbatim transcript via `agent_message_chunk`, and closes the session cleanly.
+   * REQ-ACP-030: Pre-warm 1 clean ephemeral STT session in background so the next
+   * voice note skips newSession + setConfigOption latency with zero context leakage.
+   */
+  async function prewarmTranscribeSession(voiceConfig = null) {
+    if (controllerShuttingDown) return null;
+    const cfg = voiceConfig ?? getVoiceConfig();
+    if (cfg.warmSttPool === false || !cfg.enabled || !cfg.acpPreTranscribe) return null;
+    const desiredOverride = String(cfg.transcribeModel ?? '').trim();
+
+    if (
+      warmTranscribeSlot &&
+      warmTranscribeSlot.modelOverride === desiredOverride &&
+      Date.now() - warmTranscribeSlot.createdAt < WARM_TRANSCRIBE_TTL_MS
+    ) {
+      return warmTranscribeSlot;
+    }
+    if (warmTranscribeInFlight) {
+      return warmTranscribeInFlight;
+    }
+
+    const p = (async () => {
+      try {
+        const slot = await createPreparedTranscribeSession(cfg);
+        if (controllerShuttingDown) {
+          if (typeof acpClient.closeSession === 'function') {
+            acpClient.closeSession({ sessionId: slot.sessionId }).catch(() => {});
+          }
+          return null;
+        }
+        if (warmTranscribeSlot && warmTranscribeSlot.sessionId !== slot.sessionId) {
+          const prevId = warmTranscribeSlot.sessionId;
+          if (typeof acpClient.closeSession === 'function') {
+            acpClient.closeSession({ sessionId: prevId }).catch(() => {});
+          }
+        }
+        warmTranscribeSlot = slot;
+        return slot;
+      } catch {
+        return null;
+      } finally {
+        if (warmTranscribeInFlight === p) {
+          warmTranscribeInFlight = null;
+        }
+      }
+    })();
+
+    warmTranscribeInFlight = p;
+    return p;
+  }
+
+  async function acquireTranscribeSession(voiceConfig = {}) {
+    const desiredOverride = String(voiceConfig.transcribeModel ?? '').trim();
+    if (warmTranscribeSlot) {
+      const slot = warmTranscribeSlot;
+      warmTranscribeSlot = null;
+      if (
+        slot.modelOverride === desiredOverride &&
+        Date.now() - slot.createdAt < WARM_TRANSCRIBE_TTL_MS
+      ) {
+        return { ...slot, fromWarmPool: true };
+      }
+      if (typeof acpClient.closeSession === 'function') {
+        acpClient.closeSession({ sessionId: slot.sessionId }).catch(() => {});
+      }
+    }
+    const fresh = await createPreparedTranscribeSession(voiceConfig);
+    return { ...fresh, fromWarmPool: false };
+  }
+
+  /**
+   * Stage 1 of two-stage ACP voice pre-transcription (`REQ-ACP-023` & `REQ-ACP-030`):
+   * acquires a pre-warmed (or fresh) ephemeral zero-MCP ACP session inside an isolated
+   * empty cwd with fastest Gemini model + lowest thinking effort, captures the verbatim
+   * transcript via `agent_message_chunk`, closes the used session, and replenishes the
+   * 1-slot warm pool in the background.
    */
   async function transcribeWithAcp({
     audioBuffer,
@@ -869,15 +1020,10 @@ function sanitizeStreamDraftText(rawText) {
     prepEntry = null,
   } = {}) {
     const startedAt = Date.now();
-    fs.mkdirSync(voiceSttCwd, { recursive: true, mode: 0o700 });
+    const acquired = await acquireTranscribeSession(voiceConfig);
+    const sessionId = acquired.sessionId;
+    const selectedModelLabel = acquired.engine;
 
-    const created = await acpClient.newSession({ cwd: voiceSttCwd, mcpServers: [] });
-    const sessionId = String(created?.sessionId ?? '');
-    if (!sessionId) {
-      throw new Error('ACP session/new for pre-transcription did not return a sessionId');
-    }
-
-    internalTranscribeSessionIds.add(sessionId);
     const entry = { chunks: [], topicKey, cancelled: false };
     activeTranscribeSessions.set(sessionId, entry);
     if (prepEntry) {
@@ -886,68 +1032,6 @@ function sanitizeStreamDraftText(rawText) {
 
     let timeoutTimer = null;
     try {
-      if (prepEntry?.cancelled) {
-        return { cancelled: true, text: '', engine: '', elapsedMs: Date.now() - startedAt };
-      }
-
-      const initialOptions = Array.isArray(created?.configOptions) ? created.configOptions : [];
-      const currentModelVal = extractConfigValue(initialOptions, 'model');
-      const modelOpt = findConfigOption(initialOptions, 'model');
-      const currentModelMeta = (modelOpt?.options ?? []).find((o) => o?.value === currentModelVal);
-      let selectedModelLabel = String(currentModelMeta?.name || currentModelVal || '').trim();
-
-      const pickedModel = selectFastTranscribeModel(initialOptions, voiceConfig.transcribeModel);
-      const currentThoughtVal = extractConfigValue(initialOptions, 'thought_level');
-      const lowestThought = selectLowestThoughtLevel(initialOptions);
-      const fallbackModelLabel = selectedModelLabel;
-      const overrideTasks = [];
-
-      if (pickedModel) {
-        selectedModelLabel = pickedModel.name || pickedModel.value;
-        if (pickedModel.value !== currentModelVal && typeof acpClient.setConfigOption === 'function') {
-          overrideTasks.push(
-            acpClient
-              .setConfigOption({
-                sessionId,
-                configId: 'model',
-                value: pickedModel.value,
-              })
-              .catch((err) => {
-                console.error(
-                  `[tgsync] Pre-transcribe model override (${pickedModel.value}) failed:`,
-                  err?.message || err
-                );
-                selectedModelLabel = fallbackModelLabel;
-              })
-          );
-        }
-      }
-
-      if (
-        lowestThought &&
-        lowestThought !== currentThoughtVal &&
-        typeof acpClient.setConfigOption === 'function'
-      ) {
-        overrideTasks.push(
-          acpClient
-            .setConfigOption({
-              sessionId,
-              configId: 'thought_level',
-              value: lowestThought,
-            })
-            .catch((err) => {
-              console.error(
-                `[tgsync] Pre-transcribe thought_level override (${lowestThought}) failed:`,
-                err?.message || err
-              );
-            })
-        );
-      }
-
-      if (overrideTasks.length > 0) {
-        await Promise.allSettled(overrideTasks);
-      }
-
       if (prepEntry?.cancelled) {
         return { cancelled: true, text: '', engine: selectedModelLabel || 'ACP Gemini', elapsedMs: Date.now() - startedAt };
       }
@@ -988,6 +1072,7 @@ function sanitizeStreamDraftText(rawText) {
         text,
         engine: selectedModelLabel || 'ACP Gemini',
         elapsedMs: Date.now() - startedAt,
+        fromWarmPool: acquired.fromWarmPool,
       };
     } catch (err) {
       if (prepEntry?.cancelled || entry.cancelled) {
@@ -999,6 +1084,9 @@ function sanitizeStreamDraftText(rawText) {
       activeTranscribeSessions.delete(sessionId);
       if (typeof acpClient.closeSession === 'function') {
         acpClient.closeSession({ sessionId }).catch(() => {});
+      }
+      if (!controllerShuttingDown && voiceConfig.warmSttPool !== false && !prepEntry?.cancelled) {
+        prewarmTranscribeSession(voiceConfig).catch(() => {});
       }
     }
   }
@@ -6495,6 +6583,20 @@ function sanitizeStreamDraftText(rawText) {
   }
 
   async function shutdown() {
+    controllerShuttingDown = true;
+    if (warmTranscribeSlot) {
+      const staleWarmId = warmTranscribeSlot.sessionId;
+      warmTranscribeSlot = null;
+      if (typeof acpClient.closeSession === 'function') {
+        await acpClient.closeSession({ sessionId: staleWarmId }).catch(() => {});
+      }
+    }
+    if (warmTranscribeInFlight) {
+      const slot = await warmTranscribeInFlight.catch(() => null);
+      if (slot?.sessionId && typeof acpClient.closeSession === 'function') {
+        await acpClient.closeSession({ sessionId: slot.sessionId }).catch(() => {});
+      }
+    }
     for (const [reqId] of pendingPermissions) {
       await resolvePermissionAction(reqId, { cancelled: true }).catch(() => {});
     }
@@ -6527,6 +6629,7 @@ function sanitizeStreamDraftText(rawText) {
     handleSessionUpdate,
     handlePermissionRequest,
     ensureSession,
+    prewarmTranscribeSession,
     syncTelegramCommands,
     getCommandRegistry: () => commandRegistry,
     shutdown,
@@ -6656,6 +6759,15 @@ export async function runAcpDaemon(
   await controller.syncTelegramCommands({ force: true }).catch((err) => {
     console.error('[tgsync] Could not register Telegram bot commands:', err?.message || err);
   });
+
+  // REQ-ACP-030: Pre-warm 1 clean ephemeral STT session in background on daemon startup
+  if (
+    config.voice?.enabled !== false &&
+    config.voice?.acpPreTranscribe !== false &&
+    config.voice?.warmSttPool !== false
+  ) {
+    controller.prewarmTranscribeSession().catch(() => {});
+  }
 
   // Lightweight runtime watchdog for tgsync-caller.service state transitions (REQ-OPS-001)
   let serviceWatchdog = null;

@@ -37,6 +37,7 @@
     "echoTranscript": true,
     "acpPreTranscribe": true,
     "parallelPreTranscribe": true,
+    "warmSttPool": true,
     "transcribeModel": "",
     "transcribeTimeoutSeconds": 45,
     "language": "",

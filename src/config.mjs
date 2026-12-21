@@ -46,7 +46,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.24.0';
+export const APP_VERSION = '2.25.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -510,6 +510,7 @@ export function loadConfig(overrides = {}) {
     echoTranscript: true,
     acpPreTranscribe: true,
     parallelPreTranscribe: true,
+    warmSttPool: true,
     transcribeModel: '',
     transcribeTimeoutSeconds: 45,
     language: '',
@@ -552,6 +553,15 @@ export function loadConfig(overrides = {}) {
     voice.parallelPreTranscribe = true;
   } else {
     voice.parallelPreTranscribe = voice.parallelPreTranscribe !== false;
+  }
+
+  const envVoiceWarmSttPool = getEnv('TGSYNC_VOICE_WARM_STT_POOL').trim().toLowerCase();
+  if (envVoiceWarmSttPool === 'false' || envVoiceWarmSttPool === '0') {
+    voice.warmSttPool = false;
+  } else if (envVoiceWarmSttPool === 'true' || envVoiceWarmSttPool === '1') {
+    voice.warmSttPool = true;
+  } else {
+    voice.warmSttPool = voice.warmSttPool !== false;
   }
 
   const envVoiceTranscribeModel = getEnv('TGSYNC_VOICE_TRANSCRIBE_MODEL').trim();

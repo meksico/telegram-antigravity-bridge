@@ -2,6 +2,13 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
+## [2.25.0] — 2026-12-21
+
+### Added
+- **1-Slot Warm Ephemeral STT Session Pool (`REQ-ACP-030`):**
+  - Added `prewarmTranscribeSession()` and `acquireTranscribeSession()` in `src/acp-daemon.mjs` (`voice.warmSttPool=true`, `TGSYNC_VOICE_WARM_STT_POOL`) keeping 1 clean isolated STT session (`voice-stt-cwd`, `mcpServers: []`, fastest Gemini + lowest effort, `15 min` TTL) ready for instant Stage 1 transcription.
+  - Consumed sessions are immediately closed (zero cross-note context leakage) and replaced in the background; daemon startup pre-warms 1 slot and `shutdown()` closes any idle slot cleanly.
+
 ## [2.24.0] — 2026-12-21
 
 ### Added
