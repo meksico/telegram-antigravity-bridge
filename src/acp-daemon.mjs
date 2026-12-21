@@ -417,6 +417,8 @@ export function createAcpTelegramController({
   const topicConfigOptions = new Map(); // topicKey -> latest ACP configOptions[]
   const activeTurns = new Map(); // topicKey -> turn state
   const inFlightEnsureSession = new Map(); // topicKey -> Promise<sessionInfo> (REQ-ACP-028 dedup)
+  const draftUnsupportedChats = new Set(); // chatIds where Telegram rejected sendMessageDraft (REQ-ACP-029)
+  let nextStreamDraftId = Math.max(1, Math.floor(Date.now() % 1_000_000_000));
   const activeTranscribeSessions = new Map(); // sessionId -> { chunks: [], topicKey, cancelled }
   const activeVoicePrep = new Map(); // topicKey -> { sessionId, cancelled, cancel }
   const internalTranscribeSessionIds = new Set(); // hidden from /sessions
@@ -2564,7 +2566,7 @@ function sanitizeStreamDraftText(rawText) {
   }
 
   async function flushCompactStatus(turn, { force = false } = {}) {
-    if (!turn || turn.finished || turn.verbosity !== 'compact' || turn.streamMessageId) return;
+    if (!turn || turn.finished || turn.verbosity !== 'compact' || turn.streamMessageId || turn.usingNativeDraft) return;
     const now = Date.now();
     const throttleMs = config.acp?.statusThrottleMs ?? 1800;
     if (!force && turn.statusMessageId && now - turn.lastStatusEditAt < throttleMs) {
@@ -2645,17 +2647,26 @@ function sanitizeStreamDraftText(rawText) {
       turn.askedQuestions.length > 0
         ? stripDuplicateAskQuestionText(rawText, turn.askedQuestions)
         : rawText;
-    if (!turn.streamMessageId && !force && dedupedText.trim().length < minChars) {
+    const hasStartedStreaming = Boolean(turn.streamMessageId || turn.usingNativeDraft);
+    if (!hasStartedStreaming && !force && dedupedText.trim().length < minChars) {
       return;
     }
 
-    const throttleMs =
+    const canUseNativeDraft =
+      typeof tgClient.sendMessageDraft === 'function' &&
+      config.acp?.streamNativeDraft !== false &&
+      !turn.streamMessageId &&
+      !turn.nativeDraftFailed &&
+      !draftUnsupportedChats.has(String(turn.chatId));
+
+    const configuredThrottleMs =
       Number.isFinite(Number(config.acp?.streamThrottleMs)) && Number(config.acp.streamThrottleMs) >= 200
         ? Math.floor(Number(config.acp.streamThrottleMs))
         : 400;
-    if (!force && turn.streamMessageId && now - turn.lastStreamEditAt < throttleMs) {
+    const throttleMs = canUseNativeDraft ? Math.min(configuredThrottleMs, 250) : configuredThrottleMs;
+    if (!force && hasStartedStreaming && now - turn.lastStreamEditAt < throttleMs) {
       if (!turn.streamTimer) {
-        const delay = Math.max(150, throttleMs - (now - turn.lastStreamEditAt));
+        const delay = Math.max(120, throttleMs - (now - turn.lastStreamEditAt));
         turn.streamTimer = setTimeout(() => {
           turn.streamTimer = null;
           flushStreamDraft(turn, { force: true }).catch(() => {});
@@ -2672,11 +2683,16 @@ function sanitizeStreamDraftText(rawText) {
     const previewText = sanitizeStreamDraftText(dedupedText);
     if (!previewText) return;
 
-    const previewWithCursor =
-      previewText.length > 3400 ? `${previewText.slice(0, 3400)}… ▍` : `${previewText} ▍`;
+    const previewBody = canUseNativeDraft
+      ? previewText.length > 3400
+        ? `${previewText.slice(0, 3400)}…`
+        : previewText
+      : previewText.length > 3400
+        ? `${previewText.slice(0, 3400)}… ▍`
+        : `${previewText} ▍`;
     const chunks = formatAgentMessageChunks({
       workspaceLabel: turn.projectName,
-      text: previewWithCursor,
+      text: previewBody,
     });
     const html = chunks[0];
     if (!html || html === turn.lastStreamHtml) return;
@@ -2686,8 +2702,21 @@ function sanitizeStreamDraftText(rawText) {
       return;
     }
 
-    // Single-bubble handoff: morph existing compact status message into the live streaming reply
-    if (!turn.streamMessageId && turn.statusMessageId) {
+    if (canUseNativeDraft) {
+      // Remove compact status bubble once native animated draft begins
+      if (turn.statusMessageId) {
+        const oldStatusId = turn.statusMessageId;
+        turn.statusMessageId = null;
+        if (turn.statusTimer) {
+          clearTimeout(turn.statusTimer);
+          turn.statusTimer = null;
+        }
+        if (typeof tgClient.deleteMessage === 'function') {
+          tgClient.deleteMessage({ chatId: turn.chatId, messageId: oldStatusId }).catch(() => {});
+        }
+      }
+    } else if (!turn.streamMessageId && turn.statusMessageId) {
+      // Single-bubble handoff: morph existing compact status message into the live streaming reply
       if (turn.statusTimer) {
         clearTimeout(turn.statusTimer);
         turn.statusTimer = null;
@@ -2702,6 +2731,38 @@ function sanitizeStreamDraftText(rawText) {
 
     const op = (async () => {
       try {
+        if (canUseNativeDraft) {
+          try {
+            await tgClient.sendMessageDraft({
+              chatId: turn.chatId,
+              messageThreadId: turn.messageThreadId,
+              draftId: turn.streamDraftId,
+              html,
+            });
+            turn.usingNativeDraft = true;
+            return;
+          } catch (err) {
+            const msg = String(err?.message ?? '');
+            const isRateLimit =
+              err?.statusCode === 429 ||
+              err?.errorCode === 429 ||
+              /429|Too Many Requests/i.test(msg);
+            if (isRateLimit) {
+              throw err;
+            }
+            // Unsupported chat/method -> fall back cleanly to editMessageText streaming on this turn
+            turn.nativeDraftFailed = true;
+            turn.usingNativeDraft = false;
+            if (
+              err?.statusCode === 404 ||
+              err?.statusCode === 400 ||
+              /not found|unsupported|private|group|supergroup|forum|draft/i.test(msg)
+            ) {
+              draftUnsupportedChats.add(String(turn.chatId));
+            }
+          }
+        }
+
         if (!turn.streamMessageId) {
           const sent = await tgClient.sendMessage({
             chatId: turn.chatId,
@@ -3228,6 +3289,7 @@ function sanitizeStreamDraftText(rawText) {
       return { started: false, reason: 'session_error', error: err?.message };
     }
 
+    nextStreamDraftId = (nextStreamDraftId % 2_000_000_000) + 1;
     const verbosity = getVerbosity(topicKey, sessionInfo.binding);
     const turn = {
       topicKey,
@@ -3252,6 +3314,9 @@ function sanitizeStreamDraftText(rawText) {
       lastStatusHtml: '',
       statusTimer: null,
       streamMessageId: null,
+      streamDraftId: nextStreamDraftId,
+      usingNativeDraft: false,
+      nativeDraftFailed: false,
       sendingStream: false,
       streamDirty: false,
       lastStreamEditAt: 0,

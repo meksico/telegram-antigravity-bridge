@@ -2,6 +2,13 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
+## [2.24.0] — 2026-12-21
+
+### Added
+- **Native Telegram `sendMessageDraft` Animated Streaming (`REQ-ACP-029`):**
+  - Added `tgClient.sendMessageDraft({ chatId, messageThreadId, draftId, html })` in `src/telegram.mjs` with HTML entity fallback.
+  - Wired per-turn `draft_id` streaming into `flushStreamDraft()` (`src/acp-daemon.mjs`, `acp.streamNativeDraft=true`, `TGSYNC_ACP_STREAM_NATIVE_DRAFT`, `<=250ms` throttle) with seamless same-turn fallback to `editMessageText` and `draftUnsupportedChats` caching if Telegram rejects `sendMessageDraft` (`400`/`404`).
+
 ## [2.23.0] — 2026-12-21
 
 ### Added

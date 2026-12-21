@@ -46,7 +46,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.23.0';
+export const APP_VERSION = '2.24.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -408,6 +408,7 @@ export function loadConfig(overrides = {}) {
     defaultWorkspace: ROOT_DIR,
     statusThrottleMs: 1800,
     streamEnabled: true,
+    streamNativeDraft: true,
     streamThrottleMs: 400,
     streamMinChars: 1,
     pollTimeoutSeconds: 10,
@@ -481,6 +482,11 @@ export function loadConfig(overrides = {}) {
   if (envAcpStreamEnabled === 'false' || envAcpStreamEnabled === '0') acp.streamEnabled = false;
   else if (envAcpStreamEnabled === 'true' || envAcpStreamEnabled === '1') acp.streamEnabled = true;
   else acp.streamEnabled = acp.streamEnabled !== false;
+
+  const envAcpStreamNativeDraft = getEnv('TGSYNC_ACP_STREAM_NATIVE_DRAFT').trim().toLowerCase();
+  if (envAcpStreamNativeDraft === 'false' || envAcpStreamNativeDraft === '0') acp.streamNativeDraft = false;
+  else if (envAcpStreamNativeDraft === 'true' || envAcpStreamNativeDraft === '1') acp.streamNativeDraft = true;
+  else acp.streamNativeDraft = acp.streamNativeDraft !== false;
 
   const parsedStreamThrottle = Number.parseInt(
     getEnv('TGSYNC_ACP_STREAM_THROTTLE_MS') || String(acp.streamThrottleMs ?? 400),

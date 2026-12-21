@@ -1151,6 +1151,33 @@ export function createTelegramClient(
       }, 6_000);
     },
 
+    async sendMessageDraft({ chatId, messageThreadId = null, draftId, html }) {
+      const threadField = messageThreadId != null ? { message_thread_id: Number(messageThreadId) } : {};
+      const numericDraftId = Number(draftId);
+      const safeDraftId =
+        Number.isInteger(numericDraftId) && numericDraftId !== 0 ? numericDraftId : 1;
+      const body = {
+        chat_id: chatId,
+        ...threadField,
+        draft_id: safeDraftId,
+        text: html,
+        parse_mode: 'HTML',
+      };
+      try {
+        return await callApi('sendMessageDraft', body, 6_000);
+      } catch (err) {
+        if (err?.statusCode === 400 && /can't parse entities/i.test(err.message)) {
+          return callApi('sendMessageDraft', {
+            chat_id: chatId,
+            ...threadField,
+            draft_id: safeDraftId,
+            text: truncateText(stripHtmlTags(html), 4090),
+          }, 6_000);
+        }
+        throw err;
+      }
+    },
+
     sendChatAction({ chatId, messageThreadId = null, action = 'typing' }) {
       const threadField = messageThreadId != null ? { message_thread_id: Number(messageThreadId) } : {};
       return callApi('sendChatAction', {
