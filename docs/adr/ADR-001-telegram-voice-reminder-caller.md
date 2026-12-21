@@ -70,3 +70,25 @@ Stories **`#55` (Spike, 3 SP)** and **`#56` (Core/Scheduler/TTS/CLI, 5 SP)** req
    - Save each other's phone numbers so you and the assistant account are **mutual contacts**.
    - Exchange a few natural chat messages and place **2–3 manual voice calls** between your main account and the assistant account.
 4. **Generate API Credentials:** Sign in to `https://my.telegram.org` with the new assistant account → *API development tools* → obtain `TG_API_ID` and `TG_API_HASH` (store locally in `services/voice-caller/.env` during `#58`, never commit).
+
+---
+
+## 5. Spike `#55` Verification Findings (`2026-12-21`)
+
+Validated cleanly on the target VPS host (**Ubuntu 24.04.5 LTS `aarch64`**, **Python 3.12.3**) inside an isolated `services/voice-caller/.venv` with **zero additional OS `apt` packages** (no system `ffmpeg` or `ffprobe` needed) and zero impact on Node.js `tgsync.service`.
+
+### Verified Pinned Stack (`services/voice-caller/pyproject.toml`)
+| Package | Pinned Version | Role & Verification Notes |
+| :--- | :---: | :--- |
+| `py-tgcalls` | `3.0.1` | High-level async VoIP controller with built-in 1-on-1 P2P signaling (`Telethon` backend). |
+| `ntgcalls` | `3.0.7` | Native C++/WebRTC binding; prebuilt `cp312-manylinux_2_28_aarch64` wheel loads cleanly (`min_layer=92`, WebRTC libs `8.0.0–13.0.0`). |
+| `telethon` | `1.46.0` | Actively maintained MTProto userbot client officially supported by `py-tgcalls` (`Pyrogram 2.0.106` is abandoned and incompatible with Python 3.12). |
+| `edge-tts` | `7.4.2` | Free Microsoft Neural TTS; live-verified `ru-RU-SvetlanaNeural` and `uk-UA-PolinaNeural` (~3.4–4.5s synthesis latency, pre-synthesized 15–30s ahead). Requires bounded retry (`max_attempts=3`) for occasional transient WS close code `1006` (`ConnectionClosedBeforeAudio`). |
+| `av` (PyAV) | `19.1.0` | In-process MP3 → 48kHz mono s16le PCM decoder with prebuilt `cp312-abi3-manylinux_2_28_aarch64` wheel (27.9 MB vs `imageio-ffmpeg`'s 61 MB binary + subprocess cost; 7–21ms decode, bit-for-bit identical to `ffmpeg`). |
+
+### Verified 1-on-1 P2P Call Signaling & Zero-FFmpeg Audio Flow
+1. **Why raw `Stream(MediaSource.FILE)` instead of `MediaStream`:** `pytgcalls.types.MediaStream(path)` invokes external `ffprobe` and `ffmpeg` subprocesses (`MediaSource.SHELL`), which fail when system `ffmpeg` is absent. Passing `pytgcalls.types.raw.Stream(microphone=AudioStream(ntgcalls.MediaSource.FILE, pcm_path, AudioParameters(bitrate=48000, channels=1)))` feeds pre-decoded raw PCM directly into `ntgcalls` with zero subprocesses.
+2. **PyAV Plane-Alignment Slicing Invariant:** FFmpeg aligns decoded audio plane buffers in memory; reading `bytes(frame.planes[0])[:frame.samples * nb_channels * 2]` eliminates trailing alignment padding (20 KB+ per clip) and guarantees bit-for-bit parity with `ffmpeg` (`0`-byte diff).
+3. **P2P Call State Machine (`PyTgCalls` + `Telethon`):**
+   - `await calls.play(target_user_id, raw_stream, config=CallConfig(timeout=35))` detects `target_user_id > 0` as a 1-on-1 P2P call.
+   - Internally executes: `get_dhc()` → `ntgcalls.create_p2p_call()` → `set_stream_sources(CAPTURE, MediaDescription)` → `init_exchange()` → MTProto `phone.RequestCall` → awaits `UpdatePhoneCall(PhoneCallAccepted)` (raises `TimedOutAnswer` + `discard_call` on 35s ring timeout) → `exchange_keys()` → `phone.ConfirmCall` → `connect_p2p()` → streams pre-built 2× repeated PCM → emits `StreamEnded(StreamEnded.Type.AUDIO)` → `await calls.leave_call(target_user_id)` (`ntgcalls.stop()` + `phone.DiscardCall`).

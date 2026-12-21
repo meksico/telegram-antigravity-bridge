@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tg-voice-caller"
+version = "0.1.0"
+description = "Isolated Python 3.12 MTProto P2P VoIP voice reminder sidecar for telegram-antigravity-bridge"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # Verified on Ubuntu 24.04 aarch64 + Python 3.12.3 in Spike #55 (REQ-CALL-001, REQ-CALL-003)
+    "py-tgcalls==3.0.1",
+    "ntgcalls==3.0.7",
+    "telethon==1.46.0",
+    "edge-tts==7.4.2",
+    # PyAV bundles FFmpeg C libs as an aarch64/x86_64 wheel; removes OS ffmpeg/ffprobe dependency.
+    "av==19.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0,<9.0",
+    "pytest-asyncio>=0.24,<1.0",
+    "ruff>=0.8",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]

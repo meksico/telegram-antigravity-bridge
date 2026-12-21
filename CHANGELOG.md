@@ -4,6 +4,11 @@ All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are
 
 ## [Unreleased]
 
+### Verified / Scaffolded
+- **Voice Reminder Caller Compatibility Spike (`#55`, `REQ-CALL-001`, `REQ-CALL-003`):**
+  - Verified isolated Python 3.12.3 (`aarch64`) sidecar stack (`py-tgcalls==3.0.1`, `ntgcalls==3.0.7`, `telethon==1.46.0`, `edge-tts==7.4.2`, `av==19.1.0`) under `services/voice-caller/` with zero extra OS packages (`ffmpeg`/`ffprobe` not required) and zero impact on `tgsync.service`.
+  - Added `services/voice-caller/pyproject.toml`, `src/tg_voice_caller/audio.py` (exact plane-sliced PyAV MP3→48kHz s16le PCM decoder + 2× repetition pause builder + `edge-tts` RU/UA helper), smoke tests (`tests/test_spike_voip_tts.py`), and documented verified P2P signaling & pinned versions in [docs/adr/ADR-001-telegram-voice-reminder-caller.md](docs/adr/ADR-001-telegram-voice-reminder-caller.md).
+
 ### Planned / Documented
 - **Telegram Voice Reminder Caller (`v2.19.0`, Epic `#53`, `REQ-CALL-001..004`):**
   - Added architectural decision record [docs/adr/ADR-001-telegram-voice-reminder-caller.md](docs/adr/ADR-001-telegram-voice-reminder-caller.md) documenting the VoIP/messenger deep-research comparison matrix, isolated Python 3.12 Hexagonal sidecar design (`services/voice-caller/`), anti-spam guardrails, and Stage 0 eSIM warm-up runbook.
