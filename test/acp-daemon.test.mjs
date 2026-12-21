@@ -2626,6 +2626,7 @@ test('REQ-CALL-004 (#60): zero-LLM /remind schedules, cancels via inline button,
       tgClient: tg,
       acpClient: acp,
       remindClient: mockRemind,
+      inspectCallerService: () => ({ installed: true, active: true, state: 'active' }),
     });
 
     // 1. BOT_COMMANDS includes remind
@@ -2712,6 +2713,13 @@ test('REQ-CALL-004 (#60): zero-LLM /remind schedules, cancels via inline button,
       text: '/help',
     });
     assert.ok(tg.sent.at(-1).html.includes('/remind'));
+
+    await ctrl.handleMessage({
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: '/status',
+    });
+    assert.ok(tg.sent.at(-1).html.includes('<b>Caller Service:</b> <code>✅ active</code>'));
 
     assert.equal(acp.calls.prompt.length, 0, 'Zero ACP prompts across entire /remind lifecycle');
   } finally {

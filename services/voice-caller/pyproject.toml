@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tg-voice-caller"
-version = "0.4.0"
+version = "0.4.1"
 description = "Isolated Python 3.12 MTProto P2P VoIP voice reminder sidecar for telegram-antigravity-bridge"
 requires-python = ">=3.12,<3.13"
 dependencies = [

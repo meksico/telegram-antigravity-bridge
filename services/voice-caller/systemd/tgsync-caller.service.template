@@ -8,6 +8,7 @@
 Description=TgSync Voice Reminder Caller Sidecar (Isolated Python MTProto P2P VoIP)
 After=network-online.target
 Wants=network-online.target
+OnFailure=tgsync-alert@%n.service
 
 [Service]
 Type=simple

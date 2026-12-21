@@ -73,9 +73,9 @@ Telegram User (Mobile / Desktop — No Laptop / No SSH)
 
 ---
 
-## 5. Planned Sidecar Architecture: Telegram Voice Reminder Caller (`v2.19.0`, Epic `#53`)
+## 5. Sidecar Architecture: Telegram Voice Reminder Caller (`v2.20.0`, Epic `#53`) & Unified Systemd Stack (`v2.21.0`, `#69`)
 
-To support outbound **1-on-1 Telegram voice reminder calls** (`REQ-CALL-001..004`, see [ADR-001](docs/adr/ADR-001-telegram-voice-reminder-caller.md)) without introducing C++/WebRTC runtime dependencies into the Node.js `tgsync.service` host, the caller will run as an isolated **Python 3.12 Hexagonal sidecar** under `services/voice-caller/` managed by its own `systemd --user` unit (`tgsync-caller.service`):
+To support outbound **1-on-1 Telegram voice reminder calls** (`REQ-CALL-001..004`, see [ADR-001](docs/adr/ADR-001-telegram-voice-reminder-caller.md)) without introducing C++/WebRTC runtime dependencies into the Node.js `tgsync.service` host, the caller runs as an isolated **Python 3.12 Hexagonal sidecar** under `services/voice-caller/` managed by its own `systemd --user` unit (`tgsync-caller.service`) and softly coupled to `tgsync.service` (`REQ-OPS-001`):
 
 ```text
 Telegram User ("Позвони через 5 мин, проверь воду" / /remind)
@@ -90,7 +90,7 @@ Telegram User ("Позвони через 5 мин, проверь воду" / /
                                                                   [RateLimitPolicy (whitelist, 120s cooldown, 30/day)]
                                                                                 │
                                                            ┌────────────────────┴────────────────────┐
-                                                           ▼ (T-20s pre-synth)                       ▼ (T=0)
+                                                           ▼ (T-25s pre-synth)                       ▼ (T=0)
                                                  [EdgeTtsAdapter (RU/UA)] ──PCM──► [TelegramP2PCallAdapter (MTProto + ntgcalls)]
                                                                                                      │
                                                                                       ┌──────────────┴──────────────┐
@@ -100,3 +100,4 @@ Telegram User ("Позвони через 5 мин, проверь воду" / /
 
 - **Decoupled Transport Port (`CallTransport`):** Isolates Telegram MTProto/WebRTC signaling from scheduling and anti-spam logic so alternative transports (e.g., Linphone SIP-to-SIP or Pushover Emergency) can be swapped in without modifying domain rules.
 - **Fail-Closed Isolation:** `.env` (`TG_API_ID`, `TG_API_HASH`, `TARGET_USER_ID`, `FALLBACK_BOT_TOKEN`) and the dedicated eSIM `.session` file stay untracked inside `services/voice-caller/.state/` (`chmod 600`/`700`), strictly isolated from the main Node.js daemon.
+- **Unified Stack Coupling & Out-of-Band Failure Alerting (`REQ-OPS-001`, `#69`):** `tgsync.service` declares `Wants=network-online.target tgsync-caller.service` (bringing up the optional caller on boot/start without coupling failure domains) and both units declare `OnFailure=tgsync-alert@%n.service`. The independent oneshot `tgsync-alert@.service` executes `bin/tgsync.mjs service-alert %i` to send secret-redacted, cooldown-throttled Telegram alerts even when `tgsync.service` itself is down, complemented by an in-daemon `createServiceWatchdog` alerting on `tgsync-caller.service` drop/recovery.

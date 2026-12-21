@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CALLER_SERVICE_NAME: str = "tgsync-caller.service"
+ALERT_ON_FAILURE_UNIT: str = "tgsync-alert@%n.service"
 _DEFAULT_SERVICE_ROOT: Path = Path(__file__).resolve().parents[2]
 
 ExecCallable = Callable[..., subprocess.CompletedProcess[str]]
@@ -99,6 +100,7 @@ def generate_systemd_unit(
         "Description=TgSync Voice Reminder Caller Sidecar (Isolated Python MTProto P2P VoIP)",
         "After=network-online.target",
         "Wants=network-online.target",
+        f"OnFailure={ALERT_ON_FAILURE_UNIT}",
         "",
         "[Service]",
         "Type=simple",

@@ -65,7 +65,7 @@ def _encode_synthetic_mp3(duration_seconds: float = 0.5, freq_hz: float = 440.0)
 
 def test_voip_and_tts_stack_imports_and_protocol() -> None:
     """Verify pinned wheels load cleanly on Python 3.12 and NTgCalls initializes (#55)."""
-    assert __version__ == "0.4.0"
+    assert __version__ == "0.4.1"
     assert ntgcalls.__version__ == "3.0.7"
     assert pytgcalls.__version__ == "3.0.1"
     assert telethon.__version__ == "1.46.0"

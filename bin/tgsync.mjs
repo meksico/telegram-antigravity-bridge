@@ -55,9 +55,11 @@ import {
 } from '../src/runtime.mjs';
 import { listTopicBindings, resolveWorkspaceInput } from '../src/session-store.mjs';
 import {
+  inspectCallerSystemdService,
   inspectSystemdService,
   installSystemdService,
   resolveExecutable,
+  sendServiceFailureAlert,
   uninstallSystemdService,
 } from '../src/service.mjs';
 import {
@@ -103,8 +105,10 @@ Primary Commands (v2.10 ACP-First, Zero-SSH):
   limits [--json]               Show live Antigravity model quotas & reset timers (zero LLM tokens)
   send-file <path> [options]    Send a workspace/tmp/artifact file, image, audio or video to Telegram
   local-api <subcommand>        Local Bot API ops (status, up, down, restart, logs, prune, logout, generate-*)
-  install-service               Install & enable reboot-safe systemd --user service (Linux)
-  uninstall-service             Stop & remove systemd --user service
+  install-service               Install & enable reboot-safe systemd --user service (Linux, + alert unit)
+  uninstall-service             Stop & remove systemd --user service (+ alert unit)
+  service-alert <unit> [--dry-run] [--force]
+                                Send a rate-limited Telegram failure alert for a systemd unit (used by OnFailure=)
   topics [list|bind|migrate|setup|clear]  Manage global registry & Telegram topic routing
   --version                     Print TgSync version
 
@@ -599,6 +603,7 @@ async function runStatus() {
         : '⏸ Not running (start with `npm run daemon` or `npm run install-service`)'
     }`
   );
+  const callerServiceStatus = inspectCallerSystemdService();
   console.log(
     `Systemd Service: ${
       serviceStatus.active
@@ -606,6 +611,15 @@ async function runStatus() {
         : serviceStatus.installed
           ? `⏸ Installed (${serviceStatus.state}, ${serviceStatus.unitPath})`
           : 'Not installed (run `npm run install-service` for reboot-safe operation)'
+    }`
+  );
+  console.log(
+    `Caller Service : ${
+      callerServiceStatus.active
+        ? `✅ Active (${callerServiceStatus.unitPath})`
+        : callerServiceStatus.installed
+          ? `⚠️ Stopped (${callerServiceStatus.state}, ${callerServiceStatus.unitPath})`
+          : 'Not installed (optional: `services/voice-caller/.venv/bin/tg-remind service install`)'
     }`
   );
   console.log(`ACP Sessions   : ${acpBindings.length} bound chat/topic(s)`);
@@ -1325,6 +1339,7 @@ async function main() {
       const cfg = loadConfig();
       const res = installSystemdService({ agyBin: cfg.acp?.agyBin || 'agy' });
       console.log(`✅ Wrote systemd user service: ${res.unitPath}`);
+      console.log(`✅ Wrote failure alert unit  : ${res.alertUnitPath}`);
       if (res.systemctlActive) {
         console.log('✅ Enabled and started tgsync.service via systemctl --user');
       } else if (res.systemctlError) {
@@ -1341,6 +1356,35 @@ async function main() {
         console.log(`✅ Stopped and removed systemd user service (${res.unitPath})`);
       } else {
         console.log(`ℹ️ Service file not present (${res.unitPath})`);
+      }
+      if (res.alertRemoved) {
+        console.log(`✅ Removed failure alert unit (${res.alertUnitPath})`);
+      }
+      break;
+    }
+
+    case 'service-alert': {
+      const unitName = args.find((a) => !a.startsWith('-')) || '';
+      if (!unitName) {
+        console.error('Usage: node bin/tgsync.mjs service-alert <unit-name> [--dry-run] [--force]');
+        process.exit(2);
+      }
+      const dryRun = args.includes('--dry-run');
+      const force = args.includes('--force');
+      const cfg = loadConfig();
+      const res = await sendServiceFailureAlert({
+        unitName,
+        config: cfg,
+        dryRun,
+        force,
+      });
+      if (dryRun) {
+        console.log(`🔍 Dry-run service alert for ${res.unitName}:`);
+        console.log(res.html);
+      } else if (res.sent) {
+        console.log(`✅ Sent Telegram failure alert for ${res.unitName}`);
+      } else {
+        console.log(`ℹ️ Alert skipped for ${res.unitName} (${res.reason})`);
       }
       break;
     }
