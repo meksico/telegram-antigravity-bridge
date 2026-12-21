@@ -169,3 +169,21 @@ npm run setup-topics          # Configure a Telegram Forum Group or Bot Threaded
 npm run uninstall-hook        # Remove legacy hooks from ~/.gemini/config/hooks.json
 npm test                      # Run full unit & integration test suite
 ```
+
+---
+
+## Voice Reminder Caller Sidecar (`services/voice-caller`, `REQ-CALL-001..002`)
+
+An isolated Python 3.12 Hexagonal sidecar (`tg-voice-caller`) for scheduling and dry-running Telegram P2P voice reminders without affecting the zero-dependency Node.js `tgsync.service`:
+
+```bash
+cd services/voice-caller
+cp .env.example .env && chmod 600 .env   # set TARGET_USER_ID (and optional FALLBACK_BOT_TOKEN)
+.venv/bin/tg-remind add --in 5m --text "Перевір воду" --lang uk
+.venv/bin/tg-remind add --at 18:30 --text "Позвони маме" --lang ru
+.venv/bin/tg-remind list
+.venv/bin/tg-remind cancel <id>
+.venv/bin/tg-remind dry-run --text "Тест нагадування" --lang uk
+.venv/bin/pytest -v
+```
+

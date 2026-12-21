@@ -1,5 +1,5 @@
 """Isolated Python 3.12 Telegram P2P voice reminder sidecar (`REQ-CALL-001..004`)."""
 
-__version__: str = "0.1.0"
+__version__: str = "0.2.0"
 
 __all__ = ["__version__"]
