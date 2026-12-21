@@ -4,5 +4,16 @@ config.local.json
 node_modules/
 .DS_Store
 
+# Python sidecar (services/voice-caller)
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+services/voice-caller/.env
+services/voice-caller/.state/
+services/voice-caller/*.session*
+
 # WBS telemetry local session watermark
 .wbs/.active_watermark.json
