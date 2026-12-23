@@ -953,12 +953,16 @@ function formatUploadTimestamp(nowMs = Date.now()) {
 export function extractTelegramUploadAttachment(msg, nowMs = Date.now()) {
   if (!msg || typeof msg !== 'object') return null;
   const ts = formatUploadTimestamp(nowMs);
+  const msgSuffix =
+    msg.message_id != null && String(msg.message_id).trim() !== ''
+      ? `_${String(msg.message_id).trim()}`
+      : '';
 
   if (msg.document?.file_id) {
     return {
       kind: 'document',
       fileId: String(msg.document.file_id),
-      fileName: String(msg.document.file_name || `document_${ts}`),
+      fileName: String(msg.document.file_name || `document_${ts}${msgSuffix}`),
       mimeType: String(msg.document.mime_type || 'application/octet-stream'),
       fileSize: Number(msg.document.file_size ?? 0) || 0,
     };
@@ -968,7 +972,7 @@ export function extractTelegramUploadAttachment(msg, nowMs = Date.now()) {
     return {
       kind: 'video',
       fileId: String(msg.video.file_id),
-      fileName: String(msg.video.file_name || `video_${ts}.mp4`),
+      fileName: String(msg.video.file_name || `video_${ts}${msgSuffix}.mp4`),
       mimeType: String(msg.video.mime_type || 'video/mp4'),
       fileSize: Number(msg.video.file_size ?? 0) || 0,
     };
@@ -978,7 +982,7 @@ export function extractTelegramUploadAttachment(msg, nowMs = Date.now()) {
     return {
       kind: 'video_note',
       fileId: String(msg.video_note.file_id),
-      fileName: `video_note_${ts}.mp4`,
+      fileName: `video_note_${ts}${msgSuffix}.mp4`,
       mimeType: 'video/mp4',
       fileSize: Number(msg.video_note.file_size ?? 0) || 0,
     };
@@ -988,7 +992,7 @@ export function extractTelegramUploadAttachment(msg, nowMs = Date.now()) {
     return {
       kind: 'animation',
       fileId: String(msg.animation.file_id),
-      fileName: String(msg.animation.file_name || `animation_${ts}.mp4`),
+      fileName: String(msg.animation.file_name || `animation_${ts}${msgSuffix}.mp4`),
       mimeType: String(msg.animation.mime_type || 'video/mp4'),
       fileSize: Number(msg.animation.file_size ?? 0) || 0,
     };
@@ -998,7 +1002,7 @@ export function extractTelegramUploadAttachment(msg, nowMs = Date.now()) {
     return {
       kind: 'audio',
       fileId: String(msg.audio.file_id),
-      fileName: String(msg.audio.file_name || `audio_${ts}.mp3`),
+      fileName: String(msg.audio.file_name || `audio_${ts}${msgSuffix}.mp3`),
       mimeType: String(msg.audio.mime_type || 'audio/mpeg'),
       fileSize: Number(msg.audio.file_size ?? 0) || 0,
     };
@@ -1008,7 +1012,7 @@ export function extractTelegramUploadAttachment(msg, nowMs = Date.now()) {
     return {
       kind: 'voice',
       fileId: String(msg.voice.file_id),
-      fileName: `voice_${ts}.ogg`,
+      fileName: `voice_${ts}${msgSuffix}.ogg`,
       mimeType: String(msg.voice.mime_type || 'audio/ogg'),
       fileSize: Number(msg.voice.file_size ?? 0) || 0,
     };
@@ -1020,7 +1024,7 @@ export function extractTelegramUploadAttachment(msg, nowMs = Date.now()) {
       return {
         kind: 'photo',
         fileId: String(best.file_id),
-        fileName: `photo_${ts}.jpg`,
+        fileName: `photo_${ts}${msgSuffix}.jpg`,
         mimeType: 'image/jpeg',
         fileSize: Number(best.file_size ?? 0) || 0,
       };

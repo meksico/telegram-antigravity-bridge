@@ -29,6 +29,9 @@
     "streamNativeDraft": true,
     "streamThrottleMs": 400,
     "streamMinChars": 1,
+    "mediaGroupDebounceMs": 800,
+    "mediaGroupMaxWaitMs": 4000,
+    "mediaGroupMaxItems": 10,
     "pollTimeoutSeconds": 10
   },
   "voice": {

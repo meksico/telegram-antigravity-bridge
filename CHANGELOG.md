@@ -2,6 +2,15 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
+## [2.26.0] — 2026-12-23
+
+### Added
+- **Universal Telegram `media_group_id` Album Coalescing & Multi-Image Support (`REQ-ACP-031`):**
+  - Added `src/media-group.mjs` (`extractMediaGroupId`, `extractTelegramPhoto`, `classifyMediaGroupMessage`, `sortMediaGroupMessages`, `combineMediaGroupCaptions`, `buildMediaGroupPromptBlocks`) supporting compressed photos, uncompressed image/PDF/text documents, videos, audio, and mixed albums.
+  - Wired non-blocking album buffering in `src/acp-daemon.mjs` (`acp.mediaGroupDebounceMs=800`, `acp.mediaGroupMaxWaitMs=4000`, `acp.mediaGroupMaxItems=10`; `TGSYNC_ACP_MEDIA_GROUP_*` env overrides) with session pre-warming, bounded parallel downloads (`4`), partial-rejection warnings, single-turn delivery with exact-path `read_file` auto-approval & cleanup, busy-warning deduplication, and clean `/cancel` / `shutdown()` cancellation.
+  - Preserved zero-LLM `/files` reply-to-navigator routing across entire albums and appended `_${message_id}` to fallback filenames in `src/file-navigator.mjs` to eliminate same-second album collisions.
+  - Added unit and controller tests in `test/media-group.test.mjs`, `test/acp-daemon.test.mjs`, and `test/file-navigator.test.mjs`.
+
 ## [2.25.0] — 2026-12-21
 
 ### Added
