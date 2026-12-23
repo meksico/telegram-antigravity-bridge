@@ -357,6 +357,20 @@ test('REQ-ACP-022: upload filename sanitization, sensitive target blocking, and 
     });
     assert.equal(extractedPhoto.kind, 'photo');
     assert.equal(extractedPhoto.fileId, 'large');
+
+    // REQ-ACP-031: Album photos sharing the same timestamp get unique names when message_id differs
+    const sameTs = Date.UTC(2026, 11, 23, 8, 0, 0);
+    const albumPhoto1 = extractTelegramUploadAttachment(
+      { message_id: 501, photo: [{ file_id: 'p1', file_size: 100 }] },
+      sameTs
+    );
+    const albumPhoto2 = extractTelegramUploadAttachment(
+      { message_id: 502, photo: [{ file_id: 'p2', file_size: 100 }] },
+      sameTs
+    );
+    assert.equal(albumPhoto1.fileName, 'photo_20261223_080000_501.jpg');
+    assert.equal(albumPhoto2.fileName, 'photo_20261223_080000_502.jpg');
+    assert.notEqual(albumPhoto1.fileName, albumPhoto2.fileName);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

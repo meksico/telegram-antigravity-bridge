@@ -15,6 +15,11 @@ import {
   normalizeMarkdownFileMode,
 } from './markdown.mjs';
 import {
+  DEFAULT_MEDIA_GROUP_DEBOUNCE_MS,
+  DEFAULT_MEDIA_GROUP_MAX_ITEMS,
+  DEFAULT_MEDIA_GROUP_MAX_WAIT_MS,
+} from './media-group.mjs';
+import {
   DEFAULT_OUTBOUND_MAX_BYTES,
   DEFAULT_OUTBOUND_MAX_FILES_PER_TURN,
   OUTBOUND_MAX_FILES_CEILING,
@@ -46,7 +51,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.25.0';
+export const APP_VERSION = '2.26.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -411,6 +416,9 @@ export function loadConfig(overrides = {}) {
     streamNativeDraft: true,
     streamThrottleMs: 400,
     streamMinChars: 1,
+    mediaGroupDebounceMs: DEFAULT_MEDIA_GROUP_DEBOUNCE_MS,
+    mediaGroupMaxWaitMs: DEFAULT_MEDIA_GROUP_MAX_WAIT_MS,
+    mediaGroupMaxItems: DEFAULT_MEDIA_GROUP_MAX_ITEMS,
     pollTimeoutSeconds: 10,
     ...(defaultCfg.acp ?? {}),
     ...(localCfg.acp ?? {}),
@@ -503,6 +511,33 @@ export function loadConfig(overrides = {}) {
   acp.streamMinChars = Number.isInteger(parsedStreamMinChars)
     ? Math.min(500, Math.max(1, parsedStreamMinChars))
     : 1;
+
+  const parsedMediaGroupDebounce = Number.parseInt(
+    getEnv('TGSYNC_ACP_MEDIA_GROUP_DEBOUNCE_MS') ||
+      String(acp.mediaGroupDebounceMs ?? DEFAULT_MEDIA_GROUP_DEBOUNCE_MS),
+    10
+  );
+  acp.mediaGroupDebounceMs = Number.isInteger(parsedMediaGroupDebounce)
+    ? Math.min(5000, Math.max(20, parsedMediaGroupDebounce))
+    : DEFAULT_MEDIA_GROUP_DEBOUNCE_MS;
+
+  const parsedMediaGroupMaxWait = Number.parseInt(
+    getEnv('TGSYNC_ACP_MEDIA_GROUP_MAX_WAIT_MS') ||
+      String(acp.mediaGroupMaxWaitMs ?? DEFAULT_MEDIA_GROUP_MAX_WAIT_MS),
+    10
+  );
+  acp.mediaGroupMaxWaitMs = Number.isInteger(parsedMediaGroupMaxWait)
+    ? Math.min(15_000, Math.max(Math.max(acp.mediaGroupDebounceMs, 200), parsedMediaGroupMaxWait))
+    : Math.max(acp.mediaGroupDebounceMs, DEFAULT_MEDIA_GROUP_MAX_WAIT_MS);
+
+  const parsedMediaGroupMaxItems = Number.parseInt(
+    getEnv('TGSYNC_ACP_MEDIA_GROUP_MAX_ITEMS') ||
+      String(acp.mediaGroupMaxItems ?? DEFAULT_MEDIA_GROUP_MAX_ITEMS),
+    10
+  );
+  acp.mediaGroupMaxItems = Number.isInteger(parsedMediaGroupMaxItems)
+    ? Math.min(20, Math.max(2, parsedMediaGroupMaxItems))
+    : DEFAULT_MEDIA_GROUP_MAX_ITEMS;
 
   const voice = {
     enabled: true,

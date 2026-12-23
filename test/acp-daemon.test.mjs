@@ -3437,3 +3437,328 @@ test('REQ-ACP-030: 1-slot warm STT pool reuses pre-warmed clean session immediat
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });
+
+test('REQ-ACP-031: universal Telegram media_group_id album coalescing (photos, uncompressed docs, mixed, partial reject, busy dedup, cancel, maxItems & /files)', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-mg-state-'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-mg-ws-'));
+  try {
+    const fileMap = {
+      'p-1': Buffer.from('img-bytes-1'),
+      'p-2': Buffer.from('img-bytes-2'),
+      'p-3': Buffer.from('img-bytes-3'),
+      'doc-png-a': Buffer.from('png-bytes-a'),
+      'doc-png-b': Buffer.from('png-bytes-b'),
+      'vid-1': Buffer.from('mp4-bytes-1'),
+    };
+    const tg = createMockTgClient();
+    tg.getFile = async ({ fileId }) => ({ file_path: `files/${fileId}` });
+    tg.downloadFileBuffer = async ({ filePath }) => {
+      const id = filePath.replace(/^files\//, '');
+      if (!(id in fileMap)) throw new Error(`missing ${id}`);
+      return fileMap[id];
+    };
+
+    const acp = createMockAcpClient();
+    acp.agentCapabilities = { promptCapabilities: { image: true, audio: true } };
+    let promptGate = null;
+    acp.prompt = async (params) => {
+      acp.calls.prompt.push(params);
+      if (promptGate) {
+        await promptGate;
+      }
+      return { stopReason: 'end_turn' };
+    };
+
+    const config = {
+      version: '2.26.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '777',
+      allowedUserIds: ['777'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        verbosity: 'quiet',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+        streamEnabled: false,
+        mediaGroupDebounceMs: 25,
+        mediaGroupMaxWaitMs: 300,
+        mediaGroupMaxItems: 4,
+      },
+      video: { enabled: true, maxBytes: 20 * 1024 * 1024, maxDurationSeconds: 300 },
+      document: {
+        enabled: true,
+        maxBytes: 20 * 1024 * 1024,
+        allowedExtensions: [],
+        blockedExtensions: ['.exe'],
+      },
+      files: { enabled: true, allowedRoots: [tmpWs] },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+    });
+
+    const waitTurnDone = async () => {
+      for (let i = 0; i < 100 && ctrl._internal.activeTurns.size > 0; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    // 1. 3-photo compressed album arriving out-of-order -> 1 ACP turn with ordered image blocks
+    const r1 = await ctrl.handleMessage({
+      message_id: 12,
+      media_group_id: 'alb-photos',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      photo: [{ file_id: 'p-3' }],
+    });
+    const r2 = await ctrl.handleMessage({
+      message_id: 10,
+      media_group_id: 'alb-photos',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      photo: [{ file_id: 'p-1' }],
+      caption: 'Compare all three',
+    });
+    const r3 = await ctrl.handleMessage({
+      message_id: 11,
+      media_group_id: 'alb-photos',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      photo: [{ file_id: 'p-2' }],
+    });
+    assert.equal(r1.buffered, true);
+    assert.equal(r2.count, 2);
+    assert.equal(r3.count, 3);
+    const flush1 = await r3.flushPromise;
+    await waitTurnDone();
+
+    assert.equal(flush1.started, true);
+    assert.equal(flush1.inlineImageCount, 3);
+    assert.equal(acp.calls.prompt.length, 1);
+    const photoPrompt = acp.calls.prompt[0].prompt;
+    assert.equal(photoPrompt.length, 4);
+    assert.equal(photoPrompt[0].data, Buffer.from('img-bytes-1').toString('base64'));
+    assert.equal(photoPrompt[1].data, Buffer.from('img-bytes-2').toString('base64'));
+    assert.equal(photoPrompt[2].data, Buffer.from('img-bytes-3').toString('base64'));
+    assert.equal(photoPrompt[3].text, 'Compare all three');
+    assert.equal(tg.sent.filter((m) => m.html.includes('already running')).length, 0);
+
+    // 2. 2 uncompressed PNG document album -> 1 turn, both paths auto-approved for read_file & cleaned up
+    const d1 = await ctrl.handleMessage({
+      message_id: 21,
+      media_group_id: 'alb-docs',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      document: { file_id: 'doc-png-a', file_name: 'a.png', mime_type: 'image/png', file_size: 11 },
+    });
+    const d2 = await ctrl.handleMessage({
+      message_id: 22,
+      media_group_id: 'alb-docs',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      document: { file_id: 'doc-png-b', file_name: 'b.png', mime_type: 'image/png', file_size: 11 },
+    });
+    let releaseDocTurn;
+    promptGate = new Promise((resolve) => {
+      releaseDocTurn = resolve;
+    });
+    const flushDocs = await d2.flushPromise;
+    assert.equal(flushDocs.stagedCount, 2);
+    const activeDocTurn = ctrl._internal.activeTurns.values().next().value;
+    const stagedPaths = Array.from(activeDocTurn.stagedMediaPaths);
+    assert.equal(stagedPaths.length, 2);
+    for (const sp of stagedPaths) {
+      assert.ok(fs.existsSync(sp), `staged path must exist during turn: ${sp}`);
+      await acp.triggerPermission({
+        id: `perm-${path.basename(sp)}`,
+        method: 'session/request_permission',
+        params: {
+          sessionId: activeDocTurn.sessionId,
+          toolCall: { name: 'read_file', kind: 'read', args: { Path: sp } },
+          options: [
+            { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      });
+      assert.equal(acp.calls.respondPermission.at(-1).payload.optionId, 'allow');
+    }
+
+    // 3. Busy dedup while doc turn is active -> exactly 1 busy notice for a 3-photo album
+    const busyCountBefore = tg.sent.filter((m) => m.html.includes('already running')).length;
+    const b1 = await ctrl.handleMessage({
+      message_id: 30,
+      media_group_id: 'alb-busy',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      photo: [{ file_id: 'p-1' }],
+    });
+    const b2 = await ctrl.handleMessage({
+      message_id: 31,
+      media_group_id: 'alb-busy',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      photo: [{ file_id: 'p-2' }],
+    });
+    const b3 = await ctrl.handleMessage({
+      message_id: 32,
+      media_group_id: 'alb-busy',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      photo: [{ file_id: 'p-3' }],
+    });
+    assert.equal(b1.reason, 'busy');
+    assert.equal(b2.reason, 'busy_dedup');
+    assert.equal(b3.reason, 'busy_dedup');
+    assert.equal(
+      tg.sent.filter((m) => m.html.includes('already running')).length - busyCountBefore,
+      1,
+      'Must emit only ONE busy warning per rejected album'
+    );
+
+    releaseDocTurn();
+    promptGate = null;
+    await waitTurnDone();
+    for (const sp of stagedPaths) {
+      assert.equal(fs.existsSync(sp), false, `staged doc must be cleaned up: ${sp}`);
+    }
+    void d1;
+
+    // 4. Mixed photo + video album
+    const m1 = await ctrl.handleMessage({
+      message_id: 40,
+      media_group_id: 'alb-mixed',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      photo: [{ file_id: 'p-1' }],
+    });
+    const m2 = await ctrl.handleMessage({
+      message_id: 41,
+      media_group_id: 'alb-mixed',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      video: { file_id: 'vid-1', file_name: 'clip.mp4', mime_type: 'video/mp4', duration: 5 },
+    });
+    const flushMixed = await m2.flushPromise;
+    await waitTurnDone();
+    assert.equal(flushMixed.inlineImageCount, 1);
+    assert.equal(flushMixed.stagedCount, 1);
+    const mixedPrompt = acp.calls.prompt.at(-1).prompt;
+    assert.equal(mixedPrompt[0].type, 'image');
+    assert.match(mixedPrompt[1].text, /1 inline image\(s\) and 1 staged file\(s\)/);
+    assert.match(mixedPrompt[1].text, /clip\.mp4/);
+    void m1;
+
+    // 5. Partial rejection (1 valid PNG + 1 blocked .exe) -> warning + turn still launches
+    const pr1 = await ctrl.handleMessage({
+      message_id: 50,
+      media_group_id: 'alb-partial',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      document: { file_id: 'doc-png-a', file_name: 'ok.png', mime_type: 'image/png', file_size: 11 },
+    });
+    const pr2 = await ctrl.handleMessage({
+      message_id: 51,
+      media_group_id: 'alb-partial',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      document: { file_id: 'bad-exe', file_name: 'virus.exe', mime_type: 'application/x-msdownload', file_size: 99 },
+    });
+    const flushPartial = await pr2.flushPromise;
+    await waitTurnDone();
+    assert.equal(flushPartial.started, true);
+    assert.equal(flushPartial.stagedCount, 1);
+    assert.equal(flushPartial.skippedCount, 1);
+    assert.ok(tg.sent.some((m) => m.html.includes('Skipped 1 album item')));
+    void pr1;
+
+    // 6. /cancel during debounce window -> 0 turns launched
+    const promptsBeforeCancel = acp.calls.prompt.length;
+    const c1 = await ctrl.handleMessage({
+      message_id: 60,
+      media_group_id: 'alb-cancel',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      photo: [{ file_id: 'p-1' }],
+    });
+    await ctrl.handleMessage({
+      message_id: 61,
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: '/cancel',
+    });
+    const cancelledRes = await c1.flushPromise;
+    assert.equal(cancelledRes.reason, 'media_group_cancelled');
+    assert.equal(acp.calls.prompt.length, promptsBeforeCancel);
+
+    // 7. mediaGroupMaxItems (4) triggers immediate flush
+    const promptsBeforeCap = acp.calls.prompt.length;
+    let lastCapRes = null;
+    for (let i = 0; i < 4; i += 1) {
+      lastCapRes = await ctrl.handleMessage({
+        message_id: 70 + i,
+        media_group_id: 'alb-cap',
+        from: { id: 777 },
+        chat: { id: 777, type: 'private' },
+        photo: [{ file_id: 'p-1' }],
+      });
+    }
+    const flushCap = await lastCapRes.flushPromise;
+    await waitTurnDone();
+    assert.equal(flushCap.itemCount, 4);
+    assert.equal(acp.calls.prompt.length, promptsBeforeCap + 1);
+
+    // 8. Zero-LLM /files reply-to-navigator album upload (only photo #1 carries reply_to_message)
+    const promptsBeforeFiles = acp.calls.prompt.length;
+    await ctrl.handleMessage({
+      message_id: 80,
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      text: '/files',
+    });
+    const navMsg = tg.sent.at(-1);
+    const f1 = await ctrl.handleMessage({
+      message_id: 81,
+      media_group_id: 'alb-upload',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      reply_to_message: { message_id: navMsg.message_id },
+      photo: [{ file_id: 'p-1', file_size: 11 }],
+    });
+    const f2 = await ctrl.handleMessage({
+      message_id: 82,
+      media_group_id: 'alb-upload',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      photo: [{ file_id: 'p-2', file_size: 11 }],
+    });
+    const f3 = await ctrl.handleMessage({
+      message_id: 83,
+      media_group_id: 'alb-upload',
+      from: { id: 777 },
+      chat: { id: 777, type: 'private' },
+      photo: [{ file_id: 'p-3', file_size: 11 }],
+    });
+    assert.equal(f1.kind, 'file_nav_upload');
+    assert.equal(f2.kind, 'file_nav_upload');
+    assert.equal(f3.kind, 'file_nav_upload');
+    const savedPhotos = fs.readdirSync(tmpWs).filter((n) => /^photo_.*\.jpg$/.test(n));
+    assert.equal(savedPhotos.length, 3, 'All 3 album photos saved with unique filenames');
+    assert.ok(savedPhotos.some((n) => n.endsWith('_81.jpg')));
+    assert.ok(savedPhotos.some((n) => n.endsWith('_82.jpg')));
+    assert.ok(savedPhotos.some((n) => n.endsWith('_83.jpg')));
+    assert.equal(acp.calls.prompt.length, promptsBeforeFiles, 'Zero LLM calls for /files album upload');
+
+    await ctrl.shutdown();
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

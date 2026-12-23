@@ -73,6 +73,16 @@ import {
   shouldSendAsMarkdownFile,
 } from './markdown.mjs';
 import {
+  DEFAULT_MEDIA_GROUP_DEBOUNCE_MS,
+  DEFAULT_MEDIA_GROUP_MAX_ITEMS,
+  DEFAULT_MEDIA_GROUP_MAX_WAIT_MS,
+  buildMediaGroupPromptBlocks,
+  classifyMediaGroupMessage,
+  combineMediaGroupCaptions,
+  extractMediaGroupId,
+  sortMediaGroupMessages,
+} from './media-group.mjs';
+import {
   evaluateSessionEditEligibility,
   evaluateThreeZoneCommandEligibility,
   evaluateThreeZoneReadEligibility,
@@ -416,6 +426,10 @@ export function createAcpTelegramController({
   }
   const topicConfigOptions = new Map(); // topicKey -> latest ACP configOptions[]
   const activeTurns = new Map(); // topicKey -> turn state
+  const pendingMediaGroups = new Map(); // groupKey -> buffer entry (REQ-ACP-031)
+  const activeMediaGroupFlushes = new Map(); // topicKey -> { mediaGroupId, cancelled, cancel }
+  const rejectedMediaGroups = new Map(); // groupKey -> expiresAtMs
+  const fileNavMediaGroupTargets = new Map(); // groupKey -> { uploadTarget, expiresAtMs }
   const inFlightEnsureSession = new Map(); // topicKey -> Promise<sessionInfo> (REQ-ACP-028 dedup)
   const draftUnsupportedChats = new Set(); // chatIds where Telegram rejected sendMessageDraft (REQ-ACP-029)
   let nextStreamDraftId = Math.max(1, Math.floor(Date.now() % 1_000_000_000));
@@ -2164,6 +2178,15 @@ function sanitizeStreamDraftText(rawText) {
     const attachment = extractTelegramUploadAttachment(msg);
     if (!attachment) return null;
 
+    const nowMs = Date.now();
+    for (const [key, entry] of fileNavMediaGroupTargets) {
+      if (!entry || entry.expiresAtMs <= nowMs) {
+        fileNavMediaGroupTargets.delete(key);
+      }
+    }
+    const mediaGroupId = extractMediaGroupId(msg);
+    const groupKey = mediaGroupId ? `${topicKey}:${mediaGroupId}` : '';
+
     let uploadTarget = null;
     if (replyToId != null) {
       const repliedNav = fileNavStore.findNavByMessage(chatId, replyToId);
@@ -2173,6 +2196,18 @@ function sanitizeStreamDraftText(rawText) {
           targetDir: repliedNav.currentDir,
           source: 'reply',
         };
+        if (groupKey) {
+          fileNavMediaGroupTargets.set(groupKey, {
+            uploadTarget,
+            expiresAtMs: nowMs + 30_000,
+          });
+        }
+      }
+    }
+    if (!uploadTarget && groupKey) {
+      const cachedTarget = fileNavMediaGroupTargets.get(groupKey);
+      if (cachedTarget && cachedTarget.expiresAtMs > nowMs && cachedTarget.uploadTarget) {
+        uploadTarget = cachedTarget.uploadTarget;
       }
     }
     if (!uploadTarget) {
@@ -3346,7 +3381,7 @@ function sanitizeStreamDraftText(rawText) {
     };
 
     const topicKey = makeTopicKey(chatId, messageThreadId);
-    if (activeTurns.has(topicKey)) {
+    if (activeTurns.has(topicKey) || activeMediaGroupFlushes.has(topicKey)) {
       cleanupStagedMedia();
       await tgClient.sendMessage({
         chatId,
@@ -3700,7 +3735,7 @@ function sanitizeStreamDraftText(rawText) {
         const lines = [
           `🤖 <b>TgSync v${escapeHtml(APP_VERSION)} — Telegram-Only Antigravity Host</b>`,
           '',
-          'Just type any message, send a photo/video/PDF/document, or record a voice/video note to work in your active Antigravity session.',
+          'Just type any message, send a photo/video/PDF/document (or multi-file album), or record a voice/video note to work in your active Antigravity session.',
           'Antigravity can also send generated files, images, audio, and videos directly back to this chat/topic.',
           'All permissions, next-action options, plans, and replies happen right here.',
           '',
@@ -4066,6 +4101,26 @@ function sanitizeStreamDraftText(rawText) {
       case 'cancel': {
         const turn = activeTurns.get(topicKey);
         const voicePrep = activeVoicePrep.get(topicKey);
+        const mediaFlush = activeMediaGroupFlushes.get(topicKey);
+        let cancelledMediaGroup = false;
+        for (const [groupKey, entry] of pendingMediaGroups) {
+          if (entry.topicKey === topicKey) {
+            clearMediaGroupTimers(entry);
+            entry.cancelled = true;
+            pendingMediaGroups.delete(groupKey);
+            cancelledMediaGroup = true;
+            entry.resolveFlush({
+              handled: true,
+              reason: 'media_group_cancelled',
+              mediaGroupId: entry.mediaGroupId,
+            });
+          }
+        }
+        if (mediaFlush) {
+          mediaFlush.cancelled = true;
+          cancelledMediaGroup = true;
+          await mediaFlush.cancel?.();
+        }
         const topicPerms = Array.from(pendingPermissions.values()).filter((p) => p.topicKey === topicKey);
         for (const perm of topicPerms) {
           await resolvePermissionAction(perm.reqId, { cancelled: true });
@@ -4087,7 +4142,7 @@ function sanitizeStreamDraftText(rawText) {
           await acpClient.cancel({ sessionId: turn.sessionId });
         }
 
-        if (turn || voicePrep) {
+        if (turn || voicePrep || cancelledMediaGroup) {
           await tgClient.sendMessage({
             chatId,
             messageThreadId,
@@ -4106,7 +4161,7 @@ function sanitizeStreamDraftText(rawText) {
       }
 
       case 'new': {
-        if (activeTurns.has(topicKey)) {
+        if (activeTurns.has(topicKey) || activeMediaGroupFlushes.has(topicKey)) {
           await tgClient.sendMessage({
             chatId,
             messageThreadId,
@@ -4139,7 +4194,7 @@ function sanitizeStreamDraftText(rawText) {
 
       case 'fork':
       case 'branch': {
-        if (activeTurns.has(topicKey)) {
+        if (activeTurns.has(topicKey) || activeMediaGroupFlushes.has(topicKey)) {
           await tgClient.sendMessage({
             chatId,
             messageThreadId,
@@ -5681,6 +5736,741 @@ function sanitizeStreamDraftText(rawText) {
     return { handled: false };
   }
 
+  function getMediaGroupConfig() {
+    const rawDebounce = Number(config.acp?.mediaGroupDebounceMs ?? DEFAULT_MEDIA_GROUP_DEBOUNCE_MS);
+    const debounceMs = Number.isFinite(rawDebounce)
+      ? Math.min(5000, Math.max(10, Math.round(rawDebounce)))
+      : DEFAULT_MEDIA_GROUP_DEBOUNCE_MS;
+    const rawMaxWait = Number(config.acp?.mediaGroupMaxWaitMs ?? DEFAULT_MEDIA_GROUP_MAX_WAIT_MS);
+    const maxWaitMs = Number.isFinite(rawMaxWait)
+      ? Math.min(15_000, Math.max(debounceMs, Math.round(rawMaxWait)))
+      : Math.max(debounceMs, DEFAULT_MEDIA_GROUP_MAX_WAIT_MS);
+    const rawMaxItems = Number(config.acp?.mediaGroupMaxItems ?? DEFAULT_MEDIA_GROUP_MAX_ITEMS);
+    const maxItems = Number.isFinite(rawMaxItems)
+      ? Math.min(20, Math.max(2, Math.round(rawMaxItems)))
+      : DEFAULT_MEDIA_GROUP_MAX_ITEMS;
+    return { debounceMs, maxWaitMs, maxItems };
+  }
+
+  function clearMediaGroupTimers(entry) {
+    if (!entry) return;
+    if (entry.debounceTimer) {
+      clearTimeout(entry.debounceTimer);
+      entry.debounceTimer = null;
+    }
+    if (entry.maxWaitTimer) {
+      clearTimeout(entry.maxWaitTimer);
+      entry.maxWaitTimer = null;
+    }
+  }
+
+  function pruneRejectedMediaGroups(nowMs = Date.now()) {
+    for (const [key, expiresAtMs] of rejectedMediaGroups) {
+      if (expiresAtMs <= nowMs) {
+        rejectedMediaGroups.delete(key);
+      }
+    }
+  }
+
+  async function downloadPhotoBuffer(photoMeta) {
+    if (typeof tgClient.downloadFileBuffer === 'function') {
+      const fileMeta = await tgClient.getFile({ fileId: photoMeta.fileId });
+      if (!fileMeta?.file_path) {
+        throw new Error('Telegram did not return a downloadable file_path');
+      }
+      return tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
+    }
+    if (typeof tgClient.downloadFileToPath === 'function') {
+      const fileMeta = await tgClient.getFile({ fileId: photoMeta.fileId });
+      if (!fileMeta?.file_path) {
+        throw new Error('Telegram did not return a downloadable file_path');
+      }
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-photo-dl-'));
+      fs.chmodSync(tempDir, 0o700);
+      const tempPath = path.join(tempDir, 'photo.jpg');
+      try {
+        await tgClient.downloadFileToPath({
+          filePath: fileMeta.file_path,
+          destPath: tempPath,
+        });
+        return fs.readFileSync(tempPath);
+      } finally {
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+    }
+    throw new Error('Photo downloads are not available in this Telegram client instance.');
+  }
+
+  async function flushMediaGroup(groupKey) {
+    const entry = pendingMediaGroups.get(groupKey);
+    if (!entry) return null;
+    pendingMediaGroups.delete(groupKey);
+    clearMediaGroupTimers(entry);
+
+    const { chatId, messageThreadId, topicKey, mediaGroupId, resolveFlush } = entry;
+    if (entry.cancelled || controllerShuttingDown) {
+      const res = { handled: true, reason: 'media_group_cancelled', mediaGroupId };
+      resolveFlush(res);
+      return res;
+    }
+
+    if (
+      activeTurns.has(topicKey) ||
+      activeVoicePrep.has(topicKey) ||
+      activeMediaGroupFlushes.has(topicKey)
+    ) {
+      rejectedMediaGroups.set(groupKey, Date.now() + 15_000);
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: '⏳ <b>A turn is already running in this chat.</b> Wait for it to finish, answer any pending permission card, or tap /cancel.',
+        disableNotification: true,
+      }).catch(() => {});
+      const res = { started: false, reason: 'busy', mediaGroupId };
+      resolveFlush(res);
+      return res;
+    }
+
+    const flushState = {
+      mediaGroupId,
+      cancelled: false,
+      cancel: () => {
+        flushState.cancelled = true;
+      },
+    };
+    activeMediaGroupFlushes.set(topicKey, flushState);
+
+    const stagedMedia = [];
+    let stagedOwnershipTransferred = false;
+    const cleanupAllStaged = () => {
+      for (const item of stagedMedia) {
+        try {
+          if (typeof item?.cleanup === 'function') item.cleanup();
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+    };
+
+    let prepStatusMsgId = null;
+    let prepStatusPromise = null;
+    const clearPrepStatus = async () => {
+      if (prepStatusPromise) {
+        await prepStatusPromise.catch(() => {});
+        prepStatusPromise = null;
+      }
+      if (!prepStatusMsgId || typeof tgClient.deleteMessage !== 'function') return;
+      const msgId = prepStatusMsgId;
+      prepStatusMsgId = null;
+      await tgClient.deleteMessage({ chatId, messageId: msgId }).catch(() => {});
+    };
+
+    const sortedMessages = sortMediaGroupMessages(entry.messages);
+    const classified = sortedMessages.map((m, index) => ({
+      index,
+      msg: m,
+      item: classifyMediaGroupMessage(m),
+    }));
+
+    try {
+      if (typeof tgClient.sendChatAction === 'function') {
+        tgClient.sendChatAction({ chatId, messageThreadId, action: 'typing' }).catch(() => {});
+      }
+
+      const canDownload = Boolean(
+        tgClient.getFile && (tgClient.downloadFileToPath || tgClient.downloadFileBuffer)
+      );
+      if (!canDownload) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: '⚠️ <b>Media downloads are not available in this Telegram client instance.</b>',
+          disableNotification: true,
+        }).catch(() => {});
+        const res = { handled: false, reason: 'media_group_download_unsupported', mediaGroupId };
+        resolveFlush(res);
+        return res;
+      }
+
+      const binding = getTopicBinding(chatId, messageThreadId, stateDir);
+      const workspaceLabel =
+        binding?.projectName || path.basename(resolveInitialCwd(chatId, messageThreadId)) || 'workspace';
+      const hasPhoto = classified.some((c) => c.item.kind === 'photo');
+      const hasVideo = classified.some((c) => c.item.kind === 'video');
+      const hasDoc = classified.some((c) => c.item.kind === 'document' || c.item.kind === 'audio');
+      const totalItems = classified.length;
+
+      if (totalItems > 1 || hasVideo || hasDoc) {
+        const label =
+          hasPhoto && !hasVideo && !hasDoc
+            ? `🖼️ <b>Downloading ${totalItems} images…</b>`
+            : hasDoc && !hasVideo && !hasPhoto
+              ? `📎 <b>Downloading ${totalItems} files…</b>`
+              : `🎬 <b>Downloading ${totalItems} media items…</b>`;
+        prepStatusPromise = (async () => {
+          try {
+            const sent = await tgClient.sendMessage({
+              chatId,
+              messageThreadId,
+              html: `${label} <code>[${escapeHtml(workspaceLabel)}]</code>`,
+              disableNotification: true,
+            });
+            prepStatusMsgId = sent?.message_id ?? null;
+          } catch {
+            prepStatusMsgId = null;
+          }
+        })();
+      }
+
+      const videoCfg = getVideoConfig();
+      const docCfg = getDocumentConfig();
+      const { voiceCfg, resolved: voiceResolved } = getVoiceState(binding);
+
+      const inlineImages = [];
+      const stagedItems = [];
+      const skippedItems = [];
+
+      const processOne = async ({ index, item }) => {
+        if (flushState.cancelled || controllerShuttingDown) return;
+        const label = item.meta?.fileName || `${item.kind} #${index + 1}`;
+
+        if (item.kind === 'unsupported') {
+          skippedItems.push({
+            index,
+            label,
+            reason: 'unsupported',
+            message: 'unsupported media type',
+            policyRejected: true,
+          });
+          return;
+        }
+
+        if (item.kind === 'photo') {
+          try {
+            const buf = await downloadPhotoBuffer(item.meta);
+            inlineImages.push({
+              index,
+              mimeType: 'image/jpeg',
+              base64: buf.toString('base64'),
+              bytes: buf.length,
+            });
+          } catch (err) {
+            skippedItems.push({
+              index,
+              label,
+              reason: 'photo_download_error',
+              message: err?.message || String(err),
+              policyRejected: false,
+            });
+          }
+          return;
+        }
+
+        if (item.kind === 'video') {
+          const validation = validateTelegramVideo(item.meta, videoCfg);
+          if (!validation.ok) {
+            skippedItems.push({
+              index,
+              label,
+              reason: validation.reason,
+              message: validation.userMessage,
+              policyRejected: true,
+            });
+            return;
+          }
+          let staged = null;
+          if (typeof tgClient.downloadFileToPath === 'function') {
+            let target = null;
+            try {
+              const fileMeta = await tgClient.getFile({ fileId: item.meta.fileId });
+              if (!fileMeta?.file_path) {
+                throw new Error('Telegram did not return a downloadable file_path');
+              }
+              target = prepareVideoStagingTarget({
+                mimeType: item.meta.mimeType,
+                fileName: item.meta.fileName,
+                kind: item.meta.kind,
+              });
+              const dl = await tgClient.downloadFileToPath({
+                filePath: fileMeta.file_path,
+                destPath: target.filePath,
+                maxBytes: videoCfg.maxBytes,
+              });
+              staged = target.finalize(dl.bytes);
+            } catch (err) {
+              target?.cleanup();
+              skippedItems.push({
+                index,
+                label,
+                reason: err?.code === 'FILE_TOO_LARGE' ? 'video_too_large' : 'video_download_error',
+                message: err?.message || String(err),
+                policyRejected: err?.code === 'FILE_TOO_LARGE',
+              });
+              return;
+            }
+          } else {
+            let videoBuffer;
+            try {
+              const fileMeta = await tgClient.getFile({ fileId: item.meta.fileId });
+              if (!fileMeta?.file_path) {
+                throw new Error('Telegram did not return a downloadable file_path');
+              }
+              videoBuffer = await tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
+            } catch (err) {
+              skippedItems.push({
+                index,
+                label,
+                reason: 'video_download_error',
+                message: err?.message || String(err),
+                policyRejected: false,
+              });
+              return;
+            }
+            if (videoBuffer.length > videoCfg.maxBytes) {
+              skippedItems.push({
+                index,
+                label,
+                reason: 'video_too_large',
+                message: `${formatBytesCompact(videoBuffer.length)} (max ${formatBytesCompact(videoCfg.maxBytes)})`,
+                policyRejected: true,
+              });
+              return;
+            }
+            try {
+              staged = stageTelegramVideoFile({
+                videoBuffer,
+                mimeType: item.meta.mimeType,
+                fileName: item.meta.fileName,
+                kind: item.meta.kind,
+              });
+            } catch (err) {
+              skippedItems.push({
+                index,
+                label,
+                reason: 'video_stage_error',
+                message: err?.message || String(err),
+                policyRejected: false,
+              });
+              return;
+            }
+          }
+          stagedMedia.push(staged);
+          stagedItems.push({
+            index,
+            kind: 'video',
+            staged,
+            videoMeta: item.meta,
+            bytes: staged.bytes,
+          });
+          return;
+        }
+
+        if (item.kind === 'document') {
+          const validation = validateTelegramDocument(item.meta, docCfg);
+          if (!validation.ok) {
+            skippedItems.push({
+              index,
+              label,
+              reason: validation.reason,
+              message: validation.userMessage,
+              policyRejected: true,
+            });
+            return;
+          }
+          let staged = null;
+          let classification = null;
+          if (typeof tgClient.downloadFileToPath === 'function') {
+            let target = null;
+            try {
+              const fileMeta = await tgClient.getFile({ fileId: item.meta.fileId });
+              if (!fileMeta?.file_path) {
+                throw new Error('Telegram did not return a downloadable file_path');
+              }
+              target = prepareDocumentStagingTarget({
+                mimeType: item.meta.mimeType,
+                fileName: item.meta.fileName,
+              });
+              const dl = await tgClient.downloadFileToPath({
+                filePath: fileMeta.file_path,
+                destPath: target.filePath,
+                maxBytes: docCfg.maxBytes,
+              });
+              staged = target.finalize(dl.bytes);
+              classification = classifyDocumentTypeFromFile({
+                filePath: staged.canonicalPath,
+                mimeType: item.meta.mimeType,
+                fileName: item.meta.fileName,
+              });
+            } catch (err) {
+              target?.cleanup();
+              skippedItems.push({
+                index,
+                label,
+                reason: err?.code === 'FILE_TOO_LARGE' ? 'document_too_large' : 'document_download_error',
+                message: err?.message || String(err),
+                policyRejected: err?.code === 'FILE_TOO_LARGE',
+              });
+              return;
+            }
+          } else {
+            let documentBuffer;
+            try {
+              const fileMeta = await tgClient.getFile({ fileId: item.meta.fileId });
+              if (!fileMeta?.file_path) {
+                throw new Error('Telegram did not return a downloadable file_path');
+              }
+              documentBuffer = await tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
+            } catch (err) {
+              skippedItems.push({
+                index,
+                label,
+                reason: 'document_download_error',
+                message: err?.message || String(err),
+                policyRejected: false,
+              });
+              return;
+            }
+            if (documentBuffer.length > docCfg.maxBytes) {
+              skippedItems.push({
+                index,
+                label,
+                reason: 'document_too_large',
+                message: `${formatBytesCompact(documentBuffer.length)} (max ${formatBytesCompact(docCfg.maxBytes)})`,
+                policyRejected: true,
+              });
+              return;
+            }
+            try {
+              staged = stageTelegramDocumentFile({
+                documentBuffer,
+                mimeType: item.meta.mimeType,
+                fileName: item.meta.fileName,
+              });
+            } catch (err) {
+              skippedItems.push({
+                index,
+                label,
+                reason: 'document_stage_error',
+                message: err?.message || String(err),
+                policyRejected: false,
+              });
+              return;
+            }
+            classification = classifyDocumentType({
+              mimeType: item.meta.mimeType,
+              fileName: item.meta.fileName,
+              buffer: documentBuffer,
+            });
+          }
+          stagedMedia.push(staged);
+          stagedItems.push({
+            index,
+            kind: 'document',
+            staged,
+            docMeta: item.meta,
+            classification,
+            bytes: staged.bytes,
+          });
+          return;
+        }
+
+        if (item.kind === 'audio') {
+          const validation = validateTelegramAudio(item.meta, voiceCfg);
+          if (!validation.ok) {
+            skippedItems.push({
+              index,
+              label,
+              reason: validation.reason,
+              message: validation.userMessage,
+              policyRejected: true,
+            });
+            return;
+          }
+          let staged = null;
+          if (typeof tgClient.downloadFileToPath === 'function') {
+            let target = null;
+            try {
+              const fileMeta = await tgClient.getFile({ fileId: item.meta.fileId });
+              if (!fileMeta?.file_path) {
+                throw new Error('Telegram did not return a downloadable file_path');
+              }
+              target = prepareDocumentStagingTarget({
+                mimeType: item.meta.mimeType,
+                fileName: item.meta.fileName,
+              });
+              const dl = await tgClient.downloadFileToPath({
+                filePath: fileMeta.file_path,
+                destPath: target.filePath,
+                maxBytes: voiceCfg.maxBytes,
+              });
+              staged = target.finalize(dl.bytes);
+            } catch (err) {
+              target?.cleanup();
+              skippedItems.push({
+                index,
+                label,
+                reason: err?.code === 'FILE_TOO_LARGE' ? 'voice_too_large' : 'audio_download_error',
+                message: err?.message || String(err),
+                policyRejected: err?.code === 'FILE_TOO_LARGE',
+              });
+              return;
+            }
+          } else {
+            let audioBuffer;
+            try {
+              const fileMeta = await tgClient.getFile({ fileId: item.meta.fileId });
+              if (!fileMeta?.file_path) {
+                throw new Error('Telegram did not return a downloadable file_path');
+              }
+              audioBuffer = await tgClient.downloadFileBuffer({ filePath: fileMeta.file_path });
+            } catch (err) {
+              skippedItems.push({
+                index,
+                label,
+                reason: 'audio_download_error',
+                message: err?.message || String(err),
+                policyRejected: false,
+              });
+              return;
+            }
+            if (audioBuffer.length > voiceCfg.maxBytes) {
+              skippedItems.push({
+                index,
+                label,
+                reason: 'voice_too_large',
+                message: `${formatBytesCompact(audioBuffer.length)} (max ${formatBytesCompact(voiceCfg.maxBytes)})`,
+                policyRejected: true,
+              });
+              return;
+            }
+            try {
+              staged = stageTelegramDocumentFile({
+                documentBuffer: audioBuffer,
+                mimeType: item.meta.mimeType,
+                fileName: item.meta.fileName,
+              });
+            } catch (err) {
+              skippedItems.push({
+                index,
+                label,
+                reason: 'audio_stage_error',
+                message: err?.message || String(err),
+                policyRejected: false,
+              });
+              return;
+            }
+          }
+          stagedMedia.push(staged);
+          stagedItems.push({
+            index,
+            kind: 'audio',
+            staged,
+            audioMeta: item.meta,
+            bytes: staged.bytes,
+          });
+        }
+      };
+
+      // Bounded concurrency (4) while preserving sorted index order after completion
+      const concurrency = Math.min(4, classified.length);
+      let cursor = 0;
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (cursor < classified.length) {
+          const idx = cursor;
+          cursor += 1;
+          await processOne(classified[idx]);
+        }
+      });
+      await Promise.all(workers);
+
+      inlineImages.sort((a, b) => a.index - b.index);
+      stagedItems.sort((a, b) => a.index - b.index);
+      skippedItems.sort((a, b) => a.index - b.index);
+
+      await clearPrepStatus();
+
+      if (flushState.cancelled || controllerShuttingDown) {
+        cleanupAllStaged();
+        const res = { handled: true, reason: 'media_group_cancelled', mediaGroupId };
+        resolveFlush(res);
+        return res;
+      }
+
+      if (inlineImages.length === 0 && stagedItems.length === 0) {
+        cleanupAllStaged();
+        const detail = skippedItems
+          .map((s) => `${escapeHtml(s.label)}: ${escapeHtml(s.message || s.reason)}`)
+          .join('; ');
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `⚠️ <b>Could not process album items:</b> ${detail || 'no valid files'}`,
+          disableNotification: true,
+        }).catch(() => {});
+        const res = {
+          handled: skippedItems.every((s) => s.policyRejected),
+          reason: 'media_group_failed',
+          mediaGroupId,
+          skippedCount: skippedItems.length,
+        };
+        resolveFlush(res);
+        return res;
+      }
+
+      if (skippedItems.length > 0) {
+        const detail = skippedItems
+          .map((s) => `${escapeHtml(s.label)}: ${escapeHtml(s.message || s.reason)}`)
+          .join('; ');
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `⚠️ <b>Skipped ${skippedItems.length} album item(s):</b> ${detail}`,
+          disableNotification: true,
+        }).catch(() => {});
+      }
+
+      const combinedCaption = combineMediaGroupCaptions(sortedMessages);
+      const rewrittenCaption = combinedCaption
+        ? rewriteInboundSlashCommand(combinedCaption, commandRegistry)
+        : '';
+      const promptBlocks = buildMediaGroupPromptBlocks({
+        inlineImages,
+        stagedItems,
+        caption: rewrittenCaption,
+        skippedItems,
+        echoTranscript: voiceResolved.echoTranscript,
+      });
+
+      // Remove flush marker BEFORE launchPromptTurn so it does not reject its own turn as busy
+      if (activeMediaGroupFlushes.get(topicKey) === flushState) {
+        activeMediaGroupFlushes.delete(topicKey);
+      }
+
+      stagedOwnershipTransferred = true;
+      const turnRes = await launchPromptTurn({
+        chatId,
+        messageThreadId,
+        promptBlocks,
+        stagedMedia,
+      });
+      const res = {
+        ...turnRes,
+        mediaGroupId,
+        itemCount: inlineImages.length + stagedItems.length,
+        inlineImageCount: inlineImages.length,
+        stagedCount: stagedItems.length,
+        skippedCount: skippedItems.length,
+      };
+      resolveFlush(res);
+      return res;
+    } catch (err) {
+      await clearPrepStatus();
+      if (!stagedOwnershipTransferred) cleanupAllStaged();
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: `❌ <b>Failed processing media album:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+        disableNotification: true,
+      }).catch(() => {});
+      const res = { handled: false, reason: 'media_group_error', mediaGroupId, error: err?.message };
+      resolveFlush(res);
+      return res;
+    } finally {
+      await clearPrepStatus().catch(() => {});
+      if (activeMediaGroupFlushes.get(topicKey) === flushState) {
+        activeMediaGroupFlushes.delete(topicKey);
+      }
+      if (!stagedOwnershipTransferred) {
+        cleanupAllStaged();
+      }
+    }
+  }
+
+  async function enqueueMediaGroupMessage(msg, { chatId, messageThreadId, topicKey, mediaGroupId }) {
+    const groupKey = `${topicKey}:${mediaGroupId}`;
+    pruneRejectedMediaGroups();
+
+    if (rejectedMediaGroups.has(groupKey)) {
+      return { started: false, reason: 'busy_dedup', mediaGroupId };
+    }
+
+    let entry = pendingMediaGroups.get(groupKey);
+    if (
+      !entry &&
+      (activeTurns.has(topicKey) || activeVoicePrep.has(topicKey) || activeMediaGroupFlushes.has(topicKey))
+    ) {
+      rejectedMediaGroups.set(groupKey, Date.now() + 15_000);
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: '⏳ <b>A turn is already running in this chat.</b> Wait for it to finish, answer any pending permission card, or tap /cancel.',
+        disableNotification: true,
+      }).catch(() => {});
+      return { started: false, reason: 'busy', mediaGroupId };
+    }
+
+    const { debounceMs, maxWaitMs, maxItems } = getMediaGroupConfig();
+
+    if (!entry) {
+      let resolveFlush = null;
+      const flushPromise = new Promise((resolve) => {
+        resolveFlush = resolve;
+      });
+      entry = {
+        groupKey,
+        topicKey,
+        chatId,
+        messageThreadId,
+        mediaGroupId,
+        messages: [],
+        cancelled: false,
+        debounceTimer: null,
+        maxWaitTimer: null,
+        flushPromise,
+        resolveFlush,
+      };
+      pendingMediaGroups.set(groupKey, entry);
+
+      // Pre-warm ACP session in parallel with album debounce window
+      ensureSession(chatId, messageThreadId).catch(() => {});
+
+      entry.maxWaitTimer = setTimeout(() => {
+        flushMediaGroup(groupKey).catch(() => {});
+      }, maxWaitMs);
+    }
+
+    entry.messages.push(msg);
+
+    if (entry.debounceTimer) {
+      clearTimeout(entry.debounceTimer);
+      entry.debounceTimer = null;
+    }
+
+    if (entry.messages.length >= maxItems) {
+      clearMediaGroupTimers(entry);
+      queueMicrotask(() => {
+        flushMediaGroup(groupKey).catch(() => {});
+      });
+    } else {
+      entry.debounceTimer = setTimeout(() => {
+        flushMediaGroup(groupKey).catch(() => {});
+      }, debounceMs);
+    }
+
+    return {
+      handled: true,
+      buffered: true,
+      reason: 'media_group_buffered',
+      mediaGroupId,
+      count: entry.messages.length,
+      flushPromise: entry.flushPromise,
+    };
+  }
+
   async function handleMessage(msg) {
     if (!msg || msg.from?.is_bot) return { handled: false, reason: 'bot' };
 
@@ -5734,6 +6524,18 @@ function sanitizeStreamDraftText(rawText) {
     });
     if (fileNavUploadResult) {
       return fileNavUploadResult;
+    }
+
+    // -0.5. Universal Telegram media_group_id album coalescing (REQ-ACP-031)
+    // Non-blocking enqueue so sequential polling receives all album items without head-of-line blocking.
+    const mediaGroupId = extractMediaGroupId(msg);
+    if (mediaGroupId && classifyMediaGroupMessage(msg).kind !== 'unsupported') {
+      return enqueueMediaGroupMessage(msg, {
+        chatId,
+        messageThreadId,
+        topicKey,
+        mediaGroupId,
+      });
     }
 
     // 0. Hybrid Voice-Note / Audio ingestion (REQ-ACP-011 & REQ-ACP-023)
@@ -5803,7 +6605,11 @@ function sanitizeStreamDraftText(rawText) {
         return { handled: true, reason: 'voice_permission_requires_stt' };
       }
 
-      if (activeVoicePrep.has(topicKey) || (activeTurns.has(topicKey) && !matchingPerm)) {
+      if (
+        activeVoicePrep.has(topicKey) ||
+        activeMediaGroupFlushes.has(topicKey) ||
+        (activeTurns.has(topicKey) && !matchingPerm)
+      ) {
         await tgClient.sendMessage({
           chatId,
           messageThreadId,
@@ -6173,7 +6979,7 @@ function sanitizeStreamDraftText(rawText) {
         return { handled: true, reason: validation.reason };
       }
 
-      if (activeTurns.has(topicKey)) {
+      if (activeTurns.has(topicKey) || activeMediaGroupFlushes.has(topicKey)) {
         await tgClient.sendMessage({
           chatId,
           messageThreadId,
@@ -6337,7 +7143,7 @@ function sanitizeStreamDraftText(rawText) {
         return { handled: true, reason: validation.reason };
       }
 
-      if (activeTurns.has(topicKey)) {
+      if (activeTurns.has(topicKey) || activeMediaGroupFlushes.has(topicKey)) {
         await tgClient.sendMessage({
           chatId,
           messageThreadId,
@@ -6584,6 +7390,22 @@ function sanitizeStreamDraftText(rawText) {
 
   async function shutdown() {
     controllerShuttingDown = true;
+    for (const [groupKey, entry] of pendingMediaGroups) {
+      clearMediaGroupTimers(entry);
+      entry.cancelled = true;
+      pendingMediaGroups.delete(groupKey);
+      entry.resolveFlush({
+        handled: true,
+        reason: 'media_group_cancelled',
+        mediaGroupId: entry.mediaGroupId,
+      });
+    }
+    for (const flushState of activeMediaGroupFlushes.values()) {
+      flushState.cancelled = true;
+      flushState.cancel?.();
+    }
+    rejectedMediaGroups.clear();
+    fileNavMediaGroupTargets.clear();
     if (warmTranscribeSlot) {
       const staleWarmId = warmTranscribeSlot.sessionId;
       warmTranscribeSlot = null;
@@ -6635,6 +7457,8 @@ function sanitizeStreamDraftText(rawText) {
     shutdown,
     _internal: {
       activeTurns,
+      pendingMediaGroups,
+      activeMediaGroupFlushes,
       activeVoicePrep,
       activeTranscribeSessions,
       internalTranscribeSessionIds,
