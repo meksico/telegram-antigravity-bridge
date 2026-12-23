@@ -2,6 +2,15 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
+## [2.27.0] — 2026-12-23
+
+### Changed
+- **Segmented Turn Streaming, Approval Card Re-Anchoring & Notifying Final Delivery (`REQ-ACP-032`):**
+  - Replaced turn-wide single-buffer streaming with per-segment state (`turn.activeSegment`) and serialized `turn.deliveryChain` in `src/acp-daemon.mjs`, sealing and committing prose silently whenever a new tool phase starts or a verbose tool update posts.
+  - Added `prepareTurnForInterruptingMessage()` and `clearCompactStatus()` (with in-flight `statusInFlightPromise` tracking) so `handlePermissionRequest()` seals active prose and deletes compact `Working…` status bubbles before posting approval cards, preventing edits above approval cards and keeping strict chronological order (`seg1 < permCard < seg2 < finalMsg`).
+  - Updated final inline delivery in `deliverAgentReply()` (`replaceDraftWithFreshMessage: true`) to send fresh notifying `sendMessage` chunks (`disableNotification: false` on chunk 0) first and then delete the silent ephemeral streaming draft (falling back to in-place `editMessageText` if `deleteMessage` is unavailable), and changed the empty post-tool `Turn finished` completion fallback to `disableNotification: false`.
+  - Updated `REQ-ACP-026`/`REQ-ACP-029` assertions and added 6-scenario `REQ-ACP-032` test coverage in `test/acp-daemon.test.mjs`.
+
 ## [2.26.0] — 2026-12-23
 
 ### Added

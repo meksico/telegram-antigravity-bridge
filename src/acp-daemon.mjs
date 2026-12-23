@@ -433,6 +433,52 @@ export function createAcpTelegramController({
   const inFlightEnsureSession = new Map(); // topicKey -> Promise<sessionInfo> (REQ-ACP-028 dedup)
   const draftUnsupportedChats = new Set(); // chatIds where Telegram rejected sendMessageDraft (REQ-ACP-029)
   let nextStreamDraftId = Math.max(1, Math.floor(Date.now() % 1_000_000_000));
+
+  function allocateStreamDraftId() {
+    nextStreamDraftId = (nextStreamDraftId % 2_000_000_000) + 1;
+    return nextStreamDraftId;
+  }
+
+  function createStreamSegment(draftId) {
+    return {
+      id: draftId,
+      chunks: [],
+      sealed: false,
+      streamMessageId: null,
+      usingNativeDraft: false,
+      nativeDraftFailed: false,
+      sendingStream: false,
+      streamDirty: false,
+      lastStreamEditAt: 0,
+      lastStreamHtml: '',
+      streamTimer: null,
+      streamBackoffUntil: 0,
+      streamInFlightPromise: null,
+    };
+  }
+
+  function hasPendingPermissionForTopic(topicKey) {
+    for (const p of pendingPermissions.values()) {
+      if (p.topicKey === topicKey) return true;
+    }
+    return false;
+  }
+
+  function segmentHasContentOrDraft(seg) {
+    return Boolean(
+      seg &&
+        (seg.chunks.join('').trim().length > 0 ||
+          seg.streamMessageId ||
+          seg.usingNativeDraft ||
+          seg.streamInFlightPromise)
+    );
+  }
+
+  function enqueueTurnDelivery(turn, fn) {
+    const next = turn.deliveryChain.then(fn, fn);
+    turn.deliveryChain = next.catch(() => {});
+    return next;
+  }
   const activeTranscribeSessions = new Map(); // sessionId -> { chunks: [], topicKey, cancelled }
   const activeVoicePrep = new Map(); // topicKey -> { sessionId, cancelled, cancel }
   const internalTranscribeSessionIds = new Set(); // hidden from /sessions
@@ -676,6 +722,7 @@ function sanitizeStreamDraftText(rawText) {
     binding = null,
     disableNotification = false,
     streamMessageId = null,
+    replaceDraftWithFreshMessage = false,
   }) {
     const { effective: mdCfg } = getMarkdownFileState(binding);
     const decision = shouldSendAsMarkdownFile(text, mdCfg);
@@ -733,6 +780,33 @@ function sanitizeStreamDraftText(rawText) {
       workspaceLabel,
       text,
     });
+    if (
+      streamMessageId &&
+      replaceDraftWithFreshMessage &&
+      chunks.length > 0 &&
+      typeof tgClient.deleteMessage === 'function'
+    ) {
+      // REQ-ACP-032: Send fresh bottom-most message first (triggers Telegram alert, zero data-loss window),
+      // then remove the silent ephemeral streaming draft.
+      for (let idx = 0; idx < chunks.length; idx += 1) {
+        await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: chunks[idx],
+          disableNotification: idx === 0 ? disableNotification : true,
+        });
+      }
+      await tgClient.deleteMessage({ chatId, messageId: streamMessageId }).catch(async () => {
+        if (typeof tgClient.editMessageText === 'function') {
+          await tgClient.editMessageText({
+            chatId,
+            messageId: streamMessageId,
+            html: '<i>⬇️ Final reply sent below</i>',
+          }).catch(() => {});
+        }
+      });
+      return { deliveredAs: 'message', chunks: chunks.length, reason: decision.reason, replacedStream: true };
+    }
     if (streamMessageId && chunks.length > 0 && typeof tgClient.editMessageText === 'function') {
       let editedFirst = false;
       try {
@@ -758,12 +832,12 @@ function sanitizeStreamDraftText(rawText) {
       }
       return { deliveredAs: 'message', chunks: chunks.length, reason: decision.reason, reconciledStream: editedFirst };
     }
-    for (const html of chunks) {
+    for (let idx = 0; idx < chunks.length; idx += 1) {
       await tgClient.sendMessage({
         chatId,
         messageThreadId,
-        html,
-        disableNotification,
+        html: chunks[idx],
+        disableNotification: idx === 0 ? disableNotification : true,
       });
     }
     return { deliveredAs: 'message', chunks: chunks.length, reason: decision.reason };
@@ -2688,8 +2762,41 @@ function sanitizeStreamDraftText(rawText) {
     }
   }
 
+  function renderStreamPreviewHtml(turn, seg, useNativeDraft) {
+    const rawText = seg.chunks.join('');
+    const dedupedText =
+      turn.askedQuestions.length > 0
+        ? stripDuplicateAskQuestionText(rawText, turn.askedQuestions)
+        : rawText;
+    const previewText = sanitizeStreamDraftText(dedupedText);
+    if (!previewText) return '';
+    const previewBody = useNativeDraft
+      ? previewText.length > 3400
+        ? `${previewText.slice(0, 3400)}…`
+        : previewText
+      : previewText.length > 3400
+        ? `${previewText.slice(0, 3400)}… ▍`
+        : `${previewText} ▍`;
+    const chunks = formatAgentMessageChunks({
+      workspaceLabel: turn.projectName,
+      text: previewBody,
+    });
+    return chunks[0] || '';
+  }
+
   async function flushCompactStatus(turn, { force = false } = {}) {
-    if (!turn || turn.finished || turn.verbosity !== 'compact' || turn.streamMessageId || turn.usingNativeDraft) return;
+    if (
+      !turn ||
+      turn.finished ||
+      turn.cancelled ||
+      turn.verbosity !== 'compact' ||
+      hasPendingPermissionForTopic(turn.topicKey) ||
+      turn.activeSegment?.streamMessageId ||
+      turn.activeSegment?.usingNativeDraft ||
+      (turn.activeSegment?.chunks.length ?? 0) > 0
+    ) {
+      return;
+    }
     const now = Date.now();
     const throttleMs = config.acp?.statusThrottleMs ?? 1800;
     if (!force && turn.statusMessageId && now - turn.lastStatusEditAt < throttleMs) {
@@ -2717,26 +2824,56 @@ function sanitizeStreamDraftText(rawText) {
     });
 
     if (html === turn.lastStatusHtml) return;
-    turn.lastStatusHtml = html;
-    turn.lastStatusEditAt = now;
 
     if (!turn.statusMessageId) {
       if (turn.sendingStatus) return;
+      const priorDelivery = turn.deliveryChain;
       turn.sendingStatus = true;
-      try {
-        const sent = await tgClient.sendMessage({
-          chatId: turn.chatId,
-          messageThreadId: turn.messageThreadId,
-          html,
-          disableNotification: true,
-        });
-        turn.statusMessageId = sent?.message_id ?? null;
-      } catch {
-        // Non-fatal
-      } finally {
-        turn.sendingStatus = false;
-      }
+      const op = (async () => {
+        try {
+          await priorDelivery.catch(() => {});
+          if (
+            turn.finished ||
+            turn.cancelled ||
+            hasPendingPermissionForTopic(turn.topicKey) ||
+            turn.activeSegment?.streamMessageId ||
+            turn.activeSegment?.usingNativeDraft ||
+            (turn.activeSegment?.chunks.length ?? 0) > 0
+          ) {
+            return;
+          }
+          turn.lastStatusHtml = html;
+          turn.lastStatusEditAt = Date.now();
+          const sent = await tgClient.sendMessage({
+            chatId: turn.chatId,
+            messageThreadId: turn.messageThreadId,
+            html,
+            disableNotification: true,
+          });
+          const msgId = sent?.message_id ?? null;
+          if (msgId != null) {
+            if (turn.finished || turn.cancelled || hasPendingPermissionForTopic(turn.topicKey)) {
+              if (typeof tgClient.deleteMessage === 'function') {
+                tgClient.deleteMessage({ chatId: turn.chatId, messageId: msgId }).catch(() => {});
+              }
+            } else {
+              turn.statusMessageId = msgId;
+            }
+          }
+        } catch {
+          // Non-fatal
+        } finally {
+          turn.sendingStatus = false;
+          if (turn.statusInFlightPromise === op) {
+            turn.statusInFlightPromise = null;
+          }
+        }
+      })();
+      turn.statusInFlightPromise = op;
+      await op;
     } else {
+      turn.lastStatusHtml = html;
+      turn.lastStatusEditAt = now;
       await tgClient.editMessageText({
         chatId: turn.chatId,
         messageId: turn.statusMessageId,
@@ -2745,17 +2882,27 @@ function sanitizeStreamDraftText(rawText) {
     }
   }
 
-  async function flushStreamDraft(turn, { force = false } = {}) {
-    if (!turn || turn.finished || turn.cancelled) return;
-    if (config.acp?.streamEnabled === false) return;
+  async function flushStreamDraft(turn, { force = false, segment = null } = {}) {
+    const seg = segment ?? turn?.activeSegment;
+    if (
+      !turn ||
+      !seg ||
+      seg.sealed ||
+      turn.finished ||
+      turn.cancelled ||
+      config.acp?.streamEnabled === false ||
+      hasPendingPermissionForTopic(turn.topicKey)
+    ) {
+      return;
+    }
 
     const now = Date.now();
-    if (turn.streamBackoffUntil && now < turn.streamBackoffUntil) {
-      if (!turn.streamTimer) {
-        const delay = Math.max(150, turn.streamBackoffUntil - now);
-        turn.streamTimer = setTimeout(() => {
-          turn.streamTimer = null;
-          flushStreamDraft(turn, { force: true }).catch(() => {});
+    if (seg.streamBackoffUntil && now < seg.streamBackoffUntil) {
+      if (!seg.streamTimer) {
+        const delay = Math.max(150, seg.streamBackoffUntil - now);
+        seg.streamTimer = setTimeout(() => {
+          seg.streamTimer = null;
+          flushStreamDraft(turn, { force: true, segment: seg }).catch(() => {});
         }, delay);
       }
       return;
@@ -2765,12 +2912,12 @@ function sanitizeStreamDraftText(rawText) {
       Number.isFinite(Number(config.acp?.streamMinChars)) && Number(config.acp.streamMinChars) > 0
         ? Math.floor(Number(config.acp.streamMinChars))
         : 1;
-    const rawText = turn.assistantChunks.join('');
+    const rawText = seg.chunks.join('');
     const dedupedText =
       turn.askedQuestions.length > 0
         ? stripDuplicateAskQuestionText(rawText, turn.askedQuestions)
         : rawText;
-    const hasStartedStreaming = Boolean(turn.streamMessageId || turn.usingNativeDraft);
+    const hasStartedStreaming = Boolean(seg.streamMessageId || seg.usingNativeDraft);
     if (!hasStartedStreaming && !force && dedupedText.trim().length < minChars) {
       return;
     }
@@ -2778,8 +2925,8 @@ function sanitizeStreamDraftText(rawText) {
     const canUseNativeDraft =
       typeof tgClient.sendMessageDraft === 'function' &&
       config.acp?.streamNativeDraft !== false &&
-      !turn.streamMessageId &&
-      !turn.nativeDraftFailed &&
+      !seg.streamMessageId &&
+      !seg.nativeDraftFailed &&
       !draftUnsupportedChats.has(String(turn.chatId));
 
     const configuredThrottleMs =
@@ -2787,82 +2934,95 @@ function sanitizeStreamDraftText(rawText) {
         ? Math.floor(Number(config.acp.streamThrottleMs))
         : 400;
     const throttleMs = canUseNativeDraft ? Math.min(configuredThrottleMs, 250) : configuredThrottleMs;
-    if (!force && hasStartedStreaming && now - turn.lastStreamEditAt < throttleMs) {
-      if (!turn.streamTimer) {
-        const delay = Math.max(120, throttleMs - (now - turn.lastStreamEditAt));
-        turn.streamTimer = setTimeout(() => {
-          turn.streamTimer = null;
-          flushStreamDraft(turn, { force: true }).catch(() => {});
+    if (!force && hasStartedStreaming && now - seg.lastStreamEditAt < throttleMs) {
+      if (!seg.streamTimer) {
+        const delay = Math.max(120, throttleMs - (now - seg.lastStreamEditAt));
+        seg.streamTimer = setTimeout(() => {
+          seg.streamTimer = null;
+          flushStreamDraft(turn, { force: true, segment: seg }).catch(() => {});
         }, delay);
       }
       return;
     }
 
-    if (turn.streamTimer) {
-      clearTimeout(turn.streamTimer);
-      turn.streamTimer = null;
+    if (seg.streamTimer) {
+      clearTimeout(seg.streamTimer);
+      seg.streamTimer = null;
     }
 
-    const previewText = sanitizeStreamDraftText(dedupedText);
-    if (!previewText) return;
+    const initialHtml = renderStreamPreviewHtml(turn, seg, canUseNativeDraft);
+    if (!initialHtml || initialHtml === seg.lastStreamHtml) return;
 
-    const previewBody = canUseNativeDraft
-      ? previewText.length > 3400
-        ? `${previewText.slice(0, 3400)}…`
-        : previewText
-      : previewText.length > 3400
-        ? `${previewText.slice(0, 3400)}… ▍`
-        : `${previewText} ▍`;
-    const chunks = formatAgentMessageChunks({
-      workspaceLabel: turn.projectName,
-      text: previewBody,
-    });
-    const html = chunks[0];
-    if (!html || html === turn.lastStreamHtml) return;
-
-    if (turn.sendingStream) {
-      turn.streamDirty = true;
+    if (seg.sendingStream) {
+      seg.streamDirty = true;
       return;
     }
 
-    if (canUseNativeDraft) {
-      // Remove compact status bubble once native animated draft begins
-      if (turn.statusMessageId) {
-        const oldStatusId = turn.statusMessageId;
-        turn.statusMessageId = null;
-        if (turn.statusTimer) {
-          clearTimeout(turn.statusTimer);
-          turn.statusTimer = null;
-        }
-        if (typeof tgClient.deleteMessage === 'function') {
-          tgClient.deleteMessage({ chatId: turn.chatId, messageId: oldStatusId }).catch(() => {});
-        }
-      }
-    } else if (!turn.streamMessageId && turn.statusMessageId) {
-      // Single-bubble handoff: morph existing compact status message into the live streaming reply
-      if (turn.statusTimer) {
-        clearTimeout(turn.statusTimer);
-        turn.statusTimer = null;
-      }
-      turn.streamMessageId = turn.statusMessageId;
-      turn.statusMessageId = null;
-    }
+    // Capture prior turn delivery and status promises synchronously to keep ordering acyclic
+    // if a subsequent tool_call seals this segment while we await.
+    const priorDelivery = turn.deliveryChain;
+    const priorStatusPromise = turn.statusInFlightPromise;
 
-    turn.sendingStream = true;
-    turn.lastStreamHtml = html;
-    turn.lastStreamEditAt = now;
+    seg.sendingStream = true;
+    seg.lastStreamHtml = initialHtml;
+    seg.lastStreamEditAt = now;
 
     const op = (async () => {
       try {
+        let html = initialHtml;
+        if (!seg.streamMessageId && !seg.usingNativeDraft) {
+          await priorDelivery.catch(() => {});
+          if (priorStatusPromise) {
+            await priorStatusPromise.catch(() => {});
+          }
+          if (
+            seg.sealed ||
+            turn.finished ||
+            turn.cancelled ||
+            hasPendingPermissionForTopic(turn.topicKey)
+          ) {
+            return;
+          }
+          if (canUseNativeDraft) {
+            // Remove compact status bubble once native animated draft begins
+            if (turn.statusMessageId) {
+              const oldStatusId = turn.statusMessageId;
+              turn.statusMessageId = null;
+              turn.lastStatusHtml = '';
+              if (turn.statusTimer) {
+                clearTimeout(turn.statusTimer);
+                turn.statusTimer = null;
+              }
+              if (typeof tgClient.deleteMessage === 'function') {
+                tgClient.deleteMessage({ chatId: turn.chatId, messageId: oldStatusId }).catch(() => {});
+              }
+            }
+          } else if (turn.statusMessageId) {
+            // Single-bubble handoff: morph existing compact status message into this segment's live draft
+            if (turn.statusTimer) {
+              clearTimeout(turn.statusTimer);
+              turn.statusTimer = null;
+            }
+            seg.streamMessageId = turn.statusMessageId;
+            turn.statusMessageId = null;
+            turn.lastStatusHtml = '';
+          }
+          const latestHtml = renderStreamPreviewHtml(turn, seg, canUseNativeDraft);
+          if (latestHtml) {
+            html = latestHtml;
+            seg.lastStreamHtml = latestHtml;
+          }
+        }
+
         if (canUseNativeDraft) {
           try {
             await tgClient.sendMessageDraft({
               chatId: turn.chatId,
               messageThreadId: turn.messageThreadId,
-              draftId: turn.streamDraftId,
+              draftId: seg.id,
               html,
             });
-            turn.usingNativeDraft = true;
+            seg.usingNativeDraft = true;
             return;
           } catch (err) {
             const msg = String(err?.message ?? '');
@@ -2874,8 +3034,8 @@ function sanitizeStreamDraftText(rawText) {
               throw err;
             }
             // Unsupported chat/method -> fall back cleanly to editMessageText streaming on this turn
-            turn.nativeDraftFailed = true;
-            turn.usingNativeDraft = false;
+            seg.nativeDraftFailed = true;
+            seg.usingNativeDraft = false;
             if (
               err?.statusCode === 404 ||
               err?.statusCode === 400 ||
@@ -2886,18 +3046,18 @@ function sanitizeStreamDraftText(rawText) {
           }
         }
 
-        if (!turn.streamMessageId) {
+        if (!seg.streamMessageId) {
           const sent = await tgClient.sendMessage({
             chatId: turn.chatId,
             messageThreadId: turn.messageThreadId,
             html,
             disableNotification: true,
           });
-          turn.streamMessageId = sent?.message_id ?? null;
+          seg.streamMessageId = sent?.message_id ?? null;
         } else if (typeof tgClient.editMessageText === 'function') {
           await tgClient.editMessageText({
             chatId: turn.chatId,
-            messageId: turn.streamMessageId,
+            messageId: seg.streamMessageId,
             html,
           });
         }
@@ -2910,20 +3070,59 @@ function sanitizeStreamDraftText(rawText) {
         if (isRateLimit) {
           const retryAfterSec = Number(err?.retryAfter ?? err?.parameters?.retry_after ?? 3);
           const backoffMs = Math.max(1000, (Number.isFinite(retryAfterSec) ? retryAfterSec : 3) * 1000);
-          turn.streamBackoffUntil = Date.now() + backoffMs;
+          seg.streamBackoffUntil = Date.now() + backoffMs;
         }
       } finally {
-        turn.sendingStream = false;
-        turn.streamInFlightPromise = null;
-        if (turn.streamDirty && !turn.finished && !turn.cancelled) {
-          turn.streamDirty = false;
-          flushStreamDraft(turn).catch(() => {});
+        seg.sendingStream = false;
+        if (seg.streamInFlightPromise === op) {
+          seg.streamInFlightPromise = null;
+        }
+        if (seg.streamDirty && !seg.sealed && !turn.finished && !turn.cancelled) {
+          seg.streamDirty = false;
+          flushStreamDraft(turn, { segment: seg }).catch(() => {});
         }
       }
     })();
 
-    turn.streamInFlightPromise = op;
+    seg.streamInFlightPromise = op;
     await op;
+  }
+
+  async function clearCompactStatus(turn) {
+    if (!turn) return;
+    if (turn.statusTimer) {
+      clearTimeout(turn.statusTimer);
+      turn.statusTimer = null;
+    }
+    if (turn.statusInFlightPromise) {
+      await turn.statusInFlightPromise.catch(() => {});
+    }
+    if (turn.statusMessageId) {
+      const msgId = turn.statusMessageId;
+      turn.statusMessageId = null;
+      turn.lastStatusHtml = '';
+      if (typeof tgClient.deleteMessage === 'function') {
+        await tgClient.deleteMessage({
+          chatId: turn.chatId,
+          messageId: msgId,
+        }).catch(async () => {
+          // Fallback if bot lacks delete permission in group: edit to compact done line
+          if (typeof tgClient.editMessageText === 'function') {
+            await tgClient.editMessageText({
+              chatId: turn.chatId,
+              messageId: msgId,
+              html: `✅ <b>Done</b> <code>[${escapeHtml(turn.projectName)}]</code>`,
+            }).catch(() => {});
+          }
+        });
+      } else if (typeof tgClient.editMessageText === 'function') {
+        await tgClient.editMessageText({
+          chatId: turn.chatId,
+          messageId: msgId,
+          html: `✅ <b>Done</b> <code>[${escapeHtml(turn.projectName)}]</code>`,
+        }).catch(() => {});
+      }
+    }
   }
 
   async function cleanupWorkingStatus(turn) {
@@ -2931,25 +3130,76 @@ function sanitizeStreamDraftText(rawText) {
       clearInterval(turn.typingTimer);
       turn.typingTimer = null;
     }
-    if (turn.statusTimer) {
-      clearTimeout(turn.statusTimer);
-      turn.statusTimer = null;
+    await clearCompactStatus(turn);
+  }
+
+  function sealActiveSegment(turn) {
+    const seg = turn?.activeSegment;
+    if (!turn || turn.finished || !seg) return Promise.resolve();
+    if (!segmentHasContentOrDraft(seg)) {
+      seg.chunks = [];
+      return Promise.resolve();
     }
-    if (turn.statusMessageId) {
-      const msgId = turn.statusMessageId;
-      turn.statusMessageId = null;
-      await tgClient.deleteMessage({
+    seg.sealed = true;
+    if (seg.streamTimer) {
+      clearTimeout(seg.streamTimer);
+      seg.streamTimer = null;
+    }
+    turn.activeSegment = createStreamSegment(allocateStreamDraftId());
+
+    return enqueueTurnDelivery(turn, async () => {
+      if (seg.streamInFlightPromise) {
+        await seg.streamInFlightPromise.catch(() => {});
+      }
+      if (turn.cancelled) {
+        if (seg.streamMessageId && typeof tgClient.deleteMessage === 'function') {
+          const staleId = seg.streamMessageId;
+          seg.streamMessageId = null;
+          await tgClient.deleteMessage({ chatId: turn.chatId, messageId: staleId }).catch(() => {});
+        }
+        return;
+      }
+      const rawText = seg.chunks.join('');
+      const dedupedText =
+        turn.askedQuestions.length > 0
+          ? stripDuplicateAskQuestionText(rawText, turn.askedQuestions)
+          : rawText.trim();
+      const { cleanedText, directives } = extractOutboundDirectives(dedupedText);
+      if (directives.length > 0) {
+        turn.outboundDirectives.push(...directives);
+      }
+      if (!cleanedText) {
+        if (seg.streamMessageId && typeof tgClient.deleteMessage === 'function') {
+          const staleId = seg.streamMessageId;
+          seg.streamMessageId = null;
+          await tgClient.deleteMessage({ chatId: turn.chatId, messageId: staleId }).catch(() => {});
+        }
+        return;
+      }
+      if (!seg.streamMessageId && turn.statusMessageId) {
+        await clearCompactStatus(turn);
+      }
+      const latestBinding = getTopicBinding(turn.chatId, turn.messageThreadId, stateDir);
+      await deliverAgentReply({
         chatId: turn.chatId,
-        messageId: msgId,
-      }).catch(async () => {
-        // Fallback if bot lacks delete permission in group: edit to compact done line
-        await tgClient.editMessageText({
-          chatId: turn.chatId,
-          messageId: msgId,
-          html: `✅ <b>Done</b> <code>[${escapeHtml(turn.projectName)}]</code>`,
-        }).catch(() => {});
+        messageThreadId: turn.messageThreadId,
+        workspaceLabel: turn.projectName,
+        text: cleanedText,
+        binding: latestBinding,
+        disableNotification: true,
+        streamMessageId: seg.streamMessageId,
+        replaceDraftWithFreshMessage: false,
       });
-    }
+      seg.streamMessageId = null;
+      turn.deliveredSegments += 1;
+    });
+  }
+
+  async function prepareTurnForInterruptingMessage(turn) {
+    if (!turn || turn.finished) return;
+    sealActiveSegment(turn);
+    await turn.deliveryChain.catch(() => {});
+    await clearCompactStatus(turn);
   }
 
   async function presentQuestionCard(wizard) {
@@ -3119,8 +3369,9 @@ function sanitizeStreamDraftText(rawText) {
     if (kind === 'agent_message_chunk') {
       const text = update.content?.text;
       if (typeof text === 'string' && text.length > 0) {
-        turn.assistantChunks.push(text);
-        flushStreamDraft(turn).catch(() => {});
+        const seg = turn.activeSegment;
+        seg.chunks.push(text);
+        flushStreamDraft(turn, { segment: seg }).catch(() => {});
       }
       return;
     }
@@ -3172,6 +3423,10 @@ function sanitizeStreamDraftText(rawText) {
 
       const category = classifyToolKind(update);
       const existingTool = toolCallId ? turn.tools.get(toolCallId) : null;
+      const isNewToolPhase = kind === 'tool_call' || (!existingTool && Boolean(toolCallId));
+      if (isNewToolPhase && segmentHasContentOrDraft(turn.activeSegment)) {
+        sealActiveSegment(turn);
+      }
       if (!existingTool && toolCallId) {
         turn.tools.set(toolCallId, {
           name: toolName,
@@ -3212,11 +3467,16 @@ function sanitizeStreamDraftText(rawText) {
             args: update.args ?? update.rawInput ?? {},
             error: errorStr,
           });
-          tgClient.sendMessage({
-            chatId: turn.chatId,
-            messageThreadId: turn.messageThreadId,
-            html,
-            disableNotification: !isFailed,
+          if (segmentHasContentOrDraft(turn.activeSegment)) {
+            sealActiveSegment(turn);
+          }
+          enqueueTurnDelivery(turn, async () => {
+            await tgClient.sendMessage({
+              chatId: turn.chatId,
+              messageThreadId: turn.messageThreadId,
+              html,
+              disableNotification: !isFailed,
+            }).catch(() => {});
           }).catch(() => {});
         }
       }
@@ -3321,6 +3581,10 @@ function sanitizeStreamDraftText(rawText) {
     };
     pendingPermissions.set(reqId, record);
 
+    // REQ-ACP-032: Seal any active prose and remove compact Working status before posting the
+    // approval card so the card stays strictly below prior prose and nothing edits above it.
+    await prepareTurnForInterruptingMessage(activeTurnForTopic);
+
     const html = formatAcpPermissionHtml({ workspaceLabel, toolCall, resolution: null });
     const replyMarkup = buildAcpPermissionKeyboard(reqId, options, {
       allowSessionEdits,
@@ -3412,7 +3676,6 @@ function sanitizeStreamDraftText(rawText) {
       return { started: false, reason: 'session_error', error: err?.message };
     }
 
-    nextStreamDraftId = (nextStreamDraftId % 2_000_000_000) + 1;
     const verbosity = getVerbosity(topicKey, sessionInfo.binding);
     const turn = {
       topicKey,
@@ -3425,7 +3688,10 @@ function sanitizeStreamDraftText(rawText) {
       startedAt: Date.now(),
       finished: false,
       cancelled: false,
-      assistantChunks: [],
+      activeSegment: createStreamSegment(allocateStreamDraftId()),
+      deliveryChain: Promise.resolve(),
+      deliveredSegments: 0,
+      outboundDirectives: [],
       tools: new Map(),
       toolCounts: { read: 0, edit: 0, execute: 0, other: 0 },
       failedToolIds: new Set(),
@@ -3433,20 +3699,10 @@ function sanitizeStreamDraftText(rawText) {
       currentToolLabel: '',
       statusMessageId: null,
       sendingStatus: false,
+      statusInFlightPromise: null,
       lastStatusEditAt: 0,
       lastStatusHtml: '',
       statusTimer: null,
-      streamMessageId: null,
-      streamDraftId: nextStreamDraftId,
-      usingNativeDraft: false,
-      nativeDraftFailed: false,
-      sendingStream: false,
-      streamDirty: false,
-      lastStreamEditAt: 0,
-      lastStreamHtml: '',
-      streamTimer: null,
-      streamBackoffUntil: 0,
-      streamInFlightPromise: null,
       typingTimer: null,
       seenAskIds: new Set(),
       askedQuestionEntries: new Map(),
@@ -3461,10 +3717,7 @@ function sanitizeStreamDraftText(rawText) {
 
     // Send immediate typing indicator and keep it alive while working (paused while waiting on permission)
     const sendTypingIfWorking = () => {
-      const hasPendingPerm = Array.from(pendingPermissions.values()).some(
-        (p) => p.topicKey === topicKey
-      );
-      if (!turn.finished && !hasPendingPerm) {
+      if (!turn.finished && !hasPendingPermissionForTopic(topicKey)) {
         tgClient.sendChatAction({
           chatId: turn.chatId,
           messageThreadId: turn.messageThreadId,
@@ -3484,23 +3737,28 @@ function sanitizeStreamDraftText(rawText) {
           prompt: promptBlocks,
         });
         turn.finished = true;
-        if (turn.streamTimer) {
-          clearTimeout(turn.streamTimer);
-          turn.streamTimer = null;
+        const finalSeg = turn.activeSegment;
+        finalSeg.sealed = true;
+        if (finalSeg.streamTimer) {
+          clearTimeout(finalSeg.streamTimer);
+          finalSeg.streamTimer = null;
         }
-        if (turn.streamInFlightPromise) {
-          await turn.streamInFlightPromise.catch(() => {});
+        await turn.deliveryChain.catch(() => {});
+        if (finalSeg.streamInFlightPromise) {
+          await finalSeg.streamInFlightPromise.catch(() => {});
         }
         await cleanupWorkingStatus(turn);
 
-        const rawAssistantText = turn.assistantChunks.join('');
+        const rawAssistantText = finalSeg.chunks.join('');
         const finalText = turn.askedQuestions.length > 0
           ? stripDuplicateAskQuestionText(rawAssistantText, turn.askedQuestions)
           : rawAssistantText.trim();
 
         const outboundCfg = getOutboundConfig();
-        const { cleanedText: renderedText, directives: outboundDirectives } =
+        const { cleanedText: renderedText, directives: finalOutboundDirectives } =
           extractOutboundDirectives(finalText);
+        const outboundDirectives = [...turn.outboundDirectives, ...finalOutboundDirectives];
+        turn.outboundDirectives = [];
 
         if (renderedText) {
           const latestBinding = getTopicBinding(turn.chatId, turn.messageThreadId, stateDir);
@@ -3511,12 +3769,14 @@ function sanitizeStreamDraftText(rawText) {
             text: renderedText,
             binding: latestBinding,
             disableNotification: false,
-            streamMessageId: turn.streamMessageId,
+            streamMessageId: finalSeg.streamMessageId,
+            replaceDraftWithFreshMessage: true,
           });
-          turn.streamMessageId = null;
-        } else if (turn.streamMessageId) {
-          const staleStreamId = turn.streamMessageId;
-          turn.streamMessageId = null;
+          finalSeg.streamMessageId = null;
+          turn.deliveredSegments += 1;
+        } else if (finalSeg.streamMessageId) {
+          const staleStreamId = finalSeg.streamMessageId;
+          finalSeg.streamMessageId = null;
           if (typeof tgClient.deleteMessage === 'function') {
             await tgClient.deleteMessage({ chatId: turn.chatId, messageId: staleStreamId }).catch(() => {});
           }
@@ -3544,7 +3804,7 @@ function sanitizeStreamDraftText(rawText) {
             chatId: turn.chatId,
             messageThreadId: turn.messageThreadId,
             html: `🤖 <b>Antigravity</b> <code>[${escapeHtml(turn.projectName)}]</code>\n<i>Turn finished (${escapeHtml(stopReason)}).</i>${failNote}`,
-            disableNotification: true,
+            disableNotification: false,
           });
         }
 
@@ -3576,20 +3836,23 @@ function sanitizeStreamDraftText(rawText) {
         }
       } catch (err) {
         turn.finished = true;
-        if (turn.streamTimer) {
-          clearTimeout(turn.streamTimer);
-          turn.streamTimer = null;
+        const finalSeg = turn.activeSegment;
+        finalSeg.sealed = true;
+        if (finalSeg.streamTimer) {
+          clearTimeout(finalSeg.streamTimer);
+          finalSeg.streamTimer = null;
         }
-        if (turn.streamInFlightPromise) {
-          await turn.streamInFlightPromise.catch(() => {});
+        await turn.deliveryChain.catch(() => {});
+        if (finalSeg.streamInFlightPromise) {
+          await finalSeg.streamInFlightPromise.catch(() => {});
         }
         await cleanupWorkingStatus(turn);
         activeTurns.delete(topicKey);
 
         if (turn.cancelled) {
-          if (turn.streamMessageId && typeof tgClient.deleteMessage === 'function') {
-            const staleStreamId = turn.streamMessageId;
-            turn.streamMessageId = null;
+          if (finalSeg.streamMessageId && typeof tgClient.deleteMessage === 'function') {
+            const staleStreamId = finalSeg.streamMessageId;
+            finalSeg.streamMessageId = null;
             await tgClient.deleteMessage({ chatId: turn.chatId, messageId: staleStreamId }).catch(() => {});
           }
           await tgClient.sendMessage({
@@ -7430,9 +7693,12 @@ function sanitizeStreamDraftText(rawText) {
     activeTranscribeSessions.clear();
     for (const turn of activeTurns.values()) {
       turn.cancelled = true;
-      if (turn.streamTimer) {
-        clearTimeout(turn.streamTimer);
-        turn.streamTimer = null;
+      if (turn.activeSegment) {
+        turn.activeSegment.sealed = true;
+        if (turn.activeSegment.streamTimer) {
+          clearTimeout(turn.activeSegment.streamTimer);
+          turn.activeSegment.streamTimer = null;
+        }
       }
       await cleanupWorkingStatus(turn).catch(() => {});
       await acpClient.cancel({ sessionId: turn.sessionId }).catch(() => {});
