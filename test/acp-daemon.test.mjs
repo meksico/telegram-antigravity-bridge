@@ -2841,15 +2841,20 @@ test('REQ-ACP-026: throttled incremental streaming delivers first tokens early, 
     });
     await new Promise((r) => setTimeout(r, 25));
 
-    // Finish turn — final reconciliation edits the same bubble cleanly without cursor
+    // Finish turn — REQ-ACP-032 sends fresh notifying final reply and deletes silent draft bubble
     promptResolvers.shift().resolve({ stopReason: 'end_turn' });
     await turn1.turnPromise;
 
-    const finalEdit = tg.edited.at(-1);
-    assert.equal(finalEdit.messageId, statusMsg.message_id);
-    assert.ok(finalEdit.html.includes('First streamed tokens arriving'));
-    assert.ok(finalEdit.html.includes('complete answer.'));
-    assert.equal(finalEdit.html.includes('▍'), false, 'Final reconciled reply must remove streaming cursor');
+    const finalMsg = tg.sent.find((m) => m.html.includes('First streamed tokens arriving'));
+    assert.ok(finalMsg, 'Fresh final reply must be sent');
+    assert.ok(finalMsg.message_id > statusMsg.message_id, 'Fresh final reply must post below draft');
+    assert.equal(finalMsg.disableNotification, false, 'Final reply must trigger Telegram notification');
+    assert.ok(finalMsg.html.includes('complete answer.'));
+    assert.equal(finalMsg.html.includes('▍'), false, 'Final reply must omit streaming cursor');
+    assert.ok(
+      tg.deleted.some((d) => d.messageId === statusMsg.message_id),
+      'Silent draft bubble must be deleted after fresh final reply is sent'
+    );
 
     // 2. When final reply triggers .md document delivery, draft bubble is deleted cleanly
     const sentBefore2 = tg.sent.length;
@@ -3296,9 +3301,14 @@ test('REQ-ACP-029: native sendMessageDraft streams smoothly with same draftId an
 
     promptResolvers.shift().resolve({ stopReason: 'end_turn' });
     await turn2.turnPromise;
+    const fallbackFinal = tg.sent.at(-1);
+    assert.ok(fallbackFinal.message_id > fallbackMsgId, 'Fallback final reply must post fresh below draft');
+    assert.equal(fallbackFinal.disableNotification, false, 'Fallback final reply must notify');
+    assert.ok(fallbackFinal.html.includes('Fallback streaming text'));
+    assert.equal(fallbackFinal.html.includes('▍'), false, 'Fallback final reply must omit streaming cursor');
     assert.ok(
-      tg.edited.some((e) => e.messageId === fallbackMsgId && e.html.includes('Fallback streaming text')),
-      'Fallback draft reconciled cleanly via editMessageText'
+      tg.deleted.some((d) => d.messageId === fallbackMsgId),
+      'Fallback silent draft must be deleted after fresh final reply is sent'
     );
   } finally {
     fs.rmSync(tmpState, { recursive: true, force: true });
@@ -3760,5 +3770,451 @@ test('REQ-ACP-031: universal Telegram media_group_id album coalescing (photos, u
   } finally {
     fs.rmSync(tmpState, { recursive: true, force: true });
     fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-032: segmented multi-phase streaming, approval card re-anchoring, fresh notifying final delivery & race safety', async () => {
+  const makeFixture = ({ hasDeleteMessage = true, withNativeDraft = false } = {}) => {
+    const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-acp-seg-'));
+    const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-ws-seg-'));
+    const tg = createMockTgClient();
+    const drafts = [];
+    if (!hasDeleteMessage) {
+      delete tg.deleteMessage;
+    }
+    if (withNativeDraft) {
+      tg.sendMessageDraft = async (msg) => {
+        drafts.push(msg);
+        return true;
+      };
+    }
+
+    const acp = createMockAcpClient();
+    const promptResolvers = [];
+    acp.prompt = (params) => {
+      acp.calls.prompt.push(params);
+      return new Promise((resolve) => {
+        promptResolvers.push({ params, resolve });
+      });
+    };
+
+    const config = {
+      version: '2.27.0',
+      rootDir: process.cwd(),
+      stateDir: tmpState,
+      chatId: '-100888',
+      allowedUserIds: ['42'],
+      acp: {
+        defaultMode: 'default',
+        autonomyPolicy: 'prompt',
+        verbosity: 'compact',
+        projectsRoot: path.dirname(tmpWs),
+        defaultWorkspace: tmpWs,
+        statusThrottleMs: 10,
+        streamEnabled: true,
+        streamNativeDraft: withNativeDraft,
+        streamThrottleMs: 200,
+        streamMinChars: 1,
+      },
+    };
+
+    const ctrl = createAcpTelegramController({
+      config,
+      tgClient: tg,
+      acpClient: acp,
+      limitsProvider: { getLimits: async () => ({ buckets: [] }) },
+    });
+
+    const cleanup = async () => {
+      await ctrl.shutdown().catch(() => {});
+      fs.rmSync(tmpState, { recursive: true, force: true });
+      fs.rmSync(tmpWs, { recursive: true, force: true });
+    };
+
+    return { tg, drafts, acp, promptResolvers, ctrl, cleanup };
+  };
+
+  // 1. Multi-phase forum fallback turn with approval card
+  {
+    const { tg, acp, promptResolvers, ctrl, cleanup } = makeFixture();
+    try {
+      const turn = await ctrl.handleMessage({
+        from: { id: 42 },
+        chat: { id: -100888, type: 'supergroup' },
+        message_thread_id: 11,
+        text: 'Inspect and patch',
+      });
+      const sid = turn.sessionId;
+
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Phase 1 prose.' } },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const seg1Draft = tg.sent.find((m) => m.html.includes('Phase 1 prose.'));
+      assert.ok(seg1Draft, 'seg1 draft should be created');
+      assert.equal(seg1Draft.disableNotification, true);
+
+      // read_file starts a new tool phase -> seals seg1 silently without cursor, creates Working… below
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-read',
+          name: 'read_file',
+          kind: 'read',
+          status: 'in_progress',
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const seg1FinalEdit = tg.edited.filter((e) => e.messageId === seg1Draft.message_id).at(-1);
+      assert.ok(seg1FinalEdit, 'seg1 draft should be reconciled silently on tool boundary');
+      assert.equal(seg1FinalEdit.html.includes('▍'), false, 'sealed seg1 must remove cursor');
+      const workingMsg = tg.sent.find((m) => m.html.includes('Working'));
+      assert.ok(workingMsg && workingMsg.message_id > seg1Draft.message_id, 'Working status posts below seg1');
+
+      const editsToSeg1BeforePerm = tg.edited.filter((e) => e.messageId === seg1Draft.message_id).length;
+
+      // Permission request deletes Working status and posts approval card below seg1
+      await acp.triggerPermission({
+        id: 'rpc-seg-1',
+        method: 'session/request_permission',
+        params: {
+          sessionId: sid,
+          toolCall: { name: 'run_command', kind: 'execute', args: { CommandLine: 'npm test' } },
+          options: [
+            { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      });
+      const permCard = tg.sent.find((m) => m.html.includes('Permission Required'));
+      assert.ok(permCard, 'Permission card must be sent');
+      assert.ok(permCard.message_id > seg1Draft.message_id, 'permCard must post below seg1');
+      assert.ok(
+        tg.deleted.some((d) => d.messageId === workingMsg.message_id),
+        'Working status must be deleted before approval card'
+      );
+
+      // User approves
+      await ctrl.handleCallbackQuery({
+        id: 'cq-seg-1',
+        from: { id: 42 },
+        message: { message_id: permCard.message_id, chat: { id: -100888, type: 'supergroup' }, message_thread_id: 11 },
+        data: permCard.replyMarkup.inline_keyboard[0][0].callback_data,
+      });
+
+      // Phase 2 prose streams below permCard
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Phase 2 prose.' } },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const seg2Draft = tg.sent.find((m) => m.html.includes('Phase 2 prose.'));
+      assert.ok(seg2Draft && seg2Draft.message_id > permCard.message_id, 'seg2 must post below permCard');
+
+      // edit_file seals seg2 silently
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-edit',
+          name: 'edit_file',
+          kind: 'edit',
+          status: 'in_progress',
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const seg2FinalEdit = tg.edited.filter((e) => e.messageId === seg2Draft.message_id).at(-1);
+      assert.ok(seg2FinalEdit && !seg2FinalEdit.html.includes('▍'), 'seg2 sealed silently without cursor');
+
+      // Final reply streams (morphing edit_file's Working bubble) and finishes via fresh notifying message with draft deleted
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All done safely.' } },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const finalDraftEdit = tg.edited.find((e) => e.html.includes('All done safely.'));
+      const finalDraftSent = tg.sent.find((m) => m.html.includes('All done safely.'));
+      const finalDraftId = finalDraftEdit?.messageId ?? finalDraftSent?.message_id;
+      assert.ok(finalDraftId != null, 'Final draft should stream before completion');
+
+      promptResolvers.shift().resolve({ stopReason: 'end_turn' });
+      await turn.turnPromise;
+
+      const finalMsg = tg.sent.at(-1);
+      assert.ok(finalMsg.html.includes('All done safely.'));
+      assert.equal(finalMsg.disableNotification, false, 'Final message must notify');
+      assert.equal(finalMsg.html.includes('▍'), false);
+      assert.ok(
+        tg.deleted.some((d) => d.messageId === finalDraftId),
+        'Final ephemeral draft must be deleted'
+      );
+      assert.ok(
+        seg1Draft.message_id < permCard.message_id &&
+          permCard.message_id < seg2Draft.message_id &&
+          seg2Draft.message_id < finalMsg.message_id,
+        'Strict message ID order seg1 < permCard < seg2 < finalMsg'
+      );
+      assert.equal(
+        tg.edited.filter((e) => e.messageId === seg1Draft.message_id).length,
+        editsToSeg1BeforePerm,
+        'seg1 must never be edited after permCard'
+      );
+    } finally {
+      await cleanup();
+    }
+  }
+
+  // 2. Pre-approval compact status never morphs above approval card
+  {
+    const { tg, acp, promptResolvers, ctrl, cleanup } = makeFixture();
+    try {
+      const turn = await ctrl.handleMessage({
+        from: { id: 42 },
+        chat: { id: -100888, type: 'supergroup' },
+        message_thread_id: 12,
+        text: 'Run check',
+      });
+      const sid = turn.sessionId;
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'read_file', status: 'in_progress' },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const statusMsg = tg.sent.find((m) => m.html.includes('Working'));
+      assert.ok(statusMsg);
+
+      await acp.triggerPermission({
+        id: 'rpc-seg-2',
+        method: 'session/request_permission',
+        params: {
+          sessionId: sid,
+          toolCall: { name: 'run_command', kind: 'execute', args: { CommandLine: 'ls' } },
+          options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+        },
+      });
+      const permCard = tg.sent.find((m) => m.html.includes('Permission Required'));
+      assert.ok(tg.deleted.some((d) => d.messageId === statusMsg.message_id));
+
+      await ctrl.handleCallbackQuery({
+        id: 'cq-seg-2',
+        from: { id: 42 },
+        message: { message_id: permCard.message_id, chat: { id: -100888, type: 'supergroup' }, message_thread_id: 12 },
+        data: permCard.replyMarkup.inline_keyboard[0][0].callback_data,
+      });
+
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Post-approval reply.' } },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      promptResolvers.shift().resolve({ stopReason: 'end_turn' });
+      await turn.turnPromise;
+
+      const finalMsg = tg.sent.at(-1);
+      assert.ok(finalMsg.message_id > permCard.message_id, 'Final reply must appear strictly below permCard');
+      assert.equal(finalMsg.disableNotification, false);
+      assert.ok(finalMsg.html.includes('Post-approval reply.'));
+    } finally {
+      await cleanup();
+    }
+  }
+
+  // 3. Native sendMessageDraft segmentation rotates draftId across tool/approval phases
+  {
+    const { tg, drafts, acp, promptResolvers, ctrl, cleanup } = makeFixture({ withNativeDraft: true });
+    try {
+      const turn = await ctrl.handleMessage({
+        from: { id: 42 },
+        chat: { id: -100888, type: 'supergroup' },
+        message_thread_id: 13,
+        text: 'Native segment test',
+      });
+      const sid = turn.sessionId;
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Pre-tool draft.' } },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(drafts.length, 1);
+
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'tc-n1', name: 'read_file', status: 'in_progress' },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const committedSeg1 = tg.sent.find((m) => m.html.includes('Pre-tool draft.'));
+      assert.ok(committedSeg1, 'Native pre-tool prose must commit silently on tool call');
+      assert.equal(committedSeg1.disableNotification, true);
+
+      await acp.triggerPermission({
+        id: 'rpc-seg-3',
+        method: 'session/request_permission',
+        params: {
+          sessionId: sid,
+          toolCall: { name: 'run_command', kind: 'execute', args: { CommandLine: 'pwd' } },
+          options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+        },
+      });
+      const permCard = tg.sent.find((m) => m.html.includes('Permission Required'));
+      assert.ok(permCard.message_id > committedSeg1.message_id);
+
+      await ctrl.handleCallbackQuery({
+        id: 'cq-seg-3',
+        from: { id: 42 },
+        message: { message_id: permCard.message_id, chat: { id: -100888, type: 'supergroup' }, message_thread_id: 13 },
+        data: permCard.replyMarkup.inline_keyboard[0][0].callback_data,
+      });
+
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Post-approval native.' } },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(drafts.length, 2);
+      assert.notEqual(drafts[1].draftId, drafts[0].draftId, 'Post-approval segment must use new draftId');
+
+      promptResolvers.shift().resolve({ stopReason: 'end_turn' });
+      await turn.turnPromise;
+      const finalMsg = tg.sent.at(-1);
+      assert.ok(finalMsg.html.includes('Post-approval native.'));
+      assert.equal(finalMsg.disableNotification, false);
+      assert.ok(finalMsg.message_id > permCard.message_id);
+    } finally {
+      await cleanup();
+    }
+  }
+
+  // 4. Pre-tool prose + tool + empty post-tool end alerts via Turn finished
+  {
+    const { tg, acp, promptResolvers, ctrl, cleanup } = makeFixture();
+    try {
+      const turn = await ctrl.handleMessage({
+        from: { id: 42 },
+        chat: { id: -100888, type: 'supergroup' },
+        message_thread_id: 14,
+        text: 'Do tool only finish',
+      });
+      const sid = turn.sessionId;
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking now.' } },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'tc-e1', name: 'read_file', status: 'in_progress' },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      promptResolvers.shift().resolve({ stopReason: 'end_turn' });
+      await turn.turnPromise;
+
+      const doneMsg = tg.sent.find((m) => m.html.includes('Turn finished (end_turn)'));
+      assert.ok(doneMsg, 'Empty post-tool completion must send Turn finished');
+      assert.equal(doneMsg.disableNotification, false, 'Turn finished fallback must notify');
+    } finally {
+      await cleanup();
+    }
+  }
+
+  // 5. Graceful fallback when deleteMessage is unavailable
+  {
+    const { tg, acp, promptResolvers, ctrl, cleanup } = makeFixture({ hasDeleteMessage: false });
+    try {
+      const turn = await ctrl.handleMessage({
+        from: { id: 42 },
+        chat: { id: -100888, type: 'supergroup' },
+        message_thread_id: 15,
+        text: 'No delete perm',
+      });
+      const sid = turn.sessionId;
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Draft without delete.' } },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      const draftMsg = tg.sent.find((m) => m.html.includes('Draft without delete.'));
+      assert.ok(draftMsg);
+
+      promptResolvers.shift().resolve({ stopReason: 'end_turn' });
+      await turn.turnPromise;
+      const finalEdit = tg.edited.filter((e) => e.messageId === draftMsg.message_id).at(-1);
+      assert.ok(finalEdit && finalEdit.html.includes('Draft without delete.'));
+      assert.equal(finalEdit.html.includes('▍'), false, 'Fallback edit reconciliation removes cursor');
+    } finally {
+      await cleanup();
+    }
+  }
+
+  // 6. In-flight delayed draft sendMessage racing tool_call + handlePermissionRequest
+  {
+    const { tg, acp, promptResolvers, ctrl, cleanup } = makeFixture();
+    try {
+      const origSend = tg.sendMessage;
+      let delayedFirstDraft = false;
+      tg.sendMessage = async (msg) => {
+        if (!delayedFirstDraft && msg.html.includes('Race prose.')) {
+          delayedFirstDraft = true;
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        return origSend(msg);
+      };
+
+      const turn = await ctrl.handleMessage({
+        from: { id: 42 },
+        chat: { id: -100888, type: 'supergroup' },
+        message_thread_id: 16,
+        text: 'Race test',
+      });
+      const sid = turn.sessionId;
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Race prose.' } },
+      });
+      // Immediately emit tool_call & permission request while first draft sendMessage is still in flight
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'tool_call', toolCallId: 'tc-r1', name: 'read_file', status: 'in_progress' },
+      });
+      const permPromise = acp.triggerPermission({
+        id: 'rpc-seg-race',
+        method: 'session/request_permission',
+        params: {
+          sessionId: sid,
+          toolCall: { name: 'run_command', kind: 'execute', args: { CommandLine: 'echo hi' } },
+          options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+        },
+      });
+      await permPromise;
+
+      const seg1Msg = tg.sent.find((m) => m.html.includes('Race prose.'));
+      const permCard = tg.sent.find((m) => m.html.includes('Permission Required'));
+      assert.ok(seg1Msg && permCard, 'Both seg1 and permCard must be sent');
+      assert.ok(seg1Msg.message_id < permCard.message_id, 'seg1 must still land strictly before permCard');
+      const seg1Last = tg.edited.filter((e) => e.messageId === seg1Msg.message_id).at(-1);
+      assert.equal(seg1Last?.html.includes('▍') ?? false, false, 'No orphaned cursor on sealed seg1');
+
+      await ctrl.handleCallbackQuery({
+        id: 'cq-seg-race',
+        from: { id: 42 },
+        message: { message_id: permCard.message_id, chat: { id: -100888, type: 'supergroup' }, message_thread_id: 16 },
+        data: permCard.replyMarkup.inline_keyboard[0][0].callback_data,
+      });
+
+      acp.emit('session_update', {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Final after race.' } },
+      });
+      promptResolvers.shift().resolve({ stopReason: 'end_turn' });
+      await turn.turnPromise;
+
+      const finalMsg = tg.sent.at(-1);
+      assert.ok(finalMsg.message_id > permCard.message_id, 'finalMsg must land strictly after permCard');
+      assert.equal(finalMsg.disableNotification, false);
+      assert.ok(finalMsg.html.includes('Final after race.'));
+    } finally {
+      await cleanup();
+    }
   }
 });
