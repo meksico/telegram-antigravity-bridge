@@ -55,7 +55,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/remind [time text\|list\|cancel\|status]` | Zero-LLM Telegram voice call reminder scheduler (`REQ-CALL-004`): schedule calls via EN/UK/RU relative durations (`5m`, `10хв`, `1h30m`) or wall-clock times (`18:30`), cancel via inline buttons, and inspect `tgsync-caller.service` health (fail-soft when stopped) |
 | `/sessions` | List recent `agy` sessions with inline buttons to resume any session in the current chat/topic |
 | `/new` | Start a fresh Antigravity session in the current workspace |
-| `/fork [note]` | Branch a new chat (`<Topic>-<ID>`, inheriting parent topic icon) with full cloned conversation history, same role/MCP profile, and bidirectional deep links (`/branch` alias, `/fork here` for in-place) |
+| `/fork [note]` | Branch a new chat (`<Topic>-<ID>`, inheriting parent topic icon) with full cloned history, same role/MCP profile, and bidirectional deep links — works **live mid-turn** in Forum Topics with automatic queue fallback for `/fork here` or non-forum chats (`/branch` alias) |
 | `/cancel` | Abort an in-flight turn and cancel any pending permission cards |
 | `/model` | Inline picker for available Antigravity models |
 | `/mode` | Inline picker for permission mode (`default` / `accept-edits` / `auto` / `plan`); selecting `default` or `plan` also revokes active temporary session grants |

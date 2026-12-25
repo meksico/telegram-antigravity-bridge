@@ -426,6 +426,10 @@ export function createAcpTelegramController({
   }
   const topicConfigOptions = new Map(); // topicKey -> latest ACP configOptions[]
   const activeTurns = new Map(); // topicKey -> turn state
+  const MAX_PENDING_FORKS_PER_TOPIC = 3;
+  const pendingForks = new Map(); // topicKey -> Array<QueuedForkEntry>
+  const pendingForkById = new Map(); // queueId -> QueuedForkEntry
+  const drainingPendingForks = new Set(); // topicKey currently draining
   const pendingMediaGroups = new Map(); // groupKey -> buffer entry (REQ-ACP-031)
   const activeMediaGroupFlushes = new Map(); // topicKey -> { mediaGroupId, cancelled, cancel }
   const rejectedMediaGroups = new Map(); // groupKey -> expiresAtMs
@@ -478,6 +482,621 @@ export function createAcpTelegramController({
     const next = turn.deliveryChain.then(fn, fn);
     turn.deliveryChain = next.catch(() => {});
     return next;
+  }
+
+  function removePendingForkEntry(entry) {
+    if (!entry) return;
+    pendingForkById.delete(entry.id);
+    const queue = pendingForks.get(entry.topicKey);
+    if (!queue) return;
+    const idx = queue.indexOf(entry);
+    if (idx !== -1) {
+      queue.splice(idx, 1);
+    }
+    if (queue.length === 0) {
+      pendingForks.delete(entry.topicKey);
+    }
+  }
+
+  async function cancelPendingForksForTopic(topicKey, { editMessages = true } = {}) {
+    const queue = pendingForks.get(topicKey);
+    if (!queue || queue.length === 0) return 0;
+    const entries = queue.splice(0, queue.length);
+    pendingForks.delete(topicKey);
+    for (const entry of entries) {
+      entry.cancelled = true;
+      pendingForkById.delete(entry.id);
+      if (editMessages && entry.statusMessageId && typeof tgClient.editMessageText === 'function') {
+        await tgClient
+          .editMessageText({
+            chatId: entry.chatId,
+            messageId: entry.statusMessageId,
+            html: '🛑 <b>Queued /fork cancelled.</b>',
+            replyMarkup: { inline_keyboard: [] },
+          })
+          .catch(() => {});
+      }
+    }
+    return entries.length;
+  }
+
+  async function enqueuePendingFork({
+    topicKey,
+    chatId,
+    messageThreadId,
+    cmdArgs,
+    msg,
+    reason,
+    detailHtml,
+  }) {
+    const current = pendingForks.get(topicKey) || [];
+    if (current.length >= MAX_PENDING_FORKS_PER_TOPIC) {
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        replyToMessageId: msg?.message_id ?? null,
+        html: `⏳ <b>Already have ${MAX_PENDING_FORKS_PER_TOPIC} queued /fork requests for this chat.</b> Wait for the turn to finish or cancel one.`,
+        disableNotification: true,
+      });
+      return { handled: true, command: 'fork', reason: 'queue_full' };
+    }
+
+    const id = crypto.randomBytes(4).toString('hex');
+    const entry = {
+      id,
+      topicKey,
+      chatId: String(chatId),
+      messageThreadId,
+      cmdArgs,
+      msg,
+      reason,
+      statusMessageId: null,
+      cancelled: false,
+      createdAt: Date.now(),
+    };
+    current.push(entry);
+    pendingForks.set(topicKey, current);
+    pendingForkById.set(id, entry);
+
+    const sent = await tgClient.sendMessage({
+      chatId,
+      messageThreadId,
+      replyToMessageId: msg?.message_id ?? null,
+      html: detailHtml,
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            {
+              text: '❌ Cancel queued fork',
+              callback_data: `ac:fork:cancel:${id}`,
+            },
+          ],
+        ],
+      },
+      disableNotification: true,
+    });
+    entry.statusMessageId = sent?.message_id ?? null;
+
+    if (
+      !entry.cancelled &&
+      !activeTurns.has(topicKey) &&
+      !activeMediaGroupFlushes.has(topicKey) &&
+      !controllerShuttingDown
+    ) {
+      void drainPendingForks(topicKey);
+    }
+
+    return {
+      handled: true,
+      command: 'fork',
+      reason: 'queued',
+      queueId: id,
+      queueReason: reason,
+    };
+  }
+
+  async function drainPendingForks(topicKey) {
+    if (drainingPendingForks.has(topicKey) || controllerShuttingDown) return;
+    drainingPendingForks.add(topicKey);
+    try {
+      while (
+        !controllerShuttingDown &&
+        !activeTurns.has(topicKey) &&
+        !activeMediaGroupFlushes.has(topicKey)
+      ) {
+        const queue = pendingForks.get(topicKey);
+        if (!queue || queue.length === 0) break;
+        const entry = queue.shift();
+        if (queue.length === 0) {
+          pendingForks.delete(topicKey);
+        }
+        pendingForkById.delete(entry.id);
+        if (entry.cancelled) continue;
+        if (entry.statusMessageId && typeof tgClient.editMessageText === 'function') {
+          await tgClient
+            .editMessageText({
+              chatId: entry.chatId,
+              messageId: entry.statusMessageId,
+              html: '🌿 <b>Running queued /fork…</b>',
+              replyMarkup: { inline_keyboard: [] },
+            })
+            .catch(() => {});
+        }
+        try {
+          await executeForkCommand({
+            chatId: entry.chatId,
+            messageThreadId: entry.messageThreadId,
+            cmdArgs: entry.cmdArgs,
+            msg: entry.msg,
+            isQueuedExecution: true,
+          });
+        } catch {
+          // Keep draining remaining queued forks on unexpected errors
+        }
+      }
+    } finally {
+      drainingPendingForks.delete(topicKey);
+    }
+  }
+
+  async function executeForkCommand({
+    chatId,
+    messageThreadId,
+    cmdArgs = '',
+    msg = null,
+    isQueuedExecution = false,
+  }) {
+    const topicKey = makeTopicKey(chatId, messageThreadId);
+    const parentBinding = getTopicBinding(chatId, messageThreadId, stateDir);
+    const parentSessionId = String(
+      activeTurns.get(topicKey)?.sessionId || parentBinding?.sessionId || ''
+    ).trim();
+    if (!parentSessionId) {
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: 'ℹ️ <b>No active session in this chat yet.</b> Send a message first, then run /fork to branch from it.',
+        disableNotification: true,
+      });
+      return { handled: true, command: 'fork', reason: 'no_session' };
+    }
+
+    if (typeof acpClient.forkSession !== 'function') {
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        html: '❌ <b>Session forking is not supported by the active ACP client.</b>',
+        disableNotification: true,
+      });
+      return { handled: true, command: 'fork', reason: 'unsupported' };
+    }
+
+    const {
+      mode: forkMode,
+      note: forkNote,
+      anchorUrl: explicitAnchorUrl,
+      anchorMessageId: explicitUrlMessageId,
+    } = parseForkCommandArgs(cmdArgs);
+
+    const shouldAttemptNewTopic =
+      forkMode !== 'inplace' &&
+      typeof tgClient.createForumTopic === 'function' &&
+      msg?.chat?.is_forum !== false;
+
+    const isMediaFlushActive = activeMediaGroupFlushes.has(topicKey);
+    const isTurnActive = activeTurns.has(topicKey);
+
+    if (isMediaFlushActive) {
+      return enqueuePendingFork({
+        topicKey,
+        chatId,
+        messageThreadId,
+        cmdArgs,
+        msg,
+        reason: 'media_flush_busy',
+        detailHtml:
+          '⏳ <b>Fork queued.</b> Waiting for the incoming media album to finish before creating the branch.',
+      });
+    }
+
+    if (isTurnActive && !shouldAttemptNewTopic) {
+      return enqueuePendingFork({
+        topicKey,
+        chatId,
+        messageThreadId,
+        cmdArgs,
+        msg,
+        reason: 'inplace_busy',
+        detailHtml:
+          forkMode === 'inplace'
+            ? '⏳ <b>In-place /fork queued.</b> Will branch here automatically once the running turn finishes.'
+            : '⏳ <b>Fork queued.</b> Forum topics are unavailable in this chat — will branch in-place once the running turn finishes.',
+      });
+    }
+
+    const safeParentBinding = parentBinding || {};
+    const cwd = safeParentBinding.cwd || resolveInitialCwd(chatId, messageThreadId);
+    const projectName = safeParentBinding.projectName || path.basename(cwd) || cwd;
+
+    // Preserve exact active role & isolated MCP profile from parent chat (REQ-ACP-021)
+    const parentRoleInfo = resolveEffectiveRole(
+      chatId,
+      messageThreadId,
+      cwd,
+      safeParentBinding,
+      safeParentBinding.roleId || safeParentBinding.roleOverride || ''
+    );
+    const mcpServers = parentRoleInfo.profileName
+      ? loadRoleMcpServers(parentRoleInfo.profileName, config)
+      : [];
+
+    const resolvedParentMeta = mergeTopicMetadata(
+      readStoredTopicMeta(topicKey, safeParentBinding),
+      extractLiveTopicMetaFromMessage(msg)
+    );
+    const parentKnownForkShortId = String(safeParentBinding.forkShortId ?? '').trim();
+    const rawParentName = resolvedParentMeta.topicName || projectName || 'Chat';
+    const parentBaseName =
+      stripForkDecorations(rawParentName, { knownShortId: parentKnownForkShortId }) ||
+      projectName ||
+      'Chat';
+    const parentIconColor = resolvedParentMeta.topicIconColor;
+    const parentIconCustomEmojiId = resolvedParentMeta.topicIconCustomEmojiId;
+    const forkShortId = generateForkShortId();
+    const branchTitle = buildForkTopicName({
+      baseName: rawParentName,
+      shortId: forkShortId,
+      knownShortId: parentKnownForkShortId,
+      note: forkNote,
+    });
+
+    const chatUsername = String(msg?.chat?.username ?? '').trim();
+    const resolvedAnchor = resolveForkAnchorMessageId(msg, messageThreadId);
+    const anchorMessageId = explicitAnchorUrl
+      ? explicitUrlMessageId ?? resolvedAnchor.messageId
+      : resolvedAnchor.messageId;
+    const isExplicitReply = Boolean(explicitAnchorUrl) || resolvedAnchor.isExplicitReply;
+    const parentDeepLink =
+      explicitAnchorUrl ||
+      buildTelegramMessageDeepLink({
+        chatId,
+        chatUsername,
+        messageThreadId,
+        messageId: anchorMessageId,
+      });
+
+    let forkedSessionId = '';
+    let forkedResult = null;
+    try {
+      if (parentRoleInfo.roleId) {
+        syncSessionRoleOverride({ cwd, roleId: parentRoleInfo.roleId }, config);
+      }
+      forkedResult = await acpClient.forkSession({
+        sessionId: parentSessionId,
+        cwd,
+        ...(mcpServers.length > 0 ? { mcpServers } : {}),
+      });
+      forkedSessionId = String(forkedResult?.sessionId ?? '').trim();
+      if (!forkedSessionId) {
+        throw new Error('ACP session/fork did not return a sessionId');
+      }
+      if (parentRoleInfo.roleId) {
+        syncSessionRoleOverride(
+          { sessionId: forkedSessionId, roleId: parentRoleInfo.roleId, cwd, clearCwd: true },
+          config
+        );
+      }
+    } catch (err) {
+      if (parentRoleInfo.roleId) {
+        syncSessionRoleOverride({ cwd, clearCwd: true }, config);
+      }
+      if (isTurnActive && !isQueuedExecution) {
+        if (activeTurns.has(topicKey) || activeMediaGroupFlushes.has(topicKey)) {
+          return enqueuePendingFork({
+            topicKey,
+            chatId,
+            messageThreadId,
+            cmdArgs,
+            msg,
+            reason: 'acp_mid_turn_error',
+            detailHtml: `⏳ <b>Mid-turn /fork deferred to queue.</b> ACP could not fork while busy (<code>${escapeHtml(String(err?.message || err).slice(0, 140))}</code>) — will create the branch automatically once the current turn finishes.`,
+          });
+        }
+        return executeForkCommand({
+          chatId,
+          messageThreadId,
+          cmdArgs,
+          msg,
+          isQueuedExecution: true,
+        });
+      }
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        replyToMessageId: msg?.message_id ?? null,
+        html: `❌ <b>Failed to fork session:</b> <code>${escapeHtml(err?.message || err)}</code>`,
+        disableNotification: true,
+      });
+      return { handled: true, command: 'fork', reason: 'fork_error' };
+    }
+
+    // Try creating a dedicated Telegram Forum Topic unless `/fork here` or chat explicitly disables forums
+    let newThreadId = null;
+    let createdTopicMeta = null;
+    let usedParentCustomEmoji = Boolean(parentIconCustomEmojiId);
+    let topicFallbackReason = '';
+
+    if (shouldAttemptNewTopic) {
+      try {
+        let createdTopic = null;
+        try {
+          createdTopic = await tgClient.createForumTopic({
+            chatId,
+            name: branchTitle,
+            ...(parentIconColor != null ? { iconColor: parentIconColor } : {}),
+            ...(parentIconCustomEmojiId ? { iconCustomEmojiId: parentIconCustomEmojiId } : {}),
+          });
+        } catch (iconErr) {
+          const errMsg = String(iconErr?.message || iconErr || '');
+          const isNonRetryableForumError =
+            /not a forum|not enough rights|have no rights|forbidden|chat not found/i.test(
+              errMsg
+            );
+          if (parentIconCustomEmojiId && !isNonRetryableForumError) {
+            // Retry without custom emoji if Telegram rejects a non-standard premium icon
+            usedParentCustomEmoji = false;
+            createdTopic = await tgClient.createForumTopic({
+              chatId,
+              name: branchTitle,
+              ...(parentIconColor != null ? { iconColor: parentIconColor } : {}),
+            });
+          } else {
+            throw iconErr;
+          }
+        }
+        if (createdTopic?.message_thread_id != null) {
+          newThreadId = Number(createdTopic.message_thread_id);
+          createdTopicMeta = createdTopic;
+        }
+      } catch (err) {
+        topicFallbackReason = String(err?.message || err || 'topics_unavailable');
+      }
+    }
+
+    if (newThreadId == null && (activeTurns.has(topicKey) || activeMediaGroupFlushes.has(topicKey))) {
+      if (typeof acpClient.closeSession === 'function') {
+        await acpClient.closeSession({ sessionId: forkedSessionId }).catch(() => {});
+      }
+      return enqueuePendingFork({
+        topicKey,
+        chatId,
+        messageThreadId,
+        cmdArgs,
+        msg,
+        reason: 'topic_unavailable_busy',
+        detailHtml:
+          '⏳ <b>Fork queued.</b> Could not create a new forum topic while a turn is running — will branch in-place automatically once the current turn finishes.',
+      });
+    }
+
+    const inheritedPatch = {
+      sessionId: forkedSessionId,
+      cwd,
+      projectName,
+      model: safeParentBinding.model || '',
+      thoughtLevel: safeParentBinding.thoughtLevel || '',
+      mode: safeParentBinding.mode || '',
+      autonomyPolicy: safeParentBinding.autonomyPolicy || '',
+      verbosity: safeParentBinding.verbosity || '',
+      markdownFileMode: safeParentBinding.markdownFileMode || '',
+      voiceProvider: safeParentBinding.voiceProvider || '',
+      voiceEchoTranscript: safeParentBinding.voiceEchoTranscript ?? null,
+      voiceAcpPreTranscribe: safeParentBinding.voiceAcpPreTranscribe ?? null,
+      ...(parentRoleInfo.roleId
+        ? { roleId: parentRoleInfo.roleId, roleOverride: parentRoleInfo.roleId }
+        : {}),
+      // Always reset temporary session grants fail-closed on a new branch
+      editGrantSessionId: '',
+      zoneAGrantSessionId: '',
+      parentSessionId,
+      parentTopicKey: topicKey,
+      parentThreadId: messageThreadId,
+      parentMessageId: anchorMessageId,
+      parentDeepLink,
+      forkShortId,
+      title: branchTitle,
+      usage: safeParentBinding.usage ?? null,
+    };
+
+    const roleLabel = parentRoleInfo.roleId || 'default';
+    const modelLabel =
+      safeParentBinding.model || config.acp?.defaultModel || 'server default';
+
+    if (newThreadId != null) {
+      const targetTopicKey = makeTopicKey(chatId, newThreadId);
+      const forkedIconColor =
+        createdTopicMeta?.icon_color != null
+          ? Number(createdTopicMeta.icon_color)
+          : parentIconColor;
+      const forkedIconCustomEmojiId = String(
+        createdTopicMeta?.icon_custom_emoji_id ??
+          (usedParentCustomEmoji ? parentIconCustomEmojiId : '')
+      ).trim();
+      const forkedTopicMeta = {
+        topicName: branchTitle,
+        topicNameSource: 'created',
+        topicIconColor: forkedIconColor,
+        topicIconCustomEmojiId: forkedIconCustomEmojiId,
+        topicIconSource: 'created',
+      };
+      liveSessions.add(forkedSessionId);
+      sessionToTopic.set(forkedSessionId, targetTopicKey);
+      topicMetaCache.set(targetTopicKey, forkedTopicMeta);
+
+      const savedFork = upsertTopicBinding(
+        chatId,
+        newThreadId,
+        {
+          ...inheritedPatch,
+          ...forkedTopicMeta,
+        },
+        stateDir
+      );
+
+      if (Array.isArray(forkedResult?.configOptions)) {
+        await applySessionPreferences(
+          forkedSessionId,
+          targetTopicKey,
+          chatId,
+          newThreadId,
+          savedFork,
+          forkedResult.configOptions
+        );
+      }
+
+      const welcomeLines = [
+        `🌿 <b>Forked from</b> <code>${escapeHtml(parentBaseName)}</code> (<code>${escapeHtml(forkShortId)}</code>)`,
+        ...(forkNote ? [`<b>Note:</b> ${escapeHtml(forkNote)}`] : []),
+        `<b>Role:</b> <code>${escapeHtml(roleLabel)}</code> · <b>Model:</b> <code>${escapeHtml(modelLabel)}</code> · <b>Workspace:</b> <code>${escapeHtml(projectName)}</code>`,
+        isTurnActive
+          ? '<i>Cloned session history up to this fork point (parent turn is still running — its final reply will stay in the parent topic).</i>'
+          : '<i>Full parent dialogue cloned in session memory — continue directly below.</i>',
+      ];
+      const welcomeMarkup = parentDeepLink
+        ? {
+            inline_keyboard: [
+              [
+                {
+                  text: isExplicitReply
+                    ? `↩️ Jump to referenced message in ${parentBaseName}`
+                    : `↩️ Jump to fork point in ${parentBaseName}`,
+                  url: parentDeepLink,
+                },
+              ],
+            ],
+          }
+        : undefined;
+
+      const welcomeSent = await tgClient.sendMessage({
+        chatId,
+        messageThreadId: newThreadId,
+        html: welcomeLines.join('\n'),
+        replyMarkup: welcomeMarkup,
+        disableNotification: true,
+      });
+
+      const branchDeepLink = buildTelegramMessageDeepLink({
+        chatId,
+        chatUsername,
+        messageThreadId: newThreadId,
+        messageId: welcomeSent?.message_id ?? null,
+      });
+      const parentReplyMarkup = branchDeepLink
+        ? {
+            inline_keyboard: [
+              [
+                {
+                  text: `Open ${branchTitle}`,
+                  url: branchDeepLink,
+                },
+              ],
+            ],
+          }
+        : undefined;
+
+      const parentNoticeHtml = isTurnActive
+        ? `🌿 <b>Branch created (mid-turn):</b> <code>${escapeHtml(branchTitle)}</code>\n` +
+          `<i>Cloned history up to fork point — parent turn continues undisturbed</i> (<code>${escapeHtml(roleLabel)}</code> · <code>${escapeHtml(projectName)}</code> · <code>#${escapeHtml(shortId(forkedSessionId))}</code>)`
+        : `🌿 <b>Branch created:</b> <code>${escapeHtml(branchTitle)}</code>\n` +
+          `<i>Cloned full history</i> (<code>${escapeHtml(roleLabel)}</code> · <code>${escapeHtml(projectName)}</code> · <code>#${escapeHtml(shortId(forkedSessionId))}</code>)`;
+
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        replyToMessageId: msg?.message_id ?? null,
+        html: parentNoticeHtml,
+        replyMarkup: parentReplyMarkup,
+        disableNotification: true,
+      });
+
+      return {
+        handled: true,
+        command: 'fork',
+        mode: 'topic',
+        midTurn: isTurnActive,
+        queuedExecution: isQueuedExecution,
+        sessionId: forkedSessionId,
+        messageThreadId: newThreadId,
+        branchTitle,
+        parentDeepLink,
+        branchDeepLink,
+      };
+    }
+
+    // In-place fallback (`/fork here` or non-forum chats without topic permissions)
+    sessionEditGrants.delete(parentSessionId);
+    sessionZoneAGrants.delete(parentSessionId);
+    seenAskIdsBySession.delete(parentSessionId);
+    liveSessions.add(forkedSessionId);
+    sessionToTopic.set(forkedSessionId, topicKey);
+
+    const savedInPlace = upsertTopicBinding(
+      chatId,
+      messageThreadId,
+      inheritedPatch,
+      stateDir
+    );
+
+    if (Array.isArray(forkedResult?.configOptions)) {
+      await applySessionPreferences(
+        forkedSessionId,
+        topicKey,
+        chatId,
+        messageThreadId,
+        savedInPlace,
+        forkedResult.configOptions
+      );
+    }
+
+    const inPlaceLines = [
+      `🌿 <b>Branched in-place:</b> <code>${escapeHtml(branchTitle)}</code>`,
+      ...(forkNote ? [`<b>Note:</b> ${escapeHtml(forkNote)}`] : []),
+      `<b>Session:</b> <code>#${escapeHtml(shortId(forkedSessionId))}</code> · <b>Role:</b> <code>${escapeHtml(roleLabel)}</code> · <b>Workspace:</b> <code>${escapeHtml(projectName)}</code>`,
+      topicFallbackReason
+        ? '<i>Forum topics unavailable here — switched in-place. Parent session remains resumable via /sessions.</i>'
+        : '<i>Switched in-place with full cloned history. Parent session remains resumable via /sessions.</i>',
+    ];
+    const inPlaceMarkup = parentDeepLink
+      ? {
+          inline_keyboard: [
+            [
+              {
+                text: isExplicitReply ? '↩️ Jump to referenced message' : '↩️ Jump to fork point',
+                url: parentDeepLink,
+              },
+            ],
+          ],
+        }
+      : undefined;
+
+    await tgClient.sendMessage({
+      chatId,
+      messageThreadId,
+      replyToMessageId: msg?.message_id ?? null,
+      html: inPlaceLines.join('\n'),
+      replyMarkup: inPlaceMarkup,
+      disableNotification: true,
+    });
+
+    return {
+      handled: true,
+      command: 'fork',
+      mode: 'inplace',
+      queuedExecution: isQueuedExecution,
+      sessionId: forkedSessionId,
+      branchTitle,
+      parentDeepLink,
+    };
   }
   const activeTranscribeSessions = new Map(); // sessionId -> { chunks: [], topicKey, cancelled }
   const activeVoicePrep = new Map(); // topicKey -> { sessionId, cancelled, cancel }
@@ -3833,6 +4452,12 @@ function sanitizeStreamDraftText(rawText) {
               },
             ],
           });
+        } else if (
+          !controllerShuttingDown &&
+          !activeTurns.has(topicKey) &&
+          !activeMediaGroupFlushes.has(topicKey)
+        ) {
+          void drainPendingForks(topicKey);
         }
       } catch (err) {
         turn.finished = true;
@@ -3874,6 +4499,14 @@ function sanitizeStreamDraftText(rawText) {
           html: `❌ <b>Antigravity turn error</b> <code>[${escapeHtml(turn.projectName)}]</code>\n<pre>${escapeHtml(String(err?.message || err).slice(0, 1200))}</pre>${stderrNote}`,
           disableNotification: false,
         }).catch(() => {});
+        if (
+          !turn.cancelled &&
+          !controllerShuttingDown &&
+          !activeTurns.has(topicKey) &&
+          !activeMediaGroupFlushes.has(topicKey)
+        ) {
+          void drainPendingForks(topicKey);
+        }
       } finally {
         cleanupStagedMedia();
       }
@@ -4055,6 +4688,7 @@ function sanitizeStreamDraftText(rawText) {
         const cwd = binding?.cwd || resolveInitialCwd(chatId, messageThreadId);
         const projectName = path.basename(cwd) || cwd;
         const turn = activeTurns.get(topicKey);
+        const queuedForkCount = pendingForks.get(topicKey)?.length || 0;
         const topicPerms = Array.from(pendingPermissions.values()).filter((p) => p.topicKey === topicKey);
         const usage = binding?.usage;
         const usageStr =
@@ -4148,7 +4782,7 @@ function sanitizeStreamDraftText(rawText) {
                 }`,
               ]
             : []),
-          `<b>State:</b> ${turn ? `⏳ Running (${Math.floor((Date.now() - turn.startedAt) / 1000)}s)` : '🟢 Idle'}${topicPerms.length > 0 ? ` · 🛡 ${topicPerms.length} pending approval` : ''}`,
+          `<b>State:</b> ${turn ? `⏳ Running (${Math.floor((Date.now() - turn.startedAt) / 1000)}s)` : '🟢 Idle'}${topicPerms.length > 0 ? ` · 🛡 ${topicPerms.length} pending approval` : ''}${queuedForkCount > 0 ? ` · 🌿 ${queuedForkCount} queued /fork` : ''}`,
           `<b>Model:</b> <code>${escapeHtml(binding?.model || config.acp?.defaultModel || 'server default')}</code> · <b>Effort:</b> <code>${escapeHtml(binding?.thoughtLevel || 'default')}</code>`,
           `<b>Mode:</b> <code>${escapeHtml(binding?.mode || config.acp?.defaultMode || 'default')}</code>${grantSuffix} · <b>Autonomy:</b> <code>${escapeHtml(autonomyPolicy)}</code> · <b>Edit Scope:</b> <code>${escapeHtml(config.acp?.editScope || 'workspace')}</code> · <b>Verbosity:</b> <code>${escapeHtml(getVerbosity(topicKey, binding))}</code>`,
           `<b>Voice:</b> <code>${escapeHtml(voiceSummary)}</code> · <b>Video:</b> <code>${escapeHtml(videoSummary)}</code>`,
@@ -4405,7 +5039,9 @@ function sanitizeStreamDraftText(rawText) {
           await acpClient.cancel({ sessionId: turn.sessionId });
         }
 
-        if (turn || voicePrep || cancelledMediaGroup) {
+        const cancelledPendingForks = await cancelPendingForksForTopic(topicKey);
+
+        if (turn || voicePrep || cancelledMediaGroup || cancelledPendingForks > 0) {
           await tgClient.sendMessage({
             chatId,
             messageThreadId,
@@ -4457,385 +5093,7 @@ function sanitizeStreamDraftText(rawText) {
 
       case 'fork':
       case 'branch': {
-        if (activeTurns.has(topicKey) || activeMediaGroupFlushes.has(topicKey)) {
-          await tgClient.sendMessage({
-            chatId,
-            messageThreadId,
-            html: '⏳ <b>Cannot fork while a turn is running.</b> Wait for it to finish or run /cancel first.',
-            disableNotification: true,
-          });
-          return { handled: true, command: 'fork', reason: 'active_turn' };
-        }
-
-        const parentBinding = getTopicBinding(chatId, messageThreadId, stateDir);
-        const parentSessionId = String(parentBinding?.sessionId ?? '').trim();
-        if (!parentSessionId) {
-          await tgClient.sendMessage({
-            chatId,
-            messageThreadId,
-            html: 'ℹ️ <b>No active session in this chat yet.</b> Send a message first, then run /fork to branch from it.',
-            disableNotification: true,
-          });
-          return { handled: true, command: 'fork', reason: 'no_session' };
-        }
-
-        if (typeof acpClient.forkSession !== 'function') {
-          await tgClient.sendMessage({
-            chatId,
-            messageThreadId,
-            html: '❌ <b>Session forking is not supported by the active ACP client.</b>',
-            disableNotification: true,
-          });
-          return { handled: true, command: 'fork', reason: 'unsupported' };
-        }
-
-        const {
-          mode: forkMode,
-          note: forkNote,
-          anchorUrl: explicitAnchorUrl,
-          anchorMessageId: explicitUrlMessageId,
-        } = parseForkCommandArgs(cmd.args);
-        const cwd = parentBinding.cwd || resolveInitialCwd(chatId, messageThreadId);
-        const projectName = parentBinding.projectName || path.basename(cwd) || cwd;
-
-        // Preserve exact active role & isolated MCP profile from parent chat (REQ-ACP-021)
-        const parentRoleInfo = resolveEffectiveRole(
-          chatId,
-          messageThreadId,
-          cwd,
-          parentBinding,
-          parentBinding.roleId || parentBinding.roleOverride || ''
-        );
-        const mcpServers = parentRoleInfo.profileName
-          ? loadRoleMcpServers(parentRoleInfo.profileName, config)
-          : [];
-
-        const resolvedParentMeta = mergeTopicMetadata(
-          readStoredTopicMeta(topicKey, parentBinding),
-          extractLiveTopicMetaFromMessage(msg)
-        );
-        const parentKnownForkShortId = String(parentBinding.forkShortId ?? '').trim();
-        const rawParentName = resolvedParentMeta.topicName || projectName || 'Chat';
-        const parentBaseName =
-          stripForkDecorations(rawParentName, { knownShortId: parentKnownForkShortId }) ||
-          projectName ||
-          'Chat';
-        const parentIconColor = resolvedParentMeta.topicIconColor;
-        const parentIconCustomEmojiId = resolvedParentMeta.topicIconCustomEmojiId;
-        const forkShortId = generateForkShortId();
-        const branchTitle = buildForkTopicName({
-          baseName: rawParentName,
-          shortId: forkShortId,
-          knownShortId: parentKnownForkShortId,
-          note: forkNote,
-        });
-
-        const chatUsername = String(msg?.chat?.username ?? '').trim();
-        const resolvedAnchor = resolveForkAnchorMessageId(msg, messageThreadId);
-        const anchorMessageId = explicitAnchorUrl
-          ? explicitUrlMessageId ?? resolvedAnchor.messageId
-          : resolvedAnchor.messageId;
-        const isExplicitReply = Boolean(explicitAnchorUrl) || resolvedAnchor.isExplicitReply;
-        const parentDeepLink =
-          explicitAnchorUrl ||
-          buildTelegramMessageDeepLink({
-            chatId,
-            chatUsername,
-            messageThreadId,
-            messageId: anchorMessageId,
-          });
-
-        let forkedSessionId = '';
-        let forkedResult = null;
-        try {
-          if (parentRoleInfo.roleId) {
-            syncSessionRoleOverride({ cwd, roleId: parentRoleInfo.roleId }, config);
-          }
-          forkedResult = await acpClient.forkSession({
-            sessionId: parentSessionId,
-            cwd,
-            ...(mcpServers.length > 0 ? { mcpServers } : {}),
-          });
-          forkedSessionId = String(forkedResult?.sessionId ?? '').trim();
-          if (!forkedSessionId) {
-            throw new Error('ACP session/fork did not return a sessionId');
-          }
-          if (parentRoleInfo.roleId) {
-            syncSessionRoleOverride(
-              { sessionId: forkedSessionId, roleId: parentRoleInfo.roleId, cwd, clearCwd: true },
-              config
-            );
-          }
-        } catch (err) {
-          if (parentRoleInfo.roleId) {
-            syncSessionRoleOverride({ cwd, clearCwd: true }, config);
-          }
-          await tgClient.sendMessage({
-            chatId,
-            messageThreadId,
-            replyToMessageId: msg?.message_id ?? null,
-            html: `❌ <b>Failed to fork session:</b> <code>${escapeHtml(err?.message || err)}</code>`,
-            disableNotification: true,
-          });
-          return { handled: true, command: 'fork', reason: 'fork_error' };
-        }
-
-        // Try creating a dedicated Telegram Forum Topic unless `/fork here` or chat explicitly disables forums
-        let newThreadId = null;
-        let createdTopicMeta = null;
-        let usedParentCustomEmoji = Boolean(parentIconCustomEmojiId);
-        let topicFallbackReason = '';
-        const shouldAttemptNewTopic =
-          forkMode !== 'inplace' &&
-          typeof tgClient.createForumTopic === 'function' &&
-          msg?.chat?.is_forum !== false;
-
-        if (shouldAttemptNewTopic) {
-          try {
-            let createdTopic = null;
-            try {
-              createdTopic = await tgClient.createForumTopic({
-                chatId,
-                name: branchTitle,
-                ...(parentIconColor != null ? { iconColor: parentIconColor } : {}),
-                ...(parentIconCustomEmojiId ? { iconCustomEmojiId: parentIconCustomEmojiId } : {}),
-              });
-            } catch (iconErr) {
-              const errMsg = String(iconErr?.message || iconErr || '');
-              const isNonRetryableForumError =
-                /not a forum|not enough rights|have no rights|forbidden|chat not found/i.test(
-                  errMsg
-                );
-              if (parentIconCustomEmojiId && !isNonRetryableForumError) {
-                // Retry without custom emoji if Telegram rejects a non-standard premium icon
-                usedParentCustomEmoji = false;
-                createdTopic = await tgClient.createForumTopic({
-                  chatId,
-                  name: branchTitle,
-                  ...(parentIconColor != null ? { iconColor: parentIconColor } : {}),
-                });
-              } else {
-                throw iconErr;
-              }
-            }
-            if (createdTopic?.message_thread_id != null) {
-              newThreadId = Number(createdTopic.message_thread_id);
-              createdTopicMeta = createdTopic;
-            }
-          } catch (err) {
-            topicFallbackReason = String(err?.message || err || 'topics_unavailable');
-          }
-        }
-
-        const inheritedPatch = {
-          sessionId: forkedSessionId,
-          cwd,
-          projectName,
-          model: parentBinding.model || '',
-          thoughtLevel: parentBinding.thoughtLevel || '',
-          mode: parentBinding.mode || '',
-          autonomyPolicy: parentBinding.autonomyPolicy || '',
-          verbosity: parentBinding.verbosity || '',
-          markdownFileMode: parentBinding.markdownFileMode || '',
-          voiceProvider: parentBinding.voiceProvider || '',
-          voiceEchoTranscript: parentBinding.voiceEchoTranscript ?? null,
-          voiceAcpPreTranscribe: parentBinding.voiceAcpPreTranscribe ?? null,
-          ...(parentRoleInfo.roleId
-            ? { roleId: parentRoleInfo.roleId, roleOverride: parentRoleInfo.roleId }
-            : {}),
-          // Always reset temporary session grants fail-closed on a new branch
-          editGrantSessionId: '',
-          zoneAGrantSessionId: '',
-          parentSessionId,
-          parentTopicKey: topicKey,
-          parentThreadId: messageThreadId,
-          parentMessageId: anchorMessageId,
-          parentDeepLink,
-          forkShortId,
-          title: branchTitle,
-          usage: parentBinding.usage ?? null,
-        };
-
-        const roleLabel = parentRoleInfo.roleId || 'default';
-        const modelLabel =
-          parentBinding.model || config.acp?.defaultModel || 'server default';
-
-        if (newThreadId != null) {
-          const targetTopicKey = makeTopicKey(chatId, newThreadId);
-          const forkedIconColor =
-            createdTopicMeta?.icon_color != null
-              ? Number(createdTopicMeta.icon_color)
-              : parentIconColor;
-          const forkedIconCustomEmojiId = String(
-            createdTopicMeta?.icon_custom_emoji_id ??
-              (usedParentCustomEmoji ? parentIconCustomEmojiId : '')
-          ).trim();
-          const forkedTopicMeta = {
-            topicName: branchTitle,
-            topicNameSource: 'created',
-            topicIconColor: forkedIconColor,
-            topicIconCustomEmojiId: forkedIconCustomEmojiId,
-            topicIconSource: 'created',
-          };
-          liveSessions.add(forkedSessionId);
-          sessionToTopic.set(forkedSessionId, targetTopicKey);
-          topicMetaCache.set(targetTopicKey, forkedTopicMeta);
-
-          const savedFork = upsertTopicBinding(
-            chatId,
-            newThreadId,
-            {
-              ...inheritedPatch,
-              ...forkedTopicMeta,
-            },
-            stateDir
-          );
-
-          if (Array.isArray(forkedResult?.configOptions)) {
-            await applySessionPreferences(
-              forkedSessionId,
-              targetTopicKey,
-              chatId,
-              newThreadId,
-              savedFork,
-              forkedResult.configOptions
-            );
-          }
-
-          const welcomeLines = [
-            `🌿 <b>Forked from</b> <code>${escapeHtml(parentBaseName)}</code> (<code>${escapeHtml(forkShortId)}</code>)`,
-            ...(forkNote ? [`<b>Note:</b> ${escapeHtml(forkNote)}`] : []),
-            `<b>Role:</b> <code>${escapeHtml(roleLabel)}</code> · <b>Model:</b> <code>${escapeHtml(modelLabel)}</code> · <b>Workspace:</b> <code>${escapeHtml(projectName)}</code>`,
-            '<i>Full parent dialogue cloned in session memory — continue directly below.</i>',
-          ];
-          const welcomeMarkup = parentDeepLink
-            ? {
-                inline_keyboard: [
-                  [
-                    {
-                      text: isExplicitReply
-                        ? `↩️ Jump to referenced message in ${parentBaseName}`
-                        : `↩️ Jump to fork point in ${parentBaseName}`,
-                      url: parentDeepLink,
-                    },
-                  ],
-                ],
-              }
-            : undefined;
-
-          const welcomeSent = await tgClient.sendMessage({
-            chatId,
-            messageThreadId: newThreadId,
-            html: welcomeLines.join('\n'),
-            replyMarkup: welcomeMarkup,
-            disableNotification: true,
-          });
-
-          const branchDeepLink = buildTelegramMessageDeepLink({
-            chatId,
-            chatUsername,
-            messageThreadId: newThreadId,
-            messageId: welcomeSent?.message_id ?? null,
-          });
-          const parentReplyMarkup = branchDeepLink
-            ? {
-                inline_keyboard: [
-                  [
-                    {
-                      text: `Open ${branchTitle}`,
-                      url: branchDeepLink,
-                    },
-                  ],
-                ],
-              }
-            : undefined;
-
-          await tgClient.sendMessage({
-            chatId,
-            messageThreadId,
-            replyToMessageId: msg?.message_id ?? null,
-            html:
-              `🌿 <b>Branch created:</b> <code>${escapeHtml(branchTitle)}</code>\n` +
-              `<i>Cloned full history</i> (<code>${escapeHtml(roleLabel)}</code> · <code>${escapeHtml(projectName)}</code> · <code>#${escapeHtml(shortId(forkedSessionId))}</code>)`,
-            replyMarkup: parentReplyMarkup,
-            disableNotification: true,
-          });
-
-          return {
-            handled: true,
-            command: 'fork',
-            mode: 'topic',
-            sessionId: forkedSessionId,
-            messageThreadId: newThreadId,
-            branchTitle,
-            parentDeepLink,
-            branchDeepLink,
-          };
-        }
-
-        // In-place fallback (`/fork here` or non-forum chats without topic permissions)
-        sessionEditGrants.delete(parentSessionId);
-        sessionZoneAGrants.delete(parentSessionId);
-        seenAskIdsBySession.delete(parentSessionId);
-        liveSessions.add(forkedSessionId);
-        sessionToTopic.set(forkedSessionId, topicKey);
-
-        const savedInPlace = upsertTopicBinding(
-          chatId,
-          messageThreadId,
-          inheritedPatch,
-          stateDir
-        );
-
-        if (Array.isArray(forkedResult?.configOptions)) {
-          await applySessionPreferences(
-            forkedSessionId,
-            topicKey,
-            chatId,
-            messageThreadId,
-            savedInPlace,
-            forkedResult.configOptions
-          );
-        }
-
-        const inPlaceLines = [
-          `🌿 <b>Branched in-place:</b> <code>${escapeHtml(branchTitle)}</code>`,
-          ...(forkNote ? [`<b>Note:</b> ${escapeHtml(forkNote)}`] : []),
-          `<b>Session:</b> <code>#${escapeHtml(shortId(forkedSessionId))}</code> · <b>Role:</b> <code>${escapeHtml(roleLabel)}</code> · <b>Workspace:</b> <code>${escapeHtml(projectName)}</code>`,
-          topicFallbackReason
-            ? '<i>Forum topics unavailable here — switched in-place. Parent session remains resumable via /sessions.</i>'
-            : '<i>Switched in-place with full cloned history. Parent session remains resumable via /sessions.</i>',
-        ];
-        const inPlaceMarkup = parentDeepLink
-          ? {
-              inline_keyboard: [
-                [
-                  {
-                    text: isExplicitReply ? '↩️ Jump to referenced message' : '↩️ Jump to fork point',
-                    url: parentDeepLink,
-                  },
-                ],
-              ],
-            }
-          : undefined;
-
-        await tgClient.sendMessage({
-          chatId,
-          messageThreadId,
-          replyToMessageId: msg?.message_id ?? null,
-          html: inPlaceLines.join('\n'),
-          replyMarkup: inPlaceMarkup,
-          disableNotification: true,
-        });
-
-        return {
-          handled: true,
-          command: 'fork',
-          mode: 'inplace',
-          sessionId: forkedSessionId,
-          branchTitle,
-          parentDeepLink,
-        };
+        return executeForkCommand({ chatId, messageThreadId, cmdArgs: cmd.args, msg });
       }
 
       case 'project': {
@@ -5520,6 +5778,44 @@ function sanitizeStreamDraftText(rawText) {
 
       if (subkind === 'fs') {
         return handleFilesCallback({ cq, parts, chatId, messageThreadId, messageId });
+      }
+
+      if (subkind === 'fork') {
+        const forkAction = parts[2] || '';
+        const queueId = parts[3] || '';
+        const forkTopicKey = makeTopicKey(chatId, messageThreadId);
+        if (forkAction === 'cancel') {
+          const entry = pendingForkById.get(queueId);
+          if (!entry || entry.cancelled || entry.topicKey !== forkTopicKey) {
+            await tgClient
+              .answerCallbackQuery({
+                callbackQueryId: cq.id,
+                text: 'ℹ️ Queued fork already ran or was cancelled.',
+              })
+              .catch(() => {});
+            return { handled: true, kind: 'fork_cancel', cancelled: false };
+          }
+          entry.cancelled = true;
+          removePendingForkEntry(entry);
+          await tgClient
+            .answerCallbackQuery({
+              callbackQueryId: cq.id,
+              text: '🛑 Queued fork cancelled',
+            })
+            .catch(() => {});
+          const targetMsgId = messageId || entry.statusMessageId;
+          if (targetMsgId && typeof tgClient.editMessageText === 'function') {
+            await tgClient
+              .editMessageText({
+                chatId,
+                messageId: targetMsgId,
+                html: '🛑 <b>Queued /fork cancelled.</b>',
+                replyMarkup: { inline_keyboard: [] },
+              })
+              .catch(() => {});
+          }
+          return { handled: true, kind: 'fork_cancel', cancelled: true, queueId };
+        }
       }
 
       if (subkind === 'rem') {
@@ -6650,6 +6946,13 @@ function sanitizeStreamDraftText(rawText) {
       if (!stagedOwnershipTransferred) {
         cleanupAllStaged();
       }
+      if (
+        !controllerShuttingDown &&
+        !activeTurns.has(topicKey) &&
+        !activeMediaGroupFlushes.has(topicKey)
+      ) {
+        void drainPendingForks(topicKey);
+      }
     }
   }
 
@@ -7706,6 +8009,11 @@ function sanitizeStreamDraftText(rawText) {
         turn.cleanupStagedMedia();
       }
     }
+    for (const entry of pendingForkById.values()) {
+      entry.cancelled = true;
+    }
+    pendingForks.clear();
+    pendingForkById.clear();
     activeTurns.clear();
     await acpClient.close();
   }
@@ -7723,6 +8031,7 @@ function sanitizeStreamDraftText(rawText) {
     shutdown,
     _internal: {
       activeTurns,
+      pendingForks,
       pendingMediaGroups,
       activeMediaGroupFlushes,
       activeVoicePrep,
