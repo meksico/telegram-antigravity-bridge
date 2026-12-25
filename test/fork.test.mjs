@@ -78,6 +78,7 @@ function createMockAcpClient() {
     newSession: [],
     resumeSession: [],
     forkSession: [],
+    closeSession: [],
     prompt: [],
     setConfigOption: [],
   };
@@ -147,6 +148,10 @@ function createMockAcpClient() {
       sessionId: `sess-fork-${forkCounter}`,
       configOptions: structuredClone(defaultConfigOptions),
     };
+  };
+
+  client.closeSession = async (params) => {
+    calls.closeSession.push(params);
   };
 
   const sessionConfigState = new Map();
@@ -844,7 +849,7 @@ test('REQ-ACP-021: /fork handles topic renames, in-place fallback, active-turn &
   assert.equal(hereRes.mode, 'inplace');
   assert.match(hereRes.branchTitle, /^RENAMED-[A-Za-z0-9]{5}$/);
 
-  // 4. Active turn guard blocks /fork while a prompt is in-flight
+  // 4. Mid-turn /fork in a Forum Supergroup forks live into a new topic while parent turn stays active
   const turnPromise = controller2.handleMessage({
     message_id: 52,
     chat: { id: -100555, type: 'supergroup', is_forum: true },
@@ -854,15 +859,16 @@ test('REQ-ACP-021: /fork handles topic renames, in-place fallback, active-turn &
   });
   await new Promise((r) => setTimeout(r, 15));
 
-  const blocked = await controller2.handleMessage({
+  const midTurnFork = await controller2.handleMessage({
     message_id: 53,
     chat: { id: -100555, type: 'supergroup', is_forum: true },
     from: { id: 42, is_bot: false },
     message_thread_id: 77,
     text: '/fork',
   });
-  assert.equal(blocked.reason, 'active_turn');
-  assert.match(tgClient2.sent[tgClient2.sent.length - 1].html, /Cannot fork while a turn is running/i);
+  assert.equal(midTurnFork.mode, 'topic');
+  assert.equal(midTurnFork.midTurn, true);
+  assert.equal(controller2._internal.activeTurns.has('-100555::77'), true);
 
   // Finish in-flight turn cleanly
   for (const r of acpClient.promptResolvers) {
@@ -988,6 +994,555 @@ test('REQ-ACP-021: /fork preserves renamed topic & baby icon despite stale reply
   const retryBinding = getTopicBinding('-1005885874447', 9500, stateDir);
   assert.equal(retryBinding.topicIconCustomEmojiId, '');
   assert.equal(retryBinding.topicIconColor, 13338331);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+async function waitForCondition(predicate, { timeoutMs = 1000, intervalMs = 10 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return Boolean(predicate());
+}
+
+test('REQ-ACP-021: live mid-turn /fork in Forum Supergroup isolates parent turn/grants and supports concurrent child prompt', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-fork-live-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const workspaceDir = path.join(tmpDir, 'JodaChess');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const tgClient = createMockTgClient();
+  const acpClient = createMockAcpClient();
+  const config = {
+    chatId: '-1005885874447',
+    allowedUserIds: ['42'],
+    stateDir,
+    acp: { defaultWorkspace: workspaceDir, projectsRoot: tmpDir, defaultMode: 'default' },
+    registry: { enabled: false },
+  };
+  const controller = createAcpTelegramController({
+    config,
+    tgClient,
+    acpClient,
+    limitsProvider: { getLimits: async () => ({ groups: [] }) },
+  });
+
+  upsertTopicBinding(
+    '-1005885874447',
+    21,
+    {
+      sessionId: 'sess-parent-live',
+      cwd: workspaceDir,
+      projectName: 'JodaChess',
+      topicName: 'JC',
+      topicNameSource: 'edited',
+      editGrantSessionId: 'sess-parent-live',
+      zoneAGrantSessionId: 'sess-parent-live',
+    },
+    stateDir
+  );
+  controller._internal.liveSessions.add('sess-parent-live');
+  controller._internal.sessionToTopic.set('sess-parent-live', '-1005885874447::21');
+  controller._internal.sessionEditGrants.add('sess-parent-live');
+  controller._internal.sessionZoneAGrants.add('sess-parent-live');
+
+  // Start long-running parent turn
+  const parentTurnMsg = controller.handleMessage({
+    message_id: 100,
+    chat: { id: -1005885874447, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 21,
+    text: 'long parent analysis',
+  });
+  await waitForCondition(() => acpClient.promptResolvers.length === 1);
+  assert.equal(controller._internal.activeTurns.has('-1005885874447::21'), true);
+
+  // Fork live while parent turn is still in-flight
+  const forkRes = await controller.handleMessage({
+    message_id: 101,
+    chat: { id: -1005885874447, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 21,
+    text: '/fork side-idea',
+  });
+  assert.equal(forkRes.mode, 'topic');
+  assert.equal(forkRes.midTurn, true);
+  assert.equal(forkRes.queuedExecution, false);
+  assert.match(forkRes.branchTitle, /^JC-[A-Za-z0-9]{5} · side-idea$/);
+
+  // Parent turn, binding, and grants must remain completely intact
+  assert.equal(controller._internal.activeTurns.get('-1005885874447::21')?.sessionId, 'sess-parent-live');
+  assert.equal(controller._internal.sessionEditGrants.has('sess-parent-live'), true);
+  assert.equal(controller._internal.sessionZoneAGrants.has('sess-parent-live'), true);
+  assert.equal(getTopicBinding('-1005885874447', 21, stateDir).sessionId, 'sess-parent-live');
+
+  // Forked topic resets temporary session grants fail-closed
+  const childBinding = getTopicBinding('-1005885874447', forkRes.messageThreadId, stateDir);
+  assert.equal(childBinding.sessionId, forkRes.sessionId);
+  assert.equal(childBinding.editGrantSessionId, '');
+  assert.equal(childBinding.zoneAGrantSessionId, '');
+  assert.equal(controller._internal.sessionEditGrants.has(forkRes.sessionId), false);
+  assert.equal(controller._internal.sessionZoneAGrants.has(forkRes.sessionId), false);
+
+  // Mid-turn wording appears in both child welcome card and parent reply
+  const childWelcome = tgClient.sent.find((m) => m.messageThreadId === forkRes.messageThreadId);
+  const parentNotice = tgClient.sent.find(
+    (m) => m.messageThreadId === 21 && m.replyToMessageId === 101
+  );
+  assert.match(childWelcome.html, /parent turn is still running/i);
+  assert.match(parentNotice.html, /Branch created \(mid-turn\)/i);
+  assert.match(parentNotice.html, /parent turn continues undisturbed/i);
+
+  // Prompting the forked topic concurrently succeeds while parent turn is still running
+  const childTurnMsg = controller.handleMessage({
+    message_id: 200,
+    chat: { id: -1005885874447, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: forkRes.messageThreadId,
+    text: 'parallel question in branch',
+  });
+  await waitForCondition(() => acpClient.promptResolvers.length === 2);
+  assert.equal(controller._internal.activeTurns.size, 2);
+
+  // Finish child first, then parent
+  acpClient.promptResolvers[1].resolve({ stopReason: 'end_turn' });
+  await childTurnMsg;
+  await waitForCondition(() => !controller._internal.activeTurns.has(`-1005885874447::${forkRes.messageThreadId}`));
+  assert.equal(controller._internal.activeTurns.has('-1005885874447::21'), true);
+
+  acpClient.promptResolvers[0].resolve({ stopReason: 'end_turn' });
+  await parentTurnMsg;
+  await waitForCondition(() => controller._internal.activeTurns.size === 0);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('REQ-ACP-021: mid-turn ACP fork error queues with inline cancel and auto-drains after parent turn ends', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-fork-acp-q-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const workspaceDir = path.join(tmpDir, 'demo');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const tgClient = createMockTgClient();
+  const acpClient = createMockAcpClient();
+  let failFork = true;
+  const origFork = acpClient.forkSession;
+  acpClient.forkSession = async (params) => {
+    if (failFork) {
+      throw new Error('session busy');
+    }
+    return origFork(params);
+  };
+
+  const config = {
+    chatId: '-100777',
+    allowedUserIds: ['42'],
+    stateDir,
+    acp: { defaultWorkspace: workspaceDir, projectsRoot: tmpDir, defaultMode: 'default' },
+    registry: { enabled: false },
+  };
+  const controller = createAcpTelegramController({
+    config,
+    tgClient,
+    acpClient,
+    limitsProvider: { getLimits: async () => ({ groups: [] }) },
+  });
+
+  upsertTopicBinding(
+    '-100777',
+    10,
+    { sessionId: 'sess-q-1', cwd: workspaceDir, projectName: 'demo', topicName: 'Demo' },
+    stateDir
+  );
+  controller._internal.liveSessions.add('sess-q-1');
+  controller._internal.sessionToTopic.set('sess-q-1', '-100777::10');
+
+  const turnMsg = controller.handleMessage({
+    message_id: 1,
+    chat: { id: -100777, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 10,
+    text: 'busy turn',
+  });
+  await waitForCondition(() => acpClient.promptResolvers.length === 1);
+
+  const queuedRes = await controller.handleMessage({
+    message_id: 2,
+    chat: { id: -100777, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 10,
+    text: '/fork deferred',
+  });
+  assert.equal(queuedRes.reason, 'queued');
+  assert.equal(queuedRes.queueReason, 'acp_mid_turn_error');
+  assert.equal(controller._internal.pendingForks.get('-100777::10')?.length, 1);
+
+  const qMsg = tgClient.sent[tgClient.sent.length - 1];
+  assert.match(qMsg.html, /Mid-turn \/fork deferred to queue/i);
+  assert.equal(qMsg.replyMarkup.inline_keyboard[0][0].callback_data, `ac:fork:cancel:${queuedRes.queueId}`);
+
+  // /status surfaces queued fork count
+  await controller.handleMessage({
+    message_id: 3,
+    chat: { id: -100777, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 10,
+    text: '/status',
+  });
+  assert.match(tgClient.sent[tgClient.sent.length - 1].html, /1 queued \/fork/);
+
+  // Complete parent turn -> queue drains automatically and creates the topic
+  failFork = false;
+  acpClient.promptResolvers[0].resolve({ stopReason: 'end_turn' });
+  await turnMsg;
+  const drained = await waitForCondition(
+    () => tgClient.createdTopics.length === 1 && !controller._internal.pendingForks.has('-100777::10')
+  );
+  assert.equal(drained, true);
+  assert.match(tgClient.createdTopics[0].name, /^Demo-[A-Za-z0-9]{5} · deferred$/);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('REQ-ACP-021: mid-turn createForumTopic failure closes unused session without corrupting parent and queues in-place fork', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-fork-topic-fail-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const workspaceDir = path.join(tmpDir, 'demo');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const tgClient = createMockTgClient({
+    createForumTopicImpl: async () => {
+      throw new Error('Bad Request: not enough rights');
+    },
+  });
+  const acpClient = createMockAcpClient();
+  const config = {
+    chatId: '-100888',
+    allowedUserIds: ['42'],
+    stateDir,
+    acp: { defaultWorkspace: workspaceDir, projectsRoot: tmpDir, defaultMode: 'default' },
+    registry: { enabled: false },
+  };
+  const controller = createAcpTelegramController({
+    config,
+    tgClient,
+    acpClient,
+    limitsProvider: { getLimits: async () => ({ groups: [] }) },
+  });
+
+  upsertTopicBinding(
+    '-100888',
+    12,
+    {
+      sessionId: 'sess-safe-parent',
+      cwd: workspaceDir,
+      projectName: 'demo',
+      editGrantSessionId: 'sess-safe-parent',
+    },
+    stateDir
+  );
+  controller._internal.liveSessions.add('sess-safe-parent');
+  controller._internal.sessionToTopic.set('sess-safe-parent', '-100888::12');
+  controller._internal.sessionEditGrants.add('sess-safe-parent');
+
+  const turnMsg = controller.handleMessage({
+    message_id: 1,
+    chat: { id: -100888, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 12,
+    text: 'parent still running',
+  });
+  await waitForCondition(() => acpClient.promptResolvers.length === 1);
+
+  const forkRes = await controller.handleMessage({
+    message_id: 2,
+    chat: { id: -100888, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 12,
+    text: '/fork',
+  });
+  assert.equal(forkRes.reason, 'queued');
+  assert.equal(forkRes.queueReason, 'topic_unavailable_busy');
+
+  // Unused forked session was closed and parent binding + grants remain untouched
+  assert.equal(acpClient.calls.closeSession.length, 1);
+  assert.equal(acpClient.calls.closeSession[0].sessionId, 'sess-fork-1');
+  assert.equal(getTopicBinding('-100888', 12, stateDir).sessionId, 'sess-safe-parent');
+  assert.equal(controller._internal.sessionEditGrants.has('sess-safe-parent'), true);
+
+  // When parent turn completes, queued fork runs in-place automatically
+  acpClient.promptResolvers[0].resolve({ stopReason: 'end_turn' });
+  await turnMsg;
+  const drained = await waitForCondition(
+    () => getTopicBinding('-100888', 12, stateDir).sessionId === 'sess-fork-2'
+  );
+  assert.equal(drained, true);
+  assert.equal(getTopicBinding('-100888', 12, stateDir).editGrantSessionId, '');
+  assert.equal(controller._internal.sessionEditGrants.has('sess-safe-parent'), false);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('REQ-ACP-021: mid-turn /fork here and non-forum DM /fork queue without calling forkSession until idle', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-fork-inplace-q-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const workspaceDir = path.join(tmpDir, 'demo');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const tgClient = createMockTgClient();
+  const acpClient = createMockAcpClient();
+  const config = {
+    chatId: '42',
+    allowedUserIds: ['42'],
+    stateDir,
+    acp: { defaultWorkspace: workspaceDir, projectsRoot: tmpDir, defaultMode: 'default' },
+    registry: { enabled: false },
+  };
+  const controller = createAcpTelegramController({
+    config,
+    tgClient,
+    acpClient,
+    limitsProvider: { getLimits: async () => ({ groups: [] }) },
+  });
+
+  // 1. Non-forum DM
+  upsertTopicBinding(
+    '42',
+    null,
+    {
+      sessionId: 'sess-dm-parent',
+      cwd: workspaceDir,
+      projectName: 'demo',
+      editGrantSessionId: 'sess-dm-parent',
+    },
+    stateDir
+  );
+  controller._internal.liveSessions.add('sess-dm-parent');
+  controller._internal.sessionToTopic.set('sess-dm-parent', '42::root');
+  controller._internal.sessionEditGrants.add('sess-dm-parent');
+
+  const dmTurn = controller.handleMessage({
+    message_id: 1,
+    chat: { id: 42, type: 'private', is_forum: false },
+    from: { id: 42, is_bot: false },
+    text: 'dm running',
+  });
+  await waitForCondition(() => acpClient.promptResolvers.length === 1);
+
+  const dmFork = await controller.handleMessage({
+    message_id: 2,
+    chat: { id: 42, type: 'private', is_forum: false },
+    from: { id: 42, is_bot: false },
+    text: '/fork',
+  });
+  assert.equal(dmFork.reason, 'queued');
+  assert.equal(dmFork.queueReason, 'inplace_busy');
+  assert.equal(acpClient.calls.forkSession.length, 0);
+  assert.equal(getTopicBinding('42', null, stateDir).sessionId, 'sess-dm-parent');
+  assert.equal(controller._internal.sessionEditGrants.has('sess-dm-parent'), true);
+
+  acpClient.promptResolvers[0].resolve({ stopReason: 'end_turn' });
+  await dmTurn;
+  const dmDrained = await waitForCondition(
+    () => getTopicBinding('42', null, stateDir).sessionId === 'sess-fork-1'
+  );
+  assert.equal(dmDrained, true);
+
+  // 2. Explicit `/fork here` in a Forum Supergroup
+  const controllerGroup = createAcpTelegramController({
+    config: { ...config, chatId: '-100999' },
+    tgClient,
+    acpClient,
+    limitsProvider: { getLimits: async () => ({ groups: [] }) },
+  });
+  const groupTurn = controllerGroup.handleMessage({
+    message_id: 3,
+    chat: { id: -100999, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 55,
+    text: 'group running',
+  });
+  const groupTurnStarted = await waitForCondition(() => acpClient.promptResolvers.length === 2);
+  assert.equal(groupTurnStarted, true);
+  const groupSessionId = controllerGroup._internal.activeTurns.get('-100999::55').sessionId;
+
+  const hereFork = await controllerGroup.handleMessage({
+    message_id: 4,
+    chat: { id: -100999, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 55,
+    text: '/fork here',
+  });
+  assert.equal(hereFork.reason, 'queued');
+  assert.equal(hereFork.queueReason, 'inplace_busy');
+  assert.equal(acpClient.calls.forkSession.length, 1); // unchanged from DM drain
+  assert.equal(getTopicBinding('-100999', 55, stateDir).sessionId, groupSessionId);
+
+  acpClient.promptResolvers[1].resolve({ stopReason: 'end_turn' });
+  await groupTurn;
+  const hereDrained = await waitForCondition(
+    () => getTopicBinding('-100999', 55, stateDir).sessionId === 'sess-fork-2'
+  );
+  assert.equal(hereDrained, true);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('REQ-ACP-021: queued /fork supports inline cancel, /cancel, queue cap (3), media flush guard, and shutdown cleanup', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-fork-cancel-q-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const workspaceDir = path.join(tmpDir, 'demo');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const tgClient = createMockTgClient();
+  const acpClient = createMockAcpClient();
+  acpClient.cancel = async () => {};
+  acpClient.close = async () => {};
+  const config = {
+    chatId: '-100321',
+    allowedUserIds: ['42'],
+    stateDir,
+    acp: { defaultWorkspace: workspaceDir, projectsRoot: tmpDir, defaultMode: 'default' },
+    registry: { enabled: false },
+  };
+  const controller = createAcpTelegramController({
+    config,
+    tgClient,
+    acpClient,
+    limitsProvider: { getLimits: async () => ({ groups: [] }) },
+  });
+
+  upsertTopicBinding(
+    '-100321',
+    8,
+    { sessionId: 'sess-c-1', cwd: workspaceDir, projectName: 'demo' },
+    stateDir
+  );
+  controller._internal.liveSessions.add('sess-c-1');
+  controller._internal.sessionToTopic.set('sess-c-1', '-100321::8');
+
+  // 1. Active mediaGroupFlush queues /fork
+  controller._internal.activeMediaGroupFlushes.set('-100321::8', {
+    mediaGroupId: 'mg-1',
+    cancelled: false,
+    cancel: async () => {},
+  });
+  const mgFork = await controller.handleMessage({
+    message_id: 1,
+    chat: { id: -100321, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 8,
+    text: '/fork after-album',
+  });
+  assert.equal(mgFork.reason, 'queued');
+  assert.equal(mgFork.queueReason, 'media_flush_busy');
+
+  // Inline cancel removes ONLY the queued fork
+  const cancelCb = await controller.handleCallbackQuery({
+    id: 'cb-1',
+    from: { id: 42, is_bot: false },
+    data: `ac:fork:cancel:${mgFork.queueId}`,
+    message: {
+      message_id: 900,
+      chat: { id: -100321, type: 'supergroup', is_forum: true },
+      message_thread_id: 8,
+    },
+  });
+  assert.equal(cancelCb.kind, 'fork_cancel');
+  assert.equal(cancelCb.cancelled, true);
+  assert.equal(controller._internal.pendingForks.has('-100321::8'), false);
+  controller._internal.activeMediaGroupFlushes.delete('-100321::8');
+
+  // 2. Queue cap of 3 + /cancel clears queued forks along with active turn
+  const turnMsg = controller.handleMessage({
+    message_id: 2,
+    chat: { id: -100321, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 8,
+    text: 'long turn',
+  });
+  await waitForCondition(() => acpClient.promptResolvers.length === 1);
+
+  const q1 = await controller.handleMessage({
+    message_id: 3,
+    chat: { id: -100321, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 8,
+    text: '/fork here 1',
+  });
+  const q2 = await controller.handleMessage({
+    message_id: 4,
+    chat: { id: -100321, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 8,
+    text: '/fork here 2',
+  });
+  const q3 = await controller.handleMessage({
+    message_id: 5,
+    chat: { id: -100321, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 8,
+    text: '/fork here 3',
+  });
+  const q4 = await controller.handleMessage({
+    message_id: 6,
+    chat: { id: -100321, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 8,
+    text: '/fork here 4',
+  });
+  assert.equal(q1.reason, 'queued');
+  assert.equal(q2.reason, 'queued');
+  assert.equal(q3.reason, 'queued');
+  assert.equal(q4.reason, 'queue_full');
+  assert.equal(controller._internal.pendingForks.get('-100321::8')?.length, 3);
+
+  // /cancel clears queued forks and cancels the turn
+  await controller.handleMessage({
+    message_id: 7,
+    chat: { id: -100321, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 8,
+    text: '/cancel',
+  });
+  assert.equal(controller._internal.pendingForks.has('-100321::8'), false);
+  acpClient.promptResolvers[0].resolve({ stopReason: 'cancelled' });
+  await turnMsg;
+  const turn1Cleared = await waitForCondition(
+    () => !controller._internal.activeTurns.has('-100321::8')
+  );
+  assert.equal(turn1Cleared, true);
+  assert.equal(acpClient.calls.forkSession.length, 0);
+
+  // 3. shutdown() clears queued forks cleanly
+  const turn2 = controller.handleMessage({
+    message_id: 8,
+    chat: { id: -100321, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 8,
+    text: 'second turn',
+  });
+  const turn2Started = await waitForCondition(() => acpClient.promptResolvers.length === 2);
+  assert.equal(turn2Started, true);
+  const qShutdown = await controller.handleMessage({
+    message_id: 9,
+    chat: { id: -100321, type: 'supergroup', is_forum: true },
+    from: { id: 42, is_bot: false },
+    message_thread_id: 8,
+    text: '/fork here shutdown',
+  });
+  assert.equal(qShutdown.reason, 'queued');
+  await controller.shutdown();
+  assert.equal(controller._internal.pendingForks.size, 0);
+  acpClient.promptResolvers[1].resolve({ stopReason: 'cancelled' });
+  await turn2;
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

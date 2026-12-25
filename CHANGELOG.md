@@ -2,6 +2,15 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
+## [2.28.0] — 2026-12-25
+
+### Changed
+- **Live Mid-Turn `/fork` into New Forum Topics with Automatic Queue Fallback (`REQ-ACP-021`):**
+  - Verified live on `agy acp 1.6.4` that `session/fork` succeeds in `41 ms` during an active streaming prompt and `42 ms` during a pending permission request with isolated concurrent execution.
+  - Enabled live mid-turn `/fork` in Forum Supergroups inside `src/acp-daemon.mjs` (`executeForkCommand()`), keeping parent `activeTurns`, bindings, and temporary session grants undisturbed while posting mid-turn wording in both the welcome card and parent reply.
+  - Added per-topic automatic `/fork` queuing (cap `3`, inline `ac:fork:cancel:<id>` button, `/cancel` & `shutdown()` cleanup, `/status` count, and automatic drain after turn or media-album flush completion) for `/fork here`, non-forum chats, active `media_group_id` flushes, mid-turn ACP rejections, and mid-turn `createForumTopic` failures (closing the unused forked session fail-safe instead of corrupting the parent topic in-place).
+  - Updated and expanded unit/controller tests in `test/fork.test.mjs`.
+
 ## [2.27.0] — 2026-12-23
 
 ### Changed
