@@ -18,6 +18,9 @@ export const DEFAULT_FILES_PAGE_SIZE = 10;
 export const DEFAULT_FILES_LARGE_CONFIRM_BYTES = 20 * 1024 * 1024; // 20 MiB
 export const DEFAULT_FILES_UPLOAD_TTL_SECONDS = 300; // 5 minutes
 export const DEFAULT_FILES_MAX_STATE_ENTRIES = 100;
+export const DEFAULT_FILES_DELETE_SCAN_MAX_ENTRIES = 10_000;
+export const DEFAULT_FILES_DELETE_SCAN_MAX_DEPTH = 64;
+export const DEFAULT_FILES_MKDIR_MAX_DEPTH = 16;
 export const PENDING_UPLOAD_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const TELEGRAM_MAX_CALLBACK_BYTES = 64;
 export const TELEGRAM_MAX_COPY_TEXT_CHARS = 256;
@@ -580,6 +583,734 @@ export function resolveNavigatorShortcut(rawArg = '', roots = [], config = {}) {
 }
 
 /**
+ * Returns true if any normalized path segment equals `.git` (case-insensitive).
+ */
+export function hasGitPathSegment(targetPath) {
+  const normalized = String(targetPath ?? '').replace(/\\/g, '/');
+  return normalized.split('/').some((seg) => seg.toLowerCase() === '.git');
+}
+
+/**
+ * Sanitizes and validates a relative folder path for zero-LLM folder creation (`REQ-ACP-022`).
+ * Supports nested relative paths like `docs/2026/drafts` while rejecting traversal, absolute
+ * paths, backslashes, control characters, excessive depth, and `.git` segments.
+ */
+export function sanitizeFolderRelativePath(rawInput) {
+  const raw = String(rawInput ?? '').trim();
+  if (!raw) {
+    return { ok: false, reason: 'invalid_folder_name', message: 'Folder name cannot be empty.' };
+  }
+  if (raw.length > 512) {
+    return { ok: false, reason: 'invalid_folder_name', message: 'Folder path is too long (max 512 chars).' };
+  }
+  if (raw.includes('\0') || /[\x00-\x1f\x7f]/.test(raw)) {
+    return { ok: false, reason: 'invalid_folder_name', message: 'Folder name contains invalid control characters.' };
+  }
+  if (raw.includes('\\')) {
+    return { ok: false, reason: 'invalid_folder_name', message: 'Backslashes are not allowed in folder names.' };
+  }
+  if (raw.startsWith('/')) {
+    return { ok: false, reason: 'invalid_folder_name', message: 'Use a relative folder name (no leading "/").' };
+  }
+
+  const stripped = raw.replace(/\/+$/, '');
+  if (!stripped) {
+    return { ok: false, reason: 'invalid_folder_name', message: 'Folder name cannot be empty.' };
+  }
+
+  const segments = stripped.split('/');
+  if (segments.length > DEFAULT_FILES_MKDIR_MAX_DEPTH) {
+    return {
+      ok: false,
+      reason: 'invalid_folder_name',
+      message: `Folder nesting exceeds max depth (${DEFAULT_FILES_MKDIR_MAX_DEPTH}).`,
+    };
+  }
+
+  for (const seg of segments) {
+    if (!seg) {
+      return { ok: false, reason: 'invalid_folder_name', message: 'Folder path contains empty segments ("//").' };
+    }
+    if (seg === '.' || seg === '..') {
+      return { ok: false, reason: 'invalid_folder_name', message: 'Relative traversal segments ("." / "..") are not allowed.' };
+    }
+    if (seg.length > 200) {
+      return { ok: false, reason: 'invalid_folder_name', message: `Folder segment too long (max 200 chars): ${seg.slice(0, 32)}…` };
+    }
+    if (seg.toLowerCase() === '.git') {
+      return { ok: false, reason: 'protected_git_dir', message: 'Blocked by security policy: cannot create .git directories.' };
+    }
+  }
+
+  return { ok: true, segments, normalizedRel: segments.join('/') };
+}
+
+/**
+ * Parses `/files [subpath|mkdir <path>|rmdir <path>]` arguments cleanly.
+ */
+export function parseFilesCommandArgs(rawArg = '') {
+  const cleaned = String(rawArg ?? '').trim();
+  const mkdirMatch = cleaned.match(/^mkdir(?:\s+([\s\S]*))?$/i);
+  if (mkdirMatch) {
+    return { action: 'mkdir', targetArg: String(mkdirMatch[1] ?? '').trim(), rawArg: cleaned };
+  }
+  const rmdirMatch = cleaned.match(/^rmdir(?:\s+([\s\S]*))?$/i);
+  if (rmdirMatch) {
+    return { action: 'rmdir', targetArg: String(rmdirMatch[1] ?? '').trim(), rawArg: cleaned };
+  }
+  return { action: 'browse', targetArg: cleaned, rawArg: cleaned };
+}
+
+/**
+ * Fail-closed validator for creating a folder (optionally nested) inside `parentDir` (`REQ-ACP-022`).
+ */
+export function validateCreateFolderTarget({ parentDir, rawName, roots = [], config = {} }) {
+  if (config?.files?.allowFolderOps === false) {
+    return {
+      ok: false,
+      reason: 'folder_ops_disabled',
+      message: 'Folder creation/deletion is disabled (files.allowFolderOps=false).',
+    };
+  }
+
+  const dirCheck = validateNavDirectory(parentDir, roots, config);
+  if (!dirCheck.ok) {
+    return { ok: false, reason: dirCheck.reason, message: dirCheck.message };
+  }
+
+  if (hasGitPathSegment(dirCheck.canonicalPath)) {
+    return {
+      ok: false,
+      reason: 'protected_git_dir',
+      message: 'Blocked by security policy: cannot create folders inside a .git directory.',
+    };
+  }
+
+  const clean = sanitizeFolderRelativePath(rawName);
+  if (!clean.ok) return clean;
+
+  let deepestExisting = dirCheck.canonicalPath;
+  for (let i = 0; i < clean.segments.length; i += 1) {
+    const seg = clean.segments[i];
+    const stepRaw = path.join(dirCheck.canonicalPath, ...clean.segments.slice(0, i + 1));
+    const canonicalStep = resolveCanonical(stepRaw);
+    if (!matchAllowedRoot(canonicalStep, roots)) {
+      return {
+        ok: false,
+        reason: 'outside_roots',
+        message: 'Blocked: folder destination escapes configured allowedRoots.',
+      };
+    }
+
+    const sec = isSensitiveOrProtectedNavPath(stepRaw, canonicalStep, config);
+    if (sec.blocked) {
+      return {
+        ok: false,
+        reason: sec.reason,
+        message: `Blocked by security policy: cannot create protected/sensitive path (${seg}).`,
+      };
+    }
+
+    let st = null;
+    try {
+      st = fs.lstatSync(stepRaw);
+    } catch {
+      st = null;
+    }
+
+    if (st) {
+      if (st.isSymbolicLink()) {
+        return {
+          ok: false,
+          reason: 'target_is_symlink',
+          message: `Blocked: path traverses or targets a symlink (${seg}).`,
+        };
+      }
+      if (!st.isDirectory()) {
+        return {
+          ok: false,
+          reason: 'target_exists_as_file',
+          message: `Cannot create folder: "${seg}" already exists as a file.`,
+        };
+      }
+      if (i === clean.segments.length - 1) {
+        return {
+          ok: false,
+          reason: 'already_exists',
+          message: `Folder already exists: ${clean.normalizedRel}`,
+        };
+      }
+      deepestExisting = stepRaw;
+    }
+  }
+
+  try {
+    fs.accessSync(deepestExisting, fs.constants.W_OK);
+  } catch {
+    return {
+      ok: false,
+      reason: 'permission_denied',
+      message: `Permission denied creating folder inside ${path.basename(deepestExisting)}.`,
+    };
+  }
+
+  const targetPath = path.join(dirCheck.canonicalPath, ...clean.segments);
+  const canonicalTarget = resolveCanonical(targetPath);
+
+  return {
+    ok: true,
+    parentDir: dirCheck.canonicalPath,
+    targetPath,
+    canonicalTarget,
+    normalizedRel: clean.normalizedRel,
+    folderName: clean.segments[clean.segments.length - 1],
+    segments: clean.segments,
+    root: dirCheck.root,
+  };
+}
+
+/**
+ * Resolves a `/files mkdir <path>` shortcut against configured roots without creating anything yet.
+ */
+export function resolveMkdirShortcut(rawArg = '', roots = [], config = {}) {
+  if (config?.files?.allowFolderOps === false) {
+    return {
+      ok: false,
+      reason: 'folder_ops_disabled',
+      message: 'Folder creation/deletion is disabled (files.allowFolderOps=false).',
+    };
+  }
+  if (!Array.isArray(roots) || roots.length === 0) {
+    return {
+      ok: false,
+      reason: 'no_roots',
+      message:
+        'No allowed roots configured. Set files.allowedRoots in config.local.json ' +
+        '(or TGSYNC_FILES_ALLOWED_ROOTS / TGSYNC_PROJECTS_ROOT in .env).',
+    };
+  }
+
+  const cleaned = String(rawArg ?? '').trim();
+  if (!cleaned) {
+    return { ok: false, reason: 'missing_path', message: 'Usage: /files mkdir <folder-path>' };
+  }
+  if (cleaned.includes('\0') || /[\x00-\x1f\x7f]/.test(cleaned)) {
+    return { ok: false, reason: 'invalid_folder_name', message: 'Folder path contains invalid control characters.' };
+  }
+  if (cleaned.includes('\\')) {
+    return { ok: false, reason: 'invalid_folder_name', message: 'Backslashes are not allowed in folder paths.' };
+  }
+
+  const expanded = expandHome(cleaned);
+  if (path.isAbsolute(expanded)) {
+    const rawSegs = expanded.replace(/\/+$/, '').split('/').filter(Boolean);
+    if (rawSegs.some((seg) => seg === '.' || seg === '..')) {
+      return {
+        ok: false,
+        reason: 'invalid_folder_name',
+        message: 'Relative traversal segments ("." / "..") are not allowed.',
+      };
+    }
+    const canonicalProbe = resolveCanonical(expanded);
+    const root = matchAllowedRoot(canonicalProbe, roots);
+    if (!root) {
+      return {
+        ok: false,
+        reason: 'outside_roots',
+        message: 'Blocked: folder path is outside configured allowedRoots.',
+      };
+    }
+    const rel = path.relative(root.canonicalPath, canonicalProbe);
+    if (!rel) {
+      return {
+        ok: false,
+        reason: 'already_exists',
+        message: 'Target path is an existing allowed root directory.',
+      };
+    }
+    return validateCreateFolderTarget({
+      parentDir: root.canonicalPath,
+      rawName: rel.split(path.sep).join('/'),
+      roots,
+      config,
+    });
+  }
+
+  const stripped = cleaned.replace(/\/+$/, '');
+  if (!stripped) {
+    return { ok: false, reason: 'invalid_folder_name', message: 'Folder name cannot be empty.' };
+  }
+  const relCheck = sanitizeFolderRelativePath(stripped);
+  if (!relCheck.ok) return relCheck;
+
+  const normalizedRel = relCheck.normalizedRel;
+  const relLower = normalizedRel.toLowerCase();
+
+  // Match root-label prefixes (longest first so disambiguated `parent/label` wins over `label`)
+  const sortedRoots = [...roots].sort((a, b) => b.label.length - a.label.length);
+  for (const root of sortedRoots) {
+    const labelLower = root.label.toLowerCase();
+    if (relLower === labelLower) {
+      return {
+        ok: false,
+        reason: 'already_exists',
+        message: 'Target is an existing allowed root. Specify a subfolder name (e.g. /files mkdir <root>/new-folder).',
+      };
+    }
+    if (relLower.startsWith(`${labelLower}/`)) {
+      const remainder = normalizedRel.slice(root.label.length + 1);
+      return validateCreateFolderTarget({
+        parentDir: root.canonicalPath,
+        rawName: remainder,
+        roots,
+        config,
+      });
+    }
+  }
+
+  if (roots.length === 1) {
+    return validateCreateFolderTarget({
+      parentDir: roots[0].canonicalPath,
+      rawName: normalizedRel,
+      roots,
+      config,
+    });
+  }
+
+  return {
+    ok: false,
+    reason: 'ambiguous_root',
+    message:
+      `Multiple roots configured — prefix with a root name (e.g. /files mkdir ${roots[0].label}/new-folder). ` +
+      `Available roots: ${roots.map((r) => r.label).join(', ')}`,
+  };
+}
+
+/**
+ * Validates and creates a folder (optionally nested) inside `parentDir` (`REQ-ACP-022`).
+ */
+export function createNavFolder({ parentDir, rawName, roots = [], config = {} }) {
+  const check = validateCreateFolderTarget({ parentDir, rawName, roots, config });
+  if (!check.ok) return check;
+
+  try {
+    fs.mkdirSync(check.targetPath, { recursive: true, mode: 0o755 });
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err?.code === 'EACCES' || err?.code === 'EPERM' ? 'permission_denied' : 'mkdir_error',
+      message: `Failed to create folder: ${err?.message || err}`,
+    };
+  }
+
+  let canonicalCreated = '';
+  try {
+    canonicalCreated = fs.realpathSync(check.targetPath);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: 'mkdir_error',
+      message: `Created folder could not be verified: ${err?.message || err}`,
+    };
+  }
+
+  if (!matchAllowedRoot(canonicalCreated, roots)) {
+    return {
+      ok: false,
+      reason: 'outside_roots',
+      message: 'Blocked: created folder resolved outside configured allowedRoots.',
+    };
+  }
+
+  return {
+    ok: true,
+    createdPath: canonicalCreated,
+    parentDir: check.parentDir,
+    folderName: check.folderName,
+    normalizedRel: check.normalizedRel,
+    root: check.root,
+  };
+}
+
+/**
+ * BFS safety & summary scanner for folder deletion (`REQ-ACP-022`).
+ * Never follows symlinks, fails closed on unreadable subdirectories, and blocks immediately if
+ * any descendant is `.git`, a configured root, the TgSync repo root, or a sensitive/protected file.
+ */
+export function inspectDirectoryForDelete(
+  canonicalTarget,
+  {
+    roots = [],
+    config = {},
+    maxEntries = DEFAULT_FILES_DELETE_SCAN_MAX_ENTRIES,
+    maxDepth = DEFAULT_FILES_DELETE_SCAN_MAX_DEPTH,
+  } = {}
+) {
+  const queue = [{ dir: canonicalTarget, depth: 0 }];
+  let head = 0;
+  const configRootCanonical = config?.rootDir ? resolveCanonical(config.rootDir) : '';
+  const rootSet = new Set(roots.map((r) => r?.canonicalPath).filter(Boolean));
+
+  let fileCount = 0;
+  let dirCount = 0;
+  let symlinkCount = 0;
+  let totalItems = 0;
+  let totalBytes = 0;
+  let truncated = false;
+
+  while (head < queue.length) {
+    const { dir, depth } = queue[head];
+    head += 1;
+
+    let dirents;
+    try {
+      dirents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      const code = err?.code === 'EACCES' || err?.code === 'EPERM' ? 'permission_denied' : 'read_error';
+      return {
+        ok: false,
+        reason: code,
+        message:
+          code === 'permission_denied'
+            ? 'Blocked: permission denied inspecting a subfolder (cannot verify contents are safe).'
+            : `Cannot inspect folder contents: ${err?.message || err}`,
+      };
+    }
+
+    for (const dirent of dirents) {
+      const entryPath = path.join(dir, dirent.name);
+      const relPath = path.relative(canonicalTarget, entryPath).split(path.sep).join('/');
+
+      if (dirent.name.toLowerCase() === '.git') {
+        return {
+          ok: false,
+          reason: 'contains_git_repo',
+          offendingPath: relPath,
+          message: `Blocked: folder contains a .git repository (${relPath}).`,
+        };
+      }
+
+      if (rootSet.has(entryPath)) {
+        return {
+          ok: false,
+          reason: 'contains_allowed_root',
+          offendingPath: relPath,
+          message: `Blocked: folder contains a configured allowedRoot (${relPath}).`,
+        };
+      }
+
+      if (configRootCanonical && entryPath === configRootCanonical) {
+        return {
+          ok: false,
+          reason: 'protected_tgsync_dir',
+          offendingPath: relPath,
+          message: 'Blocked: folder contains the TgSync installation directory.',
+        };
+      }
+
+      const sec = isSensitiveOrProtectedNavPath(entryPath, entryPath, config);
+      if (sec.blocked) {
+        return {
+          ok: false,
+          reason: sec.reason === 'tgsync_secret' ? 'contains_tgsync_secret' : 'contains_sensitive_file',
+          offendingPath: relPath,
+          message: `Blocked by security policy: folder contains protected/sensitive file (${relPath}).`,
+        };
+      }
+
+      totalItems += 1;
+      if (dirent.isSymbolicLink()) {
+        symlinkCount += 1;
+      } else if (dirent.isDirectory()) {
+        dirCount += 1;
+        if (depth + 1 <= maxDepth) {
+          queue.push({ dir: entryPath, depth: depth + 1 });
+        } else {
+          truncated = true;
+        }
+      } else {
+        fileCount += 1;
+        try {
+          const st = fs.lstatSync(entryPath);
+          totalBytes += st.size || 0;
+        } catch {
+          // Best-effort byte counting
+        }
+      }
+
+      if (totalItems >= maxEntries) {
+        truncated = true;
+        return {
+          ok: true,
+          isEmpty: false,
+          fileCount,
+          dirCount,
+          symlinkCount,
+          totalItems,
+          totalBytes,
+          truncated: true,
+        };
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    isEmpty: totalItems === 0,
+    fileCount,
+    dirCount,
+    symlinkCount,
+    totalItems,
+    totalBytes,
+    truncated,
+  };
+}
+
+/**
+ * Formats a folder-delete scan summary concisely for confirmation cards and audit messages.
+ */
+export function formatDeleteSummaryCompact(summary) {
+  if (!summary || summary.isEmpty) return 'empty folder';
+  const parts = [];
+  if (summary.fileCount > 0) {
+    parts.push(`${summary.fileCount} ${summary.fileCount === 1 ? 'file' : 'files'}`);
+  }
+  if (summary.dirCount > 0) {
+    parts.push(`${summary.dirCount} ${summary.dirCount === 1 ? 'folder' : 'folders'}`);
+  }
+  if (summary.symlinkCount > 0) {
+    parts.push(`${summary.symlinkCount} ${summary.symlinkCount === 1 ? 'symlink' : 'symlinks'}`);
+  }
+  const sizePrefix = summary.truncated ? '≥ ' : '';
+  const sizeLabel = `${sizePrefix}${formatBytesCompact(summary.totalBytes || 0)}`;
+  if (parts.length === 0) return sizeLabel;
+  parts.push(summary.truncated ? `${sizeLabel} (scan capped)` : sizeLabel);
+  return parts.join(' · ');
+}
+
+/**
+ * Lightweight non-recursive check controlling whether the `🗑 Delete this folder` button
+ * should be offered for the currently viewed directory.
+ */
+export function canOfferDeleteCurrentDir(dirPath, roots = [], config = {}) {
+  if (config?.files?.allowFolderOps === false || !dirPath) return false;
+  const expanded = expandHome(dirPath);
+  if (!expanded) return false;
+  const rawAbs = path.resolve(expanded);
+  let canonical;
+  try {
+    const lstat = fs.lstatSync(rawAbs);
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) return false;
+    canonical = fs.realpathSync(rawAbs);
+  } catch {
+    return false;
+  }
+  if (canonical === path.parse(canonical).root) return false;
+  if (canonical === resolveCanonical(os.homedir())) return false;
+  if (!matchAllowedRoot(canonical, roots)) return false;
+  if (roots.some((r) => r?.canonicalPath && (r.canonicalPath === canonical || isPathInside(r.canonicalPath, canonical)))) {
+    return false;
+  }
+  if (config?.rootDir) {
+    const tgRoot = resolveCanonical(config.rootDir);
+    if (tgRoot && (canonical === tgRoot || isPathInside(tgRoot, canonical))) return false;
+  }
+  if (hasGitPathSegment(canonical)) return false;
+  if (isSensitiveOrProtectedNavPath(rawAbs, canonical, config).blocked) return false;
+  return true;
+}
+
+/**
+ * Fail-closed validator for deleting a folder inside configured `allowedRoots` (`REQ-ACP-022`).
+ * Blocks roots (and ancestors), `/` and `~`, symlinks, TgSync repo/state, `.git` directories,
+ * and any subtree containing `.git`, secrets, sensitive files, or unreadable subdirectories.
+ */
+export function validateDeleteFolderTarget(rawDirPath, roots = [], config = {}) {
+  if (config?.files?.allowFolderOps === false) {
+    return {
+      ok: false,
+      reason: 'folder_ops_disabled',
+      message: 'Folder creation/deletion is disabled (files.allowFolderOps=false).',
+    };
+  }
+
+  const expanded = expandHome(rawDirPath);
+  if (!expanded) {
+    return { ok: false, reason: 'missing_path', message: 'Directory path is empty.' };
+  }
+
+  const rawAbs = path.resolve(expanded);
+  if (path.dirname(rawAbs) === rawAbs) {
+    return { ok: false, reason: 'protected_system_dir', message: 'Blocked: cannot delete filesystem root.' };
+  }
+
+  let lstat;
+  try {
+    lstat = fs.lstatSync(rawAbs);
+  } catch (err) {
+    const code = err?.code === 'EACCES' || err?.code === 'EPERM' ? 'permission_denied' : 'not_found';
+    return {
+      ok: false,
+      reason: code,
+      message: code === 'permission_denied' ? 'Permission denied accessing folder.' : 'Folder not found.',
+    };
+  }
+
+  if (lstat.isSymbolicLink()) {
+    return {
+      ok: false,
+      reason: 'target_is_symlink',
+      message: `Blocked: refusing to delete symlink (${path.basename(rawAbs)}).`,
+    };
+  }
+  if (!lstat.isDirectory()) {
+    return { ok: false, reason: 'not_directory', message: 'Target is not a directory.' };
+  }
+
+  let canonical;
+  let canonicalParent;
+  try {
+    canonical = fs.realpathSync(rawAbs);
+    canonicalParent = fs.realpathSync(path.dirname(rawAbs));
+  } catch (err) {
+    const code = err?.code === 'EACCES' || err?.code === 'EPERM' ? 'permission_denied' : 'not_found';
+    return {
+      ok: false,
+      reason: code,
+      message: code === 'permission_denied' ? 'Permission denied resolving folder.' : 'Folder not found.',
+    };
+  }
+
+  if (path.join(canonicalParent, path.basename(rawAbs)) !== canonical) {
+    return {
+      ok: false,
+      reason: 'target_is_symlink',
+      message: 'Blocked: target path traverses a symlink.',
+    };
+  }
+
+  if (canonical === path.parse(canonical).root || canonical === resolveCanonical(os.homedir())) {
+    return {
+      ok: false,
+      reason: 'protected_system_dir',
+      message: 'Blocked: cannot delete filesystem root or home directory.',
+    };
+  }
+
+  const root = matchAllowedRoot(canonical, roots);
+  if (!root) {
+    return {
+      ok: false,
+      reason: 'outside_roots',
+      canonicalPath: canonical,
+      message: 'Blocked: folder escapes configured allowedRoots.',
+    };
+  }
+
+  if (roots.some((r) => r?.canonicalPath && (r.canonicalPath === canonical || isPathInside(r.canonicalPath, canonical)))) {
+    return {
+      ok: false,
+      reason: 'protected_root',
+      canonicalPath: canonical,
+      message: 'Blocked: cannot delete a configured allowedRoot or an ancestor of one.',
+    };
+  }
+
+  if (config?.rootDir) {
+    const tgRoot = resolveCanonical(config.rootDir);
+    if (tgRoot && (canonical === tgRoot || isPathInside(tgRoot, canonical))) {
+      return {
+        ok: false,
+        reason: 'protected_tgsync_dir',
+        canonicalPath: canonical,
+        message: 'Blocked: cannot delete the TgSync installation directory.',
+      };
+    }
+  }
+
+  if (hasGitPathSegment(canonical)) {
+    return {
+      ok: false,
+      reason: 'protected_git_dir',
+      canonicalPath: canonical,
+      message: 'Blocked by security policy: cannot delete .git directory.',
+    };
+  }
+
+  const sec = isSensitiveOrProtectedNavPath(rawAbs, canonical, config);
+  if (sec.blocked) {
+    return {
+      ok: false,
+      reason: sec.reason,
+      canonicalPath: canonical,
+      message: 'Blocked by security policy: cannot delete protected/sensitive directory.',
+    };
+  }
+
+  try {
+    fs.accessSync(path.dirname(canonical), fs.constants.W_OK);
+  } catch {
+    return {
+      ok: false,
+      reason: 'permission_denied',
+      canonicalPath: canonical,
+      message: `Permission denied deleting folder inside ${path.basename(path.dirname(canonical))}.`,
+    };
+  }
+
+  const scan = inspectDirectoryForDelete(canonical, { roots, config });
+  if (!scan.ok) return scan;
+
+  return {
+    ok: true,
+    canonicalPath: canonical,
+    parentDir: path.dirname(canonical),
+    folderName: path.basename(canonical),
+    root,
+    summary: scan,
+  };
+}
+
+/**
+ * Re-validates (TOCTOU guard) and deletes a directory inside configured `allowedRoots` (`REQ-ACP-022`).
+ */
+export function deleteNavFolder({ targetDir, roots = [], config = {}, expectedCanonicalPath = '' }) {
+  const check = validateDeleteFolderTarget(targetDir, roots, config);
+  if (!check.ok) return check;
+
+  if (expectedCanonicalPath && check.canonicalPath !== expectedCanonicalPath) {
+    return {
+      ok: false,
+      reason: 'stale_target',
+      message: 'Target directory changed before deletion — please retry.',
+    };
+  }
+
+  try {
+    if (check.summary.isEmpty) {
+      fs.rmdirSync(check.canonicalPath);
+    } else {
+      fs.rmSync(check.canonicalPath, { recursive: true, force: false });
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err?.code === 'EACCES' || err?.code === 'EPERM' ? 'permission_denied' : 'delete_error',
+      message: `Failed to delete folder: ${err?.message || err}`,
+    };
+  }
+
+  return {
+    ok: true,
+    deletedPath: check.canonicalPath,
+    parentDir: check.parentDir,
+    folderName: check.folderName,
+    root: check.root,
+    summary: check.summary,
+  };
+}
+
+/**
  * Reads, classifies, sorts (folders first), and paginates a directory listing with
  * strict `realpath` symlink-escape detection and locked sensitive-file markers.
  */
@@ -642,6 +1373,7 @@ export function readDirectoryPage(
     const item = {
       name,
       kind,
+      isSymlink: dirent.isSymbolicLink(),
       locked,
       lockReason,
       canonicalPath: locked ? '' : canonicalTarget,
@@ -739,6 +1471,10 @@ export function buildDirectoryView({
   sortBy = 'name',
   tapMode = 'download',
   armedUpload = null,
+  allowFolderOps = true,
+  deleteMode = false,
+  armedMkdir = null,
+  canDeleteCurrent = false,
 }) {
   const breadcrumb = formatDisplayBreadcrumb(listing.dirPath, roots);
   const sortLabel = sortBy === 'mtime' ? 'Newest' : 'A-Z';
@@ -746,6 +1482,8 @@ export function buildDirectoryView({
   const mode = normalizeTapMode(tapMode);
   const isCopyMode = mode === 'copy';
   const tapLabel = isCopyMode ? 'Copy path' : 'Download';
+  const isDeleteMode = Boolean(allowFolderOps && deleteMode);
+  const isMkdirArmedHere = Boolean(allowFolderOps && armedMkdir && armedMkdir.expiresAt > Date.now());
 
   const lines = [
     `🗂 <b>${escapeHtml(breadcrumb)}</b>`,
@@ -759,12 +1497,25 @@ export function buildDirectoryView({
       `📤 <b>Upload Mode Active</b> — send any file/photo/video here to save into this folder (zero LLM · ~${minsLeft}m left).`
     );
   }
+  if (isMkdirArmedHere) {
+    const minsLeft = Math.max(1, Math.ceil((armedMkdir.expiresAt - Date.now()) / 60_000));
+    lines.push(
+      `📁 <b>New Folder Mode Active</b> — send the folder name (supports nested <code>a/b</code>) as your next message here (zero LLM · ~${minsLeft}m left).`
+    );
+  }
+  if (isDeleteMode) {
+    lines.push(
+      `🗑 <b>Delete Folder Mode Active</b> — tap a 🗑 subfolder above to delete it${
+        canDeleteCurrent ? ', or tap <b>Delete this folder</b>' : ''
+      } (confirmation required · zero LLM).`
+    );
+  }
   if (isCopyMode) {
     lines.push(
       '📋 <b>Copy Path Mode Active</b> — tap any file to copy its full VPS path to your clipboard (zero LLM).'
     );
   }
-  if (!isArmedHere && !isCopyMode) {
+  if (!isArmedHere && !isCopyMode && !isMkdirArmedHere && !isDeleteMode) {
     lines.push(
       '<i>Tap a folder to open, tap a file to download, switch to Copy mode for full paths, or reply with a file to upload here.</i>'
     );
@@ -782,7 +1533,12 @@ export function buildDirectoryView({
       rows.push([{ text: `🔒 ${display}`, callback_data: `ac:fs:${navId}:lk:${i}` }]);
     } else if (entry.kind === 'dir') {
       const display = truncateButtonName(entry.name, MAX_BUTTON_LABEL_CHARS - 6);
-      rows.push([{ text: `📁 ${display}/`, callback_data: `ac:fs:${navId}:d:${i}` }]);
+      if (isDeleteMode) {
+        const icon = entry.isSymlink ? '🔗' : '🗑';
+        rows.push([{ text: `${icon} ${display}/`, callback_data: `ac:fs:${navId}:rd:${i}` }]);
+      } else {
+        rows.push([{ text: `📁 ${display}/`, callback_data: `ac:fs:${navId}:d:${i}` }]);
+      }
     } else {
       const sizeStr = formatBytesCompact(entry.size);
       const maxNameChars = Math.max(14, MAX_BUTTON_LABEL_CHARS - sizeStr.length - 7);
@@ -832,6 +1588,26 @@ export function buildDirectoryView({
   });
   navRow.push({ text: '🔄 Refresh', callback_data: `ac:fs:${navId}:r` });
   rows.push(navRow);
+
+  // Folder actions row (only when allowFolderOps is enabled)
+  if (allowFolderOps) {
+    if (isDeleteMode) {
+      const delRow = [];
+      if (canDeleteCurrent) {
+        delRow.push({ text: '🗑 Delete this folder', callback_data: `ac:fs:${navId}:rdc` });
+      }
+      delRow.push({ text: '✅ Done deleting', callback_data: `ac:fs:${navId}:dm` });
+      rows.push(delRow);
+    } else {
+      rows.push([
+        {
+          text: isMkdirArmedHere ? '❌ Cancel new folder' : '➕ New folder',
+          callback_data: `ac:fs:${navId}:mk`,
+        },
+        { text: '🗑 Delete folder', callback_data: `ac:fs:${navId}:dm` },
+      ]);
+    }
+  }
 
   // Tap mode + Copy current folder path row
   rows.push([
@@ -891,6 +1667,43 @@ export function buildLargeFileConfirmView({ navId, entryIdx, fileName, canonical
           }),
         ],
         [{ text: '⬅️ Back', callback_data: `ac:fs:${navId}:cx` }],
+      ],
+    },
+  };
+}
+
+/**
+ * Renders the 2-step confirmation card for deleting an empty or non-empty folder (`REQ-ACP-022`).
+ */
+export function buildDeleteFolderConfirmView({ navId, folderName, displayPath, canonicalPath, summary }) {
+  const isEmpty = Boolean(!summary || summary.isEmpty);
+  const header = isEmpty
+    ? '🗑 <b>Confirm Delete Folder</b>'
+    : '⚠️ <b>Confirm Delete Non-Empty Folder</b>';
+  const lines = [
+    header,
+    '',
+    `<b>Folder:</b> <code>${escapeHtml(folderName)}</code>`,
+    `<b>Path:</b> <code>${escapeHtml(displayPath)}</code>`,
+    `<b>Full path:</b> <code>${escapeHtml(canonicalPath)}</code>`,
+    `<b>Contents:</b> <code>${escapeHtml(formatDeleteSummaryCompact(summary))}</code>`,
+  ];
+  if (!isEmpty) {
+    lines.push('', '⚠️ <b>This permanently deletes the folder and all contents inside it.</b>');
+  }
+  lines.push(
+    '',
+    '<i>Tap Confirm Delete to permanently remove this folder (zero LLM), or Cancel to keep it.</i>'
+  );
+
+  return {
+    html: lines.join('\n'),
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '🗑 Confirm Delete', callback_data: `ac:fs:${navId}:rdk` },
+          { text: '⬅️ Cancel', callback_data: `ac:fs:${navId}:rdx` },
+        ],
       ],
     },
   };
@@ -1189,6 +2002,7 @@ export function createFileNavigatorStore({
     return {
       navs: raw?.navs && typeof raw.navs === 'object' ? raw.navs : {},
       armedUploads: raw?.armedUploads && typeof raw.armedUploads === 'object' ? raw.armedUploads : {},
+      armedMkdirs: raw?.armedMkdirs && typeof raw.armedMkdirs === 'object' ? raw.armedMkdirs : {},
       pendingUploads: raw?.pendingUploads && typeof raw.pendingUploads === 'object' ? raw.pendingUploads : {},
     };
   }
@@ -1198,6 +2012,13 @@ export function createFileNavigatorStore({
     for (const [key, armed] of Object.entries(data.armedUploads)) {
       if (!armed || Number(armed.expiresAt ?? 0) <= now) {
         delete data.armedUploads[key];
+      }
+    }
+
+    // 1b. Prune expired armed new-folder inputs
+    for (const [key, armed] of Object.entries(data.armedMkdirs)) {
+      if (!armed || Number(armed.expiresAt ?? 0) <= now) {
+        delete data.armedMkdirs[key];
       }
     }
 
@@ -1248,6 +2069,9 @@ export function createFileNavigatorStore({
     showHidden = false,
     sortBy = 'name',
     tapMode = 'download',
+    deleteMode = false,
+    pendingDeletePath = '',
+    deleteConfirmOrigin = '',
     pageEntries = [],
   }) {
     const data = loadRaw();
@@ -1263,6 +2087,9 @@ export function createFileNavigatorStore({
       showHidden: Boolean(showHidden),
       sortBy: sortBy === 'mtime' ? 'mtime' : 'name',
       tapMode: normalizeTapMode(tapMode),
+      deleteMode: Boolean(deleteMode),
+      pendingDeletePath: String(pendingDeletePath || ''),
+      deleteConfirmOrigin: String(deleteConfirmOrigin || ''),
       pageEntries: Array.isArray(pageEntries) ? pageEntries : [],
       updatedAt: Date.now(),
     };
@@ -1347,6 +2174,68 @@ export function createFileNavigatorStore({
     return true;
   }
 
+  function armMkdir(topicKey, { navId, targetDir, chatId, messageThreadId = null, messageId = null, ttlMs }) {
+    const data = loadRaw();
+    const now = Date.now();
+    const record = {
+      navId,
+      targetDir,
+      chatId: String(chatId),
+      messageThreadId: messageThreadId != null ? Number(messageThreadId) : null,
+      messageId: messageId != null ? Number(messageId) : null,
+      armedAt: now,
+      expiresAt: now + Math.max(30_000, Number(ttlMs) || DEFAULT_FILES_UPLOAD_TTL_SECONDS * 1000),
+    };
+    data.armedMkdirs[topicKey] = record;
+    save(data, now);
+    return record;
+  }
+
+  function getArmedMkdir(topicKey, now = Date.now()) {
+    if (!topicKey) return null;
+    const data = loadRaw();
+    const rec = data.armedMkdirs[topicKey];
+    if (!rec) return null;
+    if (Number(rec.expiresAt ?? 0) <= now) {
+      delete data.armedMkdirs[topicKey];
+      save(data, now);
+      return null;
+    }
+    return rec;
+  }
+
+  function disarmMkdir(topicKey) {
+    if (!topicKey) return false;
+    const data = loadRaw();
+    if (!data.armedMkdirs[topicKey]) return false;
+    delete data.armedMkdirs[topicKey];
+    save(data);
+    return true;
+  }
+
+  function disarmTargetsInsidePath(deletedCanonicalPath) {
+    if (!deletedCanonicalPath) return { disarmedUploads: 0, disarmedMkdirs: 0 };
+    const data = loadRaw();
+    let disarmedUploads = 0;
+    let disarmedMkdirs = 0;
+    for (const [key, rec] of Object.entries(data.armedUploads)) {
+      if (rec?.targetDir && isPathInside(rec.targetDir, deletedCanonicalPath)) {
+        delete data.armedUploads[key];
+        disarmedUploads += 1;
+      }
+    }
+    for (const [key, rec] of Object.entries(data.armedMkdirs)) {
+      if (rec?.targetDir && isPathInside(rec.targetDir, deletedCanonicalPath)) {
+        delete data.armedMkdirs[key];
+        disarmedMkdirs += 1;
+      }
+    }
+    if (disarmedUploads > 0 || disarmedMkdirs > 0) {
+      save(data);
+    }
+    return { disarmedUploads, disarmedMkdirs };
+  }
+
   function createStagePath() {
     fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
     const stageId = crypto.randomBytes(4).toString('hex');
@@ -1414,6 +2303,10 @@ export function createFileNavigatorStore({
     armUpload,
     getArmedUpload,
     disarmUpload,
+    armMkdir,
+    getArmedMkdir,
+    disarmMkdir,
+    disarmTargetsInsidePath,
     createStagePath,
     savePendingUpload,
     getPendingUpload,

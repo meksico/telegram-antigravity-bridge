@@ -51,7 +51,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/status` | Live ACP engine health, Node/`agy` info, active workspace, session ID, model, mode, verbosity, context window & compact quota summary |
 | `/limits` | Live Antigravity model quota informer (Gemini & Claude/GPT 5h + weekly limits, progress bars, reset timers & inline **🔄 Refresh** button; zero LLM tokens spent) |
 | `/project [name\|path]` | Interactive workspace picker (scans `TGSYNC_PROJECTS_ROOT`) or direct path switch |
-| `/files [subpath]` | Programmatic zero-LLM VPS file navigator: browse configured allowed roots with inline buttons, toggle between 1-tap uncompressed file downloads (`>20 MiB` confirm) and 1-tap full absolute path copying (`📋 Tap: Copy` + `📋 Copy folder`), and upload files directly into the browsed folder (armed `📤 Upload here` mode or reply-to-navigator with Overwrite/Rename/Cancel) |
+| `/files [subpath\|mkdir <path>\|rmdir <path>]` | Programmatic zero-LLM VPS file navigator: browse configured allowed roots with inline buttons, toggle between 1-tap uncompressed file downloads (`>20 MiB` confirm) and 1-tap full absolute path copying (`📋 Tap: Copy` + `📋 Copy folder`), upload files directly into the browsed folder (armed `📤 Upload here` mode or reply-to-navigator with Overwrite/Rename/Cancel), and add/delete folders (`➕ New folder` / `🗑 Delete folder` + `/files mkdir` & `/files rmdir` with 2-step BFS count/size confirm and root/symlink/`.git`/secret hard blocks) |
 | `/remind [time text\|list\|cancel\|status]` | Zero-LLM Telegram voice call reminder scheduler (`REQ-CALL-004`): schedule calls via EN/UK/RU relative durations (`5m`, `10хв`, `1h30m`) or wall-clock times (`18:30`), cancel via inline buttons, and inspect `tgsync-caller.service` health (fail-soft when stopped) |
 | `/sessions` | List recent `agy` sessions with inline buttons to resume any session in the current chat/topic |
 | `/new` | Start a fresh Antigravity session in the current workspace |
@@ -115,6 +115,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_OUTBOUND_MD_MIN_HEADINGS` | `3` | ATX heading count threshold in `auto` mode (`0` disables heading-count trigger) |
 | `TGSYNC_OUTBOUND_MD_TABLES_AS_FILE` | `true` | Automatically deliver replies containing GFM Markdown tables as `.md` files in `auto` mode |
 | `TGSYNC_FILES_ENABLED` | `true` | Enable programmatic zero-LLM `/files` VPS file navigator & upload dropzone |
+| `TGSYNC_FILES_ALLOW_FOLDER_OPS` | `true` | Allow zero-LLM folder creation & deletion inside `/files` (`allowedRoots`, symlinks, TgSync secrets & `.git` folders are always hard-blocked) |
 | `TGSYNC_FILES_ALLOWED_ROOTS` | `TGSYNC_PROJECTS_ROOT` | Comma-separated hard-jailed root directories for `/files` (e.g. `~/projects,~/Downloads`; fails closed if unset & no `projectsRoot`) |
 | `TGSYNC_FILES_PAGE_SIZE` | `10` | Items per directory page (`4..25`) |
 | `TGSYNC_FILES_CONFIRM_BYTES` | `20971520` | Large-file download confirmation threshold in bytes (`20 MiB`) |

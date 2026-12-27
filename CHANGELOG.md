@@ -2,6 +2,15 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
+## [2.29.0] — 2026-12-27
+
+### Added
+- **Zero-LLM Folder Creation & Deletion in `/files` (`REQ-ACP-022`):**
+  - Added pure programmatic folder helpers, validators, and views in `src/file-navigator.mjs`: `hasGitPathSegment`, `sanitizeFolderRelativePath`, `parseFilesCommandArgs`, `resolveMkdirShortcut`, `validateCreateFolderTarget`, `createNavFolder`, `inspectDirectoryForDelete` (BFS, cap `10,000` entries / depth `64`), `formatDeleteSummaryCompact`, `canOfferDeleteCurrentDir`, `validateDeleteFolderTarget`, `deleteNavFolder`, and `buildDeleteFolderConfirmView`.
+  - Extended `buildDirectoryView` and `src/acp-daemon.mjs` with `➕ New folder` (one-shot armed text input supporting nested `a/b`, auto-disarm on success, `/cancel` cleanup), `🗑 Delete folder` mode (`🗑 name/` subfolder taps + `🗑 Delete this folder`), direct `/files mkdir <path>` (`📁 Open folder` button) & `/files rmdir <path>` shortcuts (with literal-folder browse fallback), `activeFileDeletes` debounce, TOCTOU re-validation, parent auto-navigation, and silent deletion audit notices.
+  - Strictly hard-blocked deleting configured roots (and ancestors of roots), `/` & `~`, symlinks (never followed), TgSync repo/state, sensitive files (`.env*` excluding `.example`/`.sample`/`.template`, keys, profiles), `.git` directories (including any folder containing `.git`), and unreadable subdirectories.
+  - Added `files.allowFolderOps` / `TGSYNC_FILES_ALLOW_FOLDER_OPS` (default `true`), persistent `armedMkdirs`/`deleteMode`/`pendingDeletePath` in `.state/file_nav.json`, `disarmTargetsInsidePath()`, `folderOps=` in CLI `status`, and comprehensive unit & E2E zero-LLM tests in `test/file-navigator.test.mjs`.
+
 ## [2.28.0] — 2026-12-25
 
 ### Changed

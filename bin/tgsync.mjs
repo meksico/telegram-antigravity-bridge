@@ -589,7 +589,7 @@ async function runStatus() {
     ? `${navRoots.length} (${navRootSource}: ${navRoots.map((r) => r.label).join(', ')})`
     : 'none (set files.allowedRoots)';
   console.log(
-    `File Navigator : enabled=${cfg.files?.enabled !== false}, roots=${navRootSummary}, ` +
+    `File Navigator : enabled=${cfg.files?.enabled !== false}, folderOps=${cfg.files?.allowFolderOps !== false}, roots=${navRootSummary}, ` +
     `maxDownload=${cfg.files?.maxDownloadBytes ?? DEFAULT_OUTBOUND_MAX_BYTES}, ` +
     `maxUpload=${cfg.files?.maxUploadBytes ?? 20971520}`
   );
