@@ -25,21 +25,29 @@ import {
   DEFAULT_FILES_MAX_STATE_ENTRIES,
   DEFAULT_FILES_PAGE_SIZE,
   DEFAULT_FILES_UPLOAD_TTL_SECONDS,
+  buildDeleteFolderConfirmView,
   buildDirectoryView,
   buildExpiredNavigatorView,
   buildLargeFileConfirmView,
   buildRootsHomeView,
   buildUploadCollisionView,
+  canOfferDeleteCurrentDir,
   computeUniqueFileName,
   createFileNavigatorStore,
+  createNavFolder,
+  deleteNavFolder,
   extractTelegramUploadAttachment,
+  formatDeleteSummaryCompact,
   formatDisplayBreadcrumb,
   moveStagedFileToDest,
   normalizeTapMode,
+  parseFilesCommandArgs,
   readDirectoryPage,
   resolveConfiguredFileRoots,
+  resolveMkdirShortcut,
   resolveNavigatorShortcut,
   resolveParentNavigation,
+  validateDeleteFolderTarget,
   validateNavDirectory,
   validateNavFileForDownload,
   validateNavFileForPathCopy,
@@ -86,6 +94,7 @@ import {
   evaluateSessionEditEligibility,
   evaluateThreeZoneCommandEligibility,
   evaluateThreeZoneReadEligibility,
+  isPathInside,
 } from './policy.mjs';
 import {
   bindTelegramTopicInRegistry,
@@ -189,7 +198,7 @@ const BOT_COMMANDS = [
   { command: 'status', description: 'Show ACP engine, workspace, model, mode & quotas' },
   { command: 'limits', description: 'Show live Antigravity model quotas & reset timers' },
   { command: 'project', description: 'Switch project workspace directory' },
-  { command: 'files', description: 'Browse, download, upload & copy VPS file paths (zero LLM)' },
+  { command: 'files', description: 'Browse, download, upload, copy paths & manage VPS folders (zero LLM)' },
   { command: 'remind', description: 'Schedule, list & cancel Telegram voice call reminders (zero LLM)' },
   { command: 'role', description: 'Switch active role & isolated MCP profile' },
   { command: 'sessions', description: 'List & resume recent Antigravity sessions' },
@@ -1118,6 +1127,7 @@ export function createAcpTelegramController({
     maxEntries: config.files?.maxStateEntries ?? DEFAULT_FILES_MAX_STATE_ENTRIES,
   });
   const activeFileDownloads = new Set(); // debounce double-taps per nav/path during uploads
+  const activeFileDeletes = new Set(); // debounce double-taps during folder deletion
 
   // REQ-ACP-020: Dynamic ACP slash command & skill registry (zero hardcoded skill names)
   const cachedAcpCommands = loadCachedAcpCommands(stateDir);
@@ -1869,6 +1879,7 @@ function sanitizeStreamDraftText(rawText) {
   function getFilesConfig() {
     return {
       enabled: true,
+      allowFolderOps: true,
       allowedRoots: [],
       pageSize: DEFAULT_FILES_PAGE_SIZE,
       largeFileConfirmBytes: DEFAULT_FILES_LARGE_CONFIRM_BYTES,
@@ -1886,8 +1897,9 @@ function sanitizeStreamDraftText(rawText) {
     const { roots, source } = resolveConfiguredFileRoots(config);
     if (roots.length === 0) return 'unconfigured (set files.allowedRoots)';
     const srcTag = source === 'projectsRoot' ? ' (projectsRoot)' : '';
+    const opsTag = filesCfg.allowFolderOps === false ? ' · folderOps: off' : '';
     return (
-      `enabled · ${roots.length} root${roots.length === 1 ? '' : 's'}${srcTag} · ` +
+      `enabled · ${roots.length} root${roots.length === 1 ? '' : 's'}${srcTag}${opsTag} · ` +
       `dl ${formatBytesCompact(filesCfg.maxDownloadBytes)} / ul ${formatBytesCompact(filesCfg.maxUploadBytes)}`
     );
   }
@@ -1900,11 +1912,14 @@ function sanitizeStreamDraftText(rawText) {
     showHidden = nav.showHidden,
     sortBy = nav.sortBy,
     tapMode = nav.tapMode,
+    deleteMode = Boolean(nav.deleteMode),
     editMessageId = null,
     chatId = nav.chatId,
     messageThreadId = nav.messageThreadId,
   }) {
     const filesCfg = getFilesConfig();
+    const allowFolderOps = filesCfg.allowFolderOps !== false;
+    const effectiveDeleteMode = allowFolderOps && Boolean(deleteMode);
     const effectiveTapMode = normalizeTapMode(tapMode);
     const listing = readDirectoryPage(dirPath, roots, config, {
       showHidden,
@@ -1930,6 +1945,20 @@ function sanitizeStreamDraftText(rawText) {
       });
     }
 
+    let armedMkdir = allowFolderOps ? fileNavStore.getArmedMkdir(topicKey) : null;
+    if (armedMkdir && armedMkdir.navId === nav.navId && armedMkdir.targetDir !== listing.dirPath) {
+      // Keep armed new-folder target synchronized with the currently browsed folder
+      armedMkdir = fileNavStore.armMkdir(topicKey, {
+        navId: nav.navId,
+        targetDir: listing.dirPath,
+        chatId,
+        messageThreadId,
+        messageId: editMessageId ?? nav.messageId,
+        ttlMs: Math.max(30_000, armedMkdir.expiresAt - Date.now()),
+      });
+    }
+
+    const canDeleteCurrent = allowFolderOps && canOfferDeleteCurrentDir(listing.dirPath, roots, config);
     const view = buildDirectoryView({
       navId: nav.navId,
       listing,
@@ -1938,6 +1967,10 @@ function sanitizeStreamDraftText(rawText) {
       sortBy,
       tapMode: effectiveTapMode,
       armedUpload: armedUpload && armedUpload.navId === nav.navId ? armedUpload : null,
+      allowFolderOps,
+      deleteMode: effectiveDeleteMode,
+      armedMkdir: armedMkdir && armedMkdir.navId === nav.navId ? armedMkdir : null,
+      canDeleteCurrent,
     });
 
     const patch = {
@@ -1947,9 +1980,13 @@ function sanitizeStreamDraftText(rawText) {
       showHidden,
       sortBy,
       tapMode: effectiveTapMode,
+      deleteMode: effectiveDeleteMode,
+      pendingDeletePath: '',
+      deleteConfirmOrigin: '',
       pageEntries: view.pageEntries.map((e) => ({
         name: e.name,
         kind: e.kind,
+        isSymlink: Boolean(e.isSymlink),
         locked: e.locked,
         lockReason: e.lockReason,
         size: e.size,
@@ -2138,7 +2175,184 @@ function sanitizeStreamDraftText(rawText) {
       return { handled: true, command: 'files', reason: 'no_roots' };
     }
 
-    const shortcut = resolveNavigatorShortcut(rawArg, roots, config);
+    const parsedCmd = parseFilesCommandArgs(rawArg);
+    let shortcut = null;
+
+    if (parsedCmd.action === 'mkdir') {
+      if (!parsedCmd.targetArg) {
+        const literal = resolveNavigatorShortcut(rawArg, roots, config);
+        if (literal.ok) {
+          shortcut = literal;
+        } else {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: 'ℹ️ <b>Usage:</b> <code>/files mkdir &lt;folder-path&gt;</code>',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'files', subcommand: 'mkdir', ok: false, reason: 'missing_path' };
+        }
+      } else {
+        if (filesCfg.allowFolderOps === false) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '⚠️ <b>Folder creation/deletion is disabled</b> (<code>TGSYNC_FILES_ALLOW_FOLDER_OPS=false</code>).',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'files', subcommand: 'mkdir', ok: false, reason: 'folder_ops_disabled' };
+        }
+        const resolved = resolveMkdirShortcut(parsedCmd.targetArg, roots, config);
+        if (!resolved.ok) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `⚠️ <b>/files mkdir:</b> ${escapeHtml(resolved.message)}`,
+            disableNotification: true,
+          });
+          return { handled: true, command: 'files', subcommand: 'mkdir', ok: false, reason: resolved.reason };
+        }
+        const created = createNavFolder({
+          parentDir: resolved.parentDir,
+          rawName: resolved.normalizedRel,
+          roots,
+          config,
+        });
+        if (!created.ok) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `⚠️ <b>/files mkdir:</b> ${escapeHtml(created.message)}`,
+            disableNotification: true,
+          });
+          return { handled: true, command: 'files', subcommand: 'mkdir', ok: false, reason: created.reason };
+        }
+        const nav = fileNavStore.createNav({
+          chatId,
+          messageThreadId,
+          view: 'dir',
+          currentDir: created.createdPath,
+        });
+        const displayPath = formatDisplayBreadcrumb(created.createdPath, roots);
+        const sent = await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: `✅ <b>Created folder</b> <code>${escapeHtml(displayPath)}</code> <i>(zero LLM)</i>`,
+          replyMarkup: {
+            inline_keyboard: [[{ text: '📁 Open folder', callback_data: `ac:fs:${nav.navId}:r` }]],
+          },
+          disableNotification: true,
+        });
+        fileNavStore.updateNav(nav.navId, { messageId: sent?.message_id ?? null });
+        return {
+          handled: true,
+          command: 'files',
+          subcommand: 'mkdir',
+          ok: true,
+          createdPath: created.createdPath,
+          navId: nav.navId,
+        };
+      }
+    } else if (parsedCmd.action === 'rmdir') {
+      if (!parsedCmd.targetArg) {
+        const literal = resolveNavigatorShortcut(rawArg, roots, config);
+        if (literal.ok) {
+          shortcut = literal;
+        } else {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: 'ℹ️ <b>Usage:</b> <code>/files rmdir &lt;folder-path&gt;</code>',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'files', subcommand: 'rmdir', ok: false, reason: 'missing_path' };
+        }
+      } else {
+        if (filesCfg.allowFolderOps === false) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '⚠️ <b>Folder creation/deletion is disabled</b> (<code>TGSYNC_FILES_ALLOW_FOLDER_OPS=false</code>).',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'files', subcommand: 'rmdir', ok: false, reason: 'folder_ops_disabled' };
+        }
+        const target = resolveNavigatorShortcut(parsedCmd.targetArg, roots, config);
+        if (!target.ok) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `⚠️ <b>/files rmdir:</b> ${escapeHtml(target.message)}`,
+            disableNotification: true,
+          });
+          return { handled: true, command: 'files', subcommand: 'rmdir', ok: false, reason: target.reason };
+        }
+        if (target.kind === 'file') {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '⚠️ <b>/files rmdir:</b> Target is a file, not a folder.',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'files', subcommand: 'rmdir', ok: false, reason: 'not_directory' };
+        }
+        if (target.kind !== 'dir') {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: 'ℹ️ <b>Usage:</b> <code>/files rmdir &lt;folder-path&gt;</code>',
+            disableNotification: true,
+          });
+          return { handled: true, command: 'files', subcommand: 'rmdir', ok: false, reason: 'missing_path' };
+        }
+        const check = validateDeleteFolderTarget(target.dirPath, roots, config);
+        if (!check.ok) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: `⚠️ <b>Cannot delete folder:</b> ${escapeHtml(check.message)}`,
+            disableNotification: true,
+          });
+          return { handled: true, command: 'files', subcommand: 'rmdir', ok: false, reason: check.reason };
+        }
+        const nav = fileNavStore.createNav({
+          chatId,
+          messageThreadId,
+          view: 'dir',
+          currentDir: check.parentDir,
+          pendingDeletePath: check.canonicalPath,
+          deleteConfirmOrigin: 'command',
+        });
+        const confirmView = buildDeleteFolderConfirmView({
+          navId: nav.navId,
+          folderName: check.folderName,
+          displayPath: formatDisplayBreadcrumb(check.canonicalPath, roots),
+          canonicalPath: check.canonicalPath,
+          summary: check.summary,
+        });
+        const sent = await tgClient.sendMessage({
+          chatId,
+          messageThreadId,
+          html: confirmView.html,
+          replyMarkup: confirmView.replyMarkup,
+          disableNotification: true,
+        });
+        fileNavStore.updateNav(nav.navId, { messageId: sent?.message_id ?? null });
+        return {
+          handled: true,
+          command: 'files',
+          subcommand: 'rmdir',
+          ok: true,
+          status: 'confirm_prompt',
+          targetPath: check.canonicalPath,
+          navId: nav.navId,
+        };
+      }
+    }
+
+    if (!shortcut) {
+      shortcut = resolveNavigatorShortcut(rawArg, roots, config);
+    }
     if (!shortcut.ok) {
       const html = `⚠️ <b>/files:</b> ${escapeHtml(shortcut.message)}`;
       if (editMessageId != null) {
@@ -2424,10 +2638,17 @@ function sanitizeStreamDraftText(rawText) {
       if (armed && armed.navId === navId) {
         fileNavStore.disarmUpload(topicKey);
       }
+      const armedMk = fileNavStore.getArmedMkdir(topicKey);
+      if (armedMk && armedMk.navId === navId) {
+        fileNavStore.disarmMkdir(topicKey);
+      }
       fileNavStore.updateNav(navId, {
         view: 'home',
         currentDir: '',
         page: 0,
+        deleteMode: false,
+        pendingDeletePath: '',
+        deleteConfirmOrigin: '',
         pageEntries: [],
         pendingConfirmPath: '',
       });
@@ -2516,10 +2737,17 @@ function sanitizeStreamDraftText(rawText) {
         if (armed && armed.navId === navId) {
           fileNavStore.disarmUpload(topicKey);
         }
+        const armedMk = fileNavStore.getArmedMkdir(topicKey);
+        if (armedMk && armedMk.navId === navId) {
+          fileNavStore.disarmMkdir(topicKey);
+        }
         fileNavStore.updateNav(navId, {
           view: 'home',
           currentDir: '',
           page: 0,
+          deleteMode: false,
+          pendingDeletePath: '',
+          deleteConfirmOrigin: '',
           pageEntries: [],
           pendingConfirmPath: '',
         });
@@ -2741,6 +2969,7 @@ function sanitizeStreamDraftText(rawText) {
           text: '✅ Upload mode turned OFF',
         }).catch(() => {});
       } else {
+        fileNavStore.disarmMkdir(topicKey);
         fileNavStore.armUpload(topicKey, {
           navId,
           targetDir: nav.currentDir,
@@ -2762,6 +2991,383 @@ function sanitizeStreamDraftText(rawText) {
         editMessageId: messageId,
       });
       return { handled: true, kind: 'file_nav', action: 'upload_mode' };
+    }
+
+    if (action === 'mk') {
+      if (filesCfg.allowFolderOps === false) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '⚠️ Folder creation/deletion is disabled',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'mkdir_mode', reason: 'folder_ops_disabled' };
+      }
+      if (nav.view !== 'dir' || !nav.currentDir) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: 'Open a folder first to create a subfolder',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'mkdir_mode', reason: 'not_in_dir' };
+      }
+      const existingMkdir = fileNavStore.getArmedMkdir(topicKey);
+      if (existingMkdir && existingMkdir.navId === navId) {
+        fileNavStore.disarmMkdir(topicKey);
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '❌ New folder cancelled',
+        }).catch(() => {});
+      } else {
+        fileNavStore.disarmUpload(topicKey);
+        fileNavStore.armMkdir(topicKey, {
+          navId,
+          targetDir: nav.currentDir,
+          chatId,
+          messageThreadId,
+          messageId,
+          ttlMs: filesCfg.uploadArmedTtlSeconds * 1000,
+        });
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '📁 Send folder name in chat (or tap Cancel)',
+        }).catch(() => {});
+      }
+      await renderNavDirectoryMessage({
+        nav,
+        dirPath: nav.currentDir,
+        roots,
+        page: nav.page ?? 0,
+        deleteMode: false,
+        editMessageId: messageId,
+      });
+      return { handled: true, kind: 'file_nav', action: 'mkdir_mode' };
+    }
+
+    if (action === 'dm') {
+      if (filesCfg.allowFolderOps === false) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '⚠️ Folder creation/deletion is disabled',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'delete_mode', reason: 'folder_ops_disabled' };
+      }
+      if (nav.view !== 'dir' || !nav.currentDir) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: 'Open a folder first to delete folders',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'delete_mode', reason: 'not_in_dir' };
+      }
+      const nextDeleteMode = !nav.deleteMode;
+      if (nextDeleteMode) {
+        fileNavStore.disarmMkdir(topicKey);
+      }
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: nextDeleteMode ? '🗑 Delete mode ON — tap a folder to delete' : '✅ Delete mode OFF',
+      }).catch(() => {});
+      await renderNavDirectoryMessage({
+        nav,
+        dirPath: nav.currentDir,
+        roots,
+        page: nav.page ?? 0,
+        deleteMode: nextDeleteMode,
+        editMessageId: messageId,
+      });
+      return { handled: true, kind: 'file_nav', action: 'delete_mode', deleteMode: nextDeleteMode };
+    }
+
+    if (action === 'rd') {
+      if (filesCfg.allowFolderOps === false) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '⚠️ Folder creation/deletion is disabled',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'delete_prompt', reason: 'folder_ops_disabled' };
+      }
+      const idx = Number.parseInt(arg, 10);
+      const entry = Number.isInteger(idx) ? nav.pageEntries?.[idx] : null;
+      if (!entry || !nav.currentDir) {
+        await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '⚠️ Entry changed — refreshing' }).catch(() => {});
+        if (nav.currentDir) {
+          await renderNavDirectoryMessage({ nav, dirPath: nav.currentDir, roots, page: nav.page ?? 0, editMessageId: messageId });
+        }
+        return { handled: true, kind: 'file_nav', action: 'delete_prompt', reason: 'stale_entry' };
+      }
+      const rawTarget = path.join(nav.currentDir, entry.name);
+      const check = validateDeleteFolderTarget(rawTarget, roots, config);
+      if (!check.ok) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: check.message.slice(0, 190),
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'delete_prompt', reason: check.reason };
+      }
+      fileNavStore.updateNav(navId, {
+        pendingDeletePath: check.canonicalPath,
+        deleteConfirmOrigin: 'nav',
+      });
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: `🗑 Confirm deletion of ${check.folderName.slice(0, 40)}`,
+      }).catch(() => {});
+      if (messageId != null) {
+        const confirmView = buildDeleteFolderConfirmView({
+          navId,
+          folderName: check.folderName,
+          displayPath: formatDisplayBreadcrumb(check.canonicalPath, roots),
+          canonicalPath: check.canonicalPath,
+          summary: check.summary,
+        });
+        await tgClient.editMessageText({
+          chatId,
+          messageId,
+          html: confirmView.html,
+          replyMarkup: confirmView.replyMarkup,
+        }).catch(() => {});
+      }
+      return { handled: true, kind: 'file_nav', action: 'delete_prompt', targetPath: check.canonicalPath };
+    }
+
+    if (action === 'rdc') {
+      if (filesCfg.allowFolderOps === false) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '⚠️ Folder creation/deletion is disabled',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'delete_current_prompt', reason: 'folder_ops_disabled' };
+      }
+      if (nav.view !== 'dir' || !nav.currentDir) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: 'Open a folder first',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'delete_current_prompt', reason: 'not_in_dir' };
+      }
+      const check = validateDeleteFolderTarget(nav.currentDir, roots, config);
+      if (!check.ok) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: check.message.slice(0, 190),
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'delete_current_prompt', reason: check.reason };
+      }
+      fileNavStore.updateNav(navId, {
+        pendingDeletePath: check.canonicalPath,
+        deleteConfirmOrigin: 'nav',
+      });
+      await tgClient.answerCallbackQuery({
+        callbackQueryId: cq.id,
+        text: `🗑 Confirm deletion of ${check.folderName.slice(0, 40)}`,
+      }).catch(() => {});
+      if (messageId != null) {
+        const confirmView = buildDeleteFolderConfirmView({
+          navId,
+          folderName: check.folderName,
+          displayPath: formatDisplayBreadcrumb(check.canonicalPath, roots),
+          canonicalPath: check.canonicalPath,
+          summary: check.summary,
+        });
+        await tgClient.editMessageText({
+          chatId,
+          messageId,
+          html: confirmView.html,
+          replyMarkup: confirmView.replyMarkup,
+        }).catch(() => {});
+      }
+      return { handled: true, kind: 'file_nav', action: 'delete_current_prompt', targetPath: check.canonicalPath };
+    }
+
+    if (action === 'rdk') {
+      if (filesCfg.allowFolderOps === false) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '⚠️ Folder creation/deletion is disabled',
+          showAlert: true,
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'delete_confirm', ok: false, reason: 'folder_ops_disabled' };
+      }
+      const targetPath = nav.pendingDeletePath || '';
+      const origin = nav.deleteConfirmOrigin || 'nav';
+      if (!targetPath) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '⌛ Delete confirmation expired',
+        }).catch(() => {});
+        if (origin === 'command' && messageId != null) {
+          await tgClient.editMessageText({
+            chatId,
+            messageId,
+            html: '⌛ <b>Delete confirmation expired.</b>',
+            replyMarkup: { inline_keyboard: [] },
+          }).catch(() => {});
+        } else if (nav.currentDir) {
+          await renderNavDirectoryMessage({ nav, dirPath: nav.currentDir, roots, page: nav.page ?? 0, editMessageId: messageId });
+        }
+        return { handled: true, kind: 'file_nav', action: 'delete_confirm', ok: false, reason: 'expired' };
+      }
+
+      if (activeFileDeletes.has(targetPath)) {
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: '⏳ Deletion already in progress…',
+        }).catch(() => {});
+        return { handled: true, kind: 'file_nav', action: 'delete_confirm', ok: false, reason: 'in_progress' };
+      }
+
+      activeFileDeletes.add(targetPath);
+      try {
+        const displayPath = formatDisplayBreadcrumb(targetPath, roots);
+        const res = deleteNavFolder({
+          targetDir: targetPath,
+          roots,
+          config,
+          expectedCanonicalPath: targetPath,
+        });
+        if (!res.ok) {
+          fileNavStore.updateNav(navId, { pendingDeletePath: '', deleteConfirmOrigin: '' });
+          await tgClient.answerCallbackQuery({
+            callbackQueryId: cq.id,
+            text: res.message.slice(0, 190),
+            showAlert: true,
+          }).catch(() => {});
+          if (origin === 'command' && messageId != null) {
+            await tgClient.editMessageText({
+              chatId,
+              messageId,
+              html: `⚠️ <b>Could not delete folder:</b> ${escapeHtml(res.message)}`,
+              replyMarkup: { inline_keyboard: [] },
+            }).catch(() => {});
+          } else if (nav.currentDir) {
+            await renderNavDirectoryMessage({
+              nav,
+              dirPath: nav.currentDir,
+              roots,
+              page: nav.page ?? 0,
+              deleteMode: false,
+              editMessageId: messageId,
+            });
+          }
+          return { handled: true, kind: 'file_nav', action: 'delete_confirm', ok: false, reason: res.reason };
+        }
+
+        fileNavStore.disarmTargetsInsidePath(res.deletedPath);
+        const summaryStr = formatDeleteSummaryCompact(res.summary);
+        await tgClient.answerCallbackQuery({
+          callbackQueryId: cq.id,
+          text: `✅ Deleted ${res.folderName.slice(0, 40)}`,
+        }).catch(() => {});
+
+        if (origin === 'command') {
+          const parentValid = validateNavDirectory(res.parentDir, roots, config).ok;
+          fileNavStore.updateNav(navId, {
+            currentDir: parentValid ? res.parentDir : '',
+            view: parentValid ? 'dir' : 'home',
+            deleteMode: false,
+            pendingDeletePath: '',
+            deleteConfirmOrigin: '',
+          });
+          if (messageId != null) {
+            await tgClient.editMessageText({
+              chatId,
+              messageId,
+              html:
+                `✅ <b>Deleted folder</b> <code>${escapeHtml(displayPath)}</code> ` +
+                `(<code>${escapeHtml(summaryStr)}</code>) <i>(zero LLM)</i>`,
+              replyMarkup: {
+                inline_keyboard: parentValid
+                  ? [[{ text: '📁 Open parent', callback_data: `ac:fs:${navId}:r` }]]
+                  : [],
+              },
+            }).catch(() => {});
+          }
+        } else {
+          const destDir =
+            !nav.currentDir ||
+            nav.currentDir === res.deletedPath ||
+            isPathInside(nav.currentDir, res.deletedPath)
+              ? res.parentDir
+              : nav.currentDir;
+          const destValid = destDir && validateNavDirectory(destDir, roots, config).ok;
+          if (destValid) {
+            await renderNavDirectoryMessage({
+              nav,
+              dirPath: destDir,
+              roots,
+              page: destDir === nav.currentDir ? (nav.page ?? 0) : 0,
+              deleteMode: false,
+              editMessageId: messageId,
+            });
+          } else {
+            fileNavStore.updateNav(navId, {
+              view: 'home',
+              currentDir: '',
+              page: 0,
+              deleteMode: false,
+              pendingDeletePath: '',
+              deleteConfirmOrigin: '',
+              pageEntries: [],
+            });
+            if (messageId != null) {
+              const homeView = buildRootsHomeView({ navId, roots });
+              await tgClient.editMessageText({
+                chatId,
+                messageId,
+                html: homeView.html,
+                replyMarkup: homeView.replyMarkup,
+              }).catch(() => {});
+            }
+          }
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html:
+              `🗑 <b>Deleted folder</b> <code>${escapeHtml(displayPath)}</code> ` +
+              `(<code>${escapeHtml(summaryStr)}</code>) <i>(zero LLM)</i>`,
+            disableNotification: true,
+          }).catch(() => {});
+        }
+        return {
+          handled: true,
+          kind: 'file_nav',
+          action: 'delete_confirm',
+          ok: true,
+          deletedPath: res.deletedPath,
+          summary: res.summary,
+        };
+      } finally {
+        activeFileDeletes.delete(targetPath);
+      }
+    }
+
+    if (action === 'rdx') {
+      const origin = nav.deleteConfirmOrigin || 'nav';
+      fileNavStore.updateNav(navId, { pendingDeletePath: '', deleteConfirmOrigin: '' });
+      await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '⬅️ Cancelled' }).catch(() => {});
+      if (origin === 'command' && messageId != null) {
+        await tgClient.editMessageText({
+          chatId,
+          messageId,
+          html: '❌ <b>Folder deletion cancelled.</b>',
+          replyMarkup: { inline_keyboard: [] },
+        }).catch(() => {});
+      } else if (nav.currentDir) {
+        await renderNavDirectoryMessage({
+          nav,
+          dirPath: nav.currentDir,
+          roots,
+          page: nav.page ?? 0,
+          editMessageId: messageId,
+        });
+      }
+      return { handled: true, kind: 'file_nav', action: 'delete_cancel' };
     }
 
     if (action === 'f') {
@@ -3079,6 +3685,55 @@ function sanitizeStreamDraftText(rawText) {
       fileName: validation.fileName,
       bytes: downloadedBytes,
       source: uploadTarget.source,
+    };
+  }
+
+  async function handleZeroLlmFileMkdir(msg, { chatId, messageThreadId, topicKey, text }) {
+    const filesCfg = getFilesConfig();
+    if (!filesCfg.enabled || filesCfg.allowFolderOps === false) return null;
+    if (!text) return null;
+    if (Array.isArray(msg?.photo) && msg.photo.length > 0) return null;
+
+    const armed = fileNavStore.getArmedMkdir(topicKey);
+    if (!armed || !armed.targetDir) return null;
+
+    // From this point on, NEVER fall through to ACP/LLM (strict zero-LLM guarantee)
+    const { roots } = resolveConfiguredFileRoots(config);
+    const created = createNavFolder({
+      parentDir: armed.targetDir,
+      rawName: text,
+      roots,
+      config,
+    });
+    if (!created.ok) {
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        replyToMessageId: msg?.message_id ?? null,
+        html:
+          `⚠️ <b>Could not create folder:</b> ${escapeHtml(created.message)}\n` +
+          '<i>Send another folder name or tap ❌ Cancel new folder / /cancel.</i>',
+        disableNotification: true,
+      }).catch(() => {});
+      return { handled: true, kind: 'file_nav_mkdir', ok: false, reason: created.reason };
+    }
+
+    fileNavStore.disarmMkdir(topicKey);
+    const displayPath = formatDisplayBreadcrumb(created.createdPath, roots);
+    await tgClient.sendMessage({
+      chatId,
+      messageThreadId,
+      replyToMessageId: msg?.message_id ?? null,
+      html: `✅ <b>Created folder</b> <code>${escapeHtml(displayPath)}</code> <i>(zero LLM)</i>`,
+      disableNotification: true,
+    });
+    await refreshLinkedNavigatorMessage(armed.navId);
+    return {
+      handled: true,
+      kind: 'file_nav_mkdir',
+      ok: true,
+      createdPath: created.createdPath,
+      folderName: created.folderName,
     };
   }
 
@@ -4639,7 +5294,7 @@ function sanitizeStreamDraftText(rawText) {
           '• /status — live diagnostics, workspace, model, mode, context &amp; quotas',
           '• /limits — live Gemini &amp; Claude/GPT quotas &amp; reset timers (zero tokens)',
           '• /project [name|path] — list or switch workspace directory',
-          '• /files [subpath] — browse, download, upload &amp; copy VPS file paths (zero LLM)',
+          '• /files [subpath|mkdir &lt;path&gt;|rmdir &lt;path&gt;] — browse, download, upload, copy paths &amp; add/delete VPS folders (zero LLM)',
           '• /remind [5m|18:30 &lt;text&gt;|list|cancel|status] — voice call reminders (zero LLM)',
           '• /role [role_id] — view or switch active role &amp; isolated MCP profile',
           '• /sessions — list &amp; resume recent Antigravity sessions',
@@ -5040,12 +5695,24 @@ function sanitizeStreamDraftText(rawText) {
         }
 
         const cancelledPendingForks = await cancelPendingForksForTopic(topicKey);
+        const armedMkdir = fileNavStore.getArmedMkdir(topicKey);
+        if (armedMkdir) {
+          fileNavStore.disarmMkdir(topicKey);
+          await refreshLinkedNavigatorMessage(armedMkdir.navId);
+        }
 
         if (turn || voicePrep || cancelledMediaGroup || cancelledPendingForks > 0) {
           await tgClient.sendMessage({
             chatId,
             messageThreadId,
             html: '🛑 <b>Cancellation requested…</b>',
+            disableNotification: true,
+          });
+        } else if (armedMkdir) {
+          await tgClient.sendMessage({
+            chatId,
+            messageThreadId,
+            html: '🛑 <b>Cancelled new folder mode.</b>',
             disableNotification: true,
           });
         } else {
@@ -7890,6 +8557,18 @@ function sanitizeStreamDraftText(rawText) {
       (slash.command === 'start' || slash.command === 'branch' || BUILTIN_COMMANDS.has(slash.command))
     ) {
       return handleCommand(slash, { chatId, messageThreadId, msg });
+    }
+
+    // 2.5. Zero-LLM armed New Folder text input (REQ-ACP-022)
+    // Intercepted strictly after permission-card replies & built-in slash commands, before ask_question/ACP.
+    const fileNavMkdirResult = await handleZeroLlmFileMkdir(msg, {
+      chatId,
+      messageThreadId,
+      topicKey,
+      text,
+    });
+    if (fileNavMkdirResult) {
+      return fileNavMkdirResult;
     }
 
     // 3. Free-text answer to an active ask_question wizard (either direct reply or normal chat message)

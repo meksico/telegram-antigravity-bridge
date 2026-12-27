@@ -10,16 +10,28 @@ import {
   TELEGRAM_MAX_CALLBACK_BYTES,
   TELEGRAM_MAX_COPY_TEXT_CHARS,
   buildCopyTextOrFallbackButton,
+  buildDeleteFolderConfirmView,
   buildDirectoryView,
   buildLargeFileConfirmView,
   buildRootsHomeView,
+  canOfferDeleteCurrentDir,
   computeUniqueFileName,
   createFileNavigatorStore,
+  createNavFolder,
+  deleteNavFolder,
   extractTelegramUploadAttachment,
+  formatDeleteSummaryCompact,
+  hasGitPathSegment,
+  inspectDirectoryForDelete,
+  parseFilesCommandArgs,
   readDirectoryPage,
   resolveConfiguredFileRoots,
+  resolveMkdirShortcut,
   resolveNavigatorShortcut,
+  sanitizeFolderRelativePath,
   sanitizeUploadFileName,
+  validateCreateFolderTarget,
+  validateDeleteFolderTarget,
   validateNavFileForDownload,
   validateNavFileForPathCopy,
   validateUploadTarget,
@@ -1063,6 +1075,609 @@ test('REQ-ACP-022 (v2.16.0): end-to-end /files Copy-Path mode toggle, folder per
 
     assert.equal(acp.calls.length, 0, 'Controller 1 made zero ACP/LLM calls');
     assert.equal(acp2.calls.length, 0, 'Controller 2 made zero ACP/LLM calls');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-022 (v2.29.0): loadConfig parses TGSYNC_FILES_ALLOW_FOLDER_OPS kill-switch (default true)', () => {
+  const tmpDir = makeTempDir('tgsync-files-folder-cfg-');
+  try {
+    const defaultCfg = loadConfig({
+      stateDir: tmpDir,
+      envFile: path.join(tmpDir, 'missing.env'),
+      localConfigFile: path.join(tmpDir, 'missing.json'),
+      env: {},
+    });
+    assert.equal(defaultCfg.files.allowFolderOps, true);
+
+    const disabledCfg = loadConfig({
+      stateDir: tmpDir,
+      envFile: path.join(tmpDir, 'missing.env'),
+      localConfigFile: path.join(tmpDir, 'missing.json'),
+      env: { TGSYNC_FILES_ALLOW_FOLDER_OPS: 'false' },
+    });
+    assert.equal(disabledCfg.files.allowFolderOps, false);
+
+    const zeroDisabledCfg = loadConfig({
+      stateDir: tmpDir,
+      envFile: path.join(tmpDir, 'missing.env'),
+      localConfigFile: path.join(tmpDir, 'missing.json'),
+      env: { TGSYNC_FILES_ALLOW_FOLDER_OPS: '0' },
+    });
+    assert.equal(zeroDisabledCfg.files.allowFolderOps, false);
+
+    const reenabledCfg = loadConfig({
+      stateDir: tmpDir,
+      envFile: path.join(tmpDir, 'missing.env'),
+      localConfigFile: path.join(tmpDir, 'missing.json'),
+      files: { allowFolderOps: false },
+      env: { TGSYNC_FILES_ALLOW_FOLDER_OPS: 'true' },
+    });
+    assert.equal(reenabledCfg.files.allowFolderOps, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-022 (v2.29.0): folder name sanitization, nested creation & resolveMkdirShortcut guards', () => {
+  const tmpDir = makeTempDir('tgsync-files-mkdir-');
+  try {
+    const rootA = path.join(tmpDir, 'projects');
+    const rootB = path.join(tmpDir, 'downloads');
+    const outsideDir = path.join(tmpDir, 'outside');
+    const existingDir = path.join(rootA, 'existing');
+    fs.mkdirSync(existingDir, { recursive: true });
+    fs.mkdirSync(rootB, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(rootA, 'plain.txt'), 'file\n');
+    fs.symlinkSync(outsideDir, path.join(rootA, 'ext-link'));
+    fs.symlinkSync(existingDir, path.join(rootA, 'in-root-link'));
+
+    const config = {
+      rootDir: path.join(tmpDir, 'tgsync-app'),
+      files: { allowedRoots: [rootA, rootB], allowFolderOps: true },
+      sensitiveFilePatterns: [],
+    };
+    const { roots } = resolveConfiguredFileRoots(config);
+    const singleRoot = [roots[0]];
+
+    // hasGitPathSegment & parseFilesCommandArgs
+    assert.equal(hasGitPathSegment('/a/.git/hooks'), true);
+    assert.equal(hasGitPathSegment('/a/.GIT'), true);
+    assert.equal(hasGitPathSegment('/a/my.github/repo'), false);
+    assert.deepEqual(parseFilesCommandArgs('mkdir docs/2026'), {
+      action: 'mkdir',
+      targetArg: 'docs/2026',
+      rawArg: 'mkdir docs/2026',
+    });
+    assert.deepEqual(parseFilesCommandArgs('rmdir old-folder'), {
+      action: 'rmdir',
+      targetArg: 'old-folder',
+      rawArg: 'rmdir old-folder',
+    });
+    assert.deepEqual(parseFilesCommandArgs('projects/sub'), {
+      action: 'browse',
+      targetArg: 'projects/sub',
+      rawArg: 'projects/sub',
+    });
+
+    // sanitizeFolderRelativePath accepts valid single, spaced, Unicode, nested paths
+    assert.deepEqual(sanitizeFolderRelativePath('docs/2026/Чернетки My Notes/'), {
+      ok: true,
+      segments: ['docs', '2026', 'Чернетки My Notes'],
+      normalizedRel: 'docs/2026/Чернетки My Notes',
+    });
+
+    // Rejects invalid / dangerous inputs
+    for (const bad of ['', '   ', '.', '..', 'a/../b', 'a//b', '/abs', 'win\\path', 'bad\0name', 'bad\nname', '.git', 'sub/.git']) {
+      const r = sanitizeFolderRelativePath(bad);
+      assert.equal(r.ok, false, `Expected reject for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(sanitizeFolderRelativePath('sub/.git').reason, 'protected_git_dir');
+    assert.equal(sanitizeFolderRelativePath(Array(17).fill('d').join('/')).ok, false);
+    assert.equal(sanitizeFolderRelativePath('x'.repeat(201)).ok, false);
+
+    // validateCreateFolderTarget & createNavFolder
+    const created = createNavFolder({ parentDir: rootA, rawName: 'reports/2026/Q1 Notes', roots: singleRoot, config });
+    assert.equal(created.ok, true);
+    assert.equal(fs.existsSync(created.createdPath), true);
+    assert.equal(created.folderName, 'Q1 Notes');
+
+    assert.equal(
+      validateCreateFolderTarget({ parentDir: rootA, rawName: 'existing', roots: singleRoot, config }).reason,
+      'already_exists'
+    );
+    assert.equal(
+      validateCreateFolderTarget({ parentDir: rootA, rawName: 'plain.txt', roots: singleRoot, config }).reason,
+      'target_exists_as_file'
+    );
+    assert.equal(
+      validateCreateFolderTarget({ parentDir: rootA, rawName: 'plain.txt/sub', roots: singleRoot, config }).reason,
+      'target_exists_as_file'
+    );
+    assert.equal(
+      validateCreateFolderTarget({ parentDir: rootA, rawName: 'ext-link/escape', roots: singleRoot, config }).reason,
+      'outside_roots'
+    );
+    assert.equal(
+      validateCreateFolderTarget({ parentDir: rootA, rawName: 'in-root-link/sub', roots: singleRoot, config }).reason,
+      'target_is_symlink'
+    );
+    assert.equal(
+      validateCreateFolderTarget({ parentDir: rootA, rawName: '.env', roots: singleRoot, config }).reason,
+      'sensitive_file'
+    );
+    assert.equal(
+      validateCreateFolderTarget({ parentDir: rootA, rawName: 'a/.git/b', roots: singleRoot, config }).reason,
+      'protected_git_dir'
+    );
+    assert.equal(
+      validateCreateFolderTarget({
+        parentDir: rootA,
+        rawName: 'blocked',
+        roots: singleRoot,
+        config: { ...config, files: { ...config.files, allowFolderOps: false } },
+      }).reason,
+      'folder_ops_disabled'
+    );
+
+    // resolveMkdirShortcut: single root, multi-root prefix, multi-root ambiguous, absolute outside
+    assert.equal(resolveMkdirShortcut('quick-dir', singleRoot, config).ok, true);
+    assert.equal(resolveMkdirShortcut('unprefixed', roots, config).reason, 'ambiguous_root');
+    const prefixed = resolveMkdirShortcut('downloads/incoming/batch', roots, config);
+    assert.equal(prefixed.ok, true);
+    assert.equal(prefixed.parentDir, fs.realpathSync(rootB));
+    assert.equal(prefixed.normalizedRel, 'incoming/batch');
+    assert.equal(resolveMkdirShortcut('downloads', roots, config).reason, 'already_exists');
+    assert.equal(resolveMkdirShortcut(path.join(outsideDir, 'nope'), roots, config).reason, 'outside_roots');
+    assert.equal(resolveMkdirShortcut(`${rootA}/../escape`, roots, config).reason, 'invalid_folder_name');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-022 (v2.29.0): delete inspection & fail-closed guards block roots, ancestors, symlinks, .git, secrets & TgSync dir', () => {
+  const tmpDir = makeTempDir('tgsync-files-rmdir-');
+  try {
+    const allowedRoot = path.join(tmpDir, 'workspace');
+    const nestedRoot = path.join(allowedRoot, 'pinned-root');
+    const tgAppDir = path.join(allowedRoot, 'tgsync-self');
+    const outsideDir = path.join(tmpDir, 'outside');
+
+    const emptyDir = path.join(allowedRoot, 'empty-dir');
+    const nonEmptyDir = path.join(allowedRoot, 'non-empty');
+    const exampleDir = path.join(allowedRoot, 'with-env-example');
+    const gitRepoDir = path.join(allowedRoot, 'my-repo');
+    const secretDir = path.join(allowedRoot, 'has-env');
+    const keyDir = path.join(allowedRoot, 'has-key');
+    const stateDir = path.join(tgAppDir, '.state');
+
+    fs.mkdirSync(nestedRoot, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.mkdirSync(emptyDir, { recursive: true });
+    fs.mkdirSync(path.join(nonEmptyDir, 'sub'), { recursive: true });
+    fs.mkdirSync(exampleDir, { recursive: true });
+    fs.mkdirSync(path.join(gitRepoDir, 'nested', '.git'), { recursive: true });
+    fs.mkdirSync(secretDir, { recursive: true });
+    fs.mkdirSync(keyDir, { recursive: true });
+
+    const extTarget = path.join(outsideDir, 'keep-me.txt');
+    fs.writeFileSync(extTarget, 'SAFE');
+    fs.writeFileSync(path.join(nonEmptyDir, 'a.txt'), '12345');
+    fs.writeFileSync(path.join(nonEmptyDir, 'sub', 'b.txt'), '6789012345');
+    fs.symlinkSync(extTarget, path.join(nonEmptyDir, 'ext-file-link'));
+    fs.symlinkSync(outsideDir, path.join(allowedRoot, 'dir-symlink'));
+    fs.writeFileSync(path.join(allowedRoot, 'regular.txt'), 'hi');
+    fs.writeFileSync(path.join(exampleDir, '.env.example'), 'EXAMPLE=1\n');
+    fs.writeFileSync(path.join(secretDir, '.env'), 'SECRET=1\n');
+    fs.writeFileSync(path.join(keyDir, 'id_rsa'), 'PRIVATE');
+
+    const config = {
+      rootDir: tgAppDir,
+      files: { allowedRoots: [allowedRoot, nestedRoot], allowFolderOps: true },
+      sensitiveFilePatterns: [],
+    };
+    const { roots } = resolveConfiguredFileRoots(config);
+
+    // Hard-blocked targets
+    assert.equal(validateDeleteFolderTarget(allowedRoot, roots, config).reason, 'protected_root');
+    assert.equal(validateDeleteFolderTarget(nestedRoot, roots, config).reason, 'protected_root');
+    // Parent containing nestedRoot (via single-root test where allowedRoot is an ancestor of nestedRoot)
+    const ancestorParent = path.join(tmpDir, 'parent-of-root');
+    const childRoot = path.join(ancestorParent, 'child-root');
+    fs.mkdirSync(childRoot, { recursive: true });
+    const ancRoots = resolveConfiguredFileRoots({ files: { allowedRoots: [ancestorParent, childRoot] } }).roots;
+    assert.equal(validateDeleteFolderTarget(ancestorParent, ancRoots, config).reason, 'protected_root');
+
+    assert.equal(validateDeleteFolderTarget(tgAppDir, roots, config).reason, 'protected_tgsync_dir');
+    assert.equal(validateDeleteFolderTarget(stateDir, roots, config).reason, 'tgsync_secret');
+    assert.equal(validateDeleteFolderTarget(path.join(allowedRoot, 'dir-symlink'), roots, config).reason, 'target_is_symlink');
+    assert.equal(fs.existsSync(extTarget), true, 'Symlink target must remain untouched');
+    assert.equal(validateDeleteFolderTarget(path.join(allowedRoot, 'regular.txt'), roots, config).reason, 'not_directory');
+    assert.equal(validateDeleteFolderTarget(outsideDir, roots, config).reason, 'outside_roots');
+    assert.equal(validateDeleteFolderTarget(path.join(gitRepoDir, 'nested', '.git'), roots, config).reason, 'protected_git_dir');
+    assert.equal(validateDeleteFolderTarget(gitRepoDir, roots, config).reason, 'contains_git_repo');
+    assert.equal(validateDeleteFolderTarget(secretDir, roots, config).reason, 'contains_sensitive_file');
+    assert.equal(validateDeleteFolderTarget(keyDir, roots, config).reason, 'contains_sensitive_file');
+    assert.equal(validateDeleteFolderTarget(path.join(tmpDir, 'nope'), roots, config).reason, 'not_found');
+
+    // canOfferDeleteCurrentDir
+    assert.equal(canOfferDeleteCurrentDir(allowedRoot, roots, config), false);
+    assert.equal(canOfferDeleteCurrentDir(tgAppDir, roots, config), false);
+    assert.equal(canOfferDeleteCurrentDir(emptyDir, roots, config), true);
+    assert.equal(canOfferDeleteCurrentDir(emptyDir, roots, { ...config, files: { allowFolderOps: false } }), false);
+
+    // .env.example is allowed
+    const exCheck = validateDeleteFolderTarget(exampleDir, roots, config);
+    assert.equal(exCheck.ok, true);
+    const exDel = deleteNavFolder({ targetDir: exampleDir, roots, config, expectedCanonicalPath: exCheck.canonicalPath });
+    assert.equal(exDel.ok, true);
+    assert.equal(fs.existsSync(exampleDir), false);
+
+    // Empty folder
+    const emptyCheck = validateDeleteFolderTarget(emptyDir, roots, config);
+    assert.equal(emptyCheck.ok, true);
+    assert.equal(emptyCheck.summary.isEmpty, true);
+    assert.equal(formatDeleteSummaryCompact(emptyCheck.summary), 'empty folder');
+    assert.equal(deleteNavFolder({ targetDir: emptyDir, roots, config }).ok, true);
+    assert.equal(fs.existsSync(emptyDir), false);
+
+    // Non-empty folder counts files, dirs, symlinks & bytes without following symlinks
+    const neCheck = validateDeleteFolderTarget(nonEmptyDir, roots, config);
+    assert.equal(neCheck.ok, true);
+    assert.equal(neCheck.summary.fileCount, 2);
+    assert.equal(neCheck.summary.dirCount, 1);
+    assert.equal(neCheck.summary.symlinkCount, 1);
+    assert.equal(neCheck.summary.totalBytes, 15);
+    assert.match(formatDeleteSummaryCompact(neCheck.summary), /2 files · 1 folder · 1 symlink/);
+
+    // Scan cap truncation works cleanly
+    const capped = inspectDirectoryForDelete(neCheck.canonicalPath, { roots, config, maxEntries: 2 });
+    assert.equal(capped.ok, true);
+    assert.equal(capped.truncated, true);
+    assert.match(formatDeleteSummaryCompact(capped), /scan capped/);
+
+    // Delete non-empty folder safely removes symlink only, keeping external target intact
+    const confirmCard = buildDeleteFolderConfirmView({
+      navId: 'abcd1234',
+      folderName: 'non-empty',
+      displayPath: 'workspace/non-empty',
+      canonicalPath: neCheck.canonicalPath,
+      summary: neCheck.summary,
+    });
+    assert.match(confirmCard.html, /Confirm Delete Non-Empty Folder/);
+    assert.match(confirmCard.html, /2 files · 1 folder · 1 symlink/);
+    assert.equal(confirmCard.replyMarkup.inline_keyboard[0][0].callback_data, 'ac:fs:abcd1234:rdk');
+    assert.equal(confirmCard.replyMarkup.inline_keyboard[0][1].callback_data, 'ac:fs:abcd1234:rdx');
+
+    const neDel = deleteNavFolder({ targetDir: nonEmptyDir, roots, config, expectedCanonicalPath: neCheck.canonicalPath });
+    assert.equal(neDel.ok, true);
+    assert.equal(fs.existsSync(nonEmptyDir), false);
+    assert.equal(fs.existsSync(extTarget), true, 'External symlink target must NEVER be deleted');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-022 (v2.29.0): end-to-end /files folder add/delete UI, /cancel, restart persistence, TOCTOU & shortcuts (ZERO LLM)', async () => {
+  const tmpDir = makeTempDir('tgsync-files-folder-e2e-');
+  try {
+    const stateDir = path.join(tmpDir, '.state');
+    const rootA = path.join(tmpDir, 'projects');
+    const subDel = path.join(rootA, 'trash-me');
+    const literalMkdir = path.join(rootA, 'mkdir');
+    fs.mkdirSync(path.join(subDel, 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(subDel, 'nested', 'note.txt'), 'bye!\n');
+    fs.mkdirSync(literalMkdir, { recursive: true });
+
+    const baseConfig = {
+      rootDir: path.join(tmpDir, 'tgsync-app'),
+      stateDir,
+      chatId: '-100999',
+      allowedUserIds: ['42'],
+      acp: { defaultWorkspace: rootA, projectsRoot: rootA },
+      files: {
+        enabled: true,
+        allowFolderOps: true,
+        allowedRoots: [rootA],
+        pageSize: 10,
+        largeFileConfirmBytes: 20 * 1024 * 1024,
+        uploadArmedTtlSeconds: 300,
+        maxDownloadBytes: 50 * 1024 * 1024,
+        maxUploadBytes: 20 * 1024 * 1024,
+      },
+      sensitiveFilePatterns: [],
+    };
+
+    const tg = makeFakeTgClient();
+    const acp = new ZeroLlmSpyAcpClient();
+    const controller = createAcpTelegramController({ config: baseConfig, tgClient: tg, acpClient: acp });
+    const baseChat = { id: -100999, type: 'supergroup' };
+    const baseUser = { id: 42, is_bot: false };
+
+    const assertCallbackBytes = (markup) => {
+      for (const btn of allButtons(markup)) {
+        if (btn.callback_data) {
+          assert.ok(
+            Buffer.byteLength(btn.callback_data, 'utf8') <= TELEGRAM_MAX_CALLBACK_BYTES,
+            `callback_data exceeds 64 bytes: ${btn.callback_data}`
+          );
+        }
+      }
+    };
+
+    // 1. Open /files -> shows New folder & Delete folder buttons
+    await controller.handleMessage({ message_id: 1, chat: baseChat, from: baseUser, message_thread_id: 50, text: '/files' });
+    const navMsg = tg.sentMessages[tg.sentMessages.length - 1];
+    assertCallbackBytes(navMsg.replyMarkup);
+    const newFolderBtn = findButton(navMsg.replyMarkup, '➕ New folder');
+    const delModeBtn = findButton(navMsg.replyMarkup, '🗑 Delete folder');
+    assert.ok(newFolderBtn && delModeBtn);
+
+    // 2. Arm New folder -> invalid name rejected (stays armed) -> restart -> valid nested name creates & auto-disarms
+    await controller.handleCallbackQuery({
+      id: 'cq-mk-arm',
+      data: newFolderBtn.callback_data,
+      from: baseUser,
+      message: { message_id: navMsg.message_id, chat: baseChat, message_thread_id: 50 },
+    });
+    const armedEdit = tg.editedMessages[tg.editedMessages.length - 1];
+    assert.match(armedEdit.html, /New Folder Mode Active/);
+    assertCallbackBytes(armedEdit.replyMarkup);
+
+    const badRes = await controller.handleMessage({
+      message_id: 2,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 50,
+      text: '../escape',
+    });
+    assert.equal(badRes.kind, 'file_nav_mkdir');
+    assert.equal(badRes.ok, false);
+
+    // Simulate daemon restart while mkdir is still armed
+    const tg2 = makeFakeTgClient();
+    const acp2 = new ZeroLlmSpyAcpClient();
+    const controller2 = createAcpTelegramController({ config: baseConfig, tgClient: tg2, acpClient: acp2 });
+    const okRes = await controller2.handleMessage({
+      message_id: 3,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 50,
+      text: 'reports/2026',
+    });
+    assert.equal(okRes.kind, 'file_nav_mkdir');
+    assert.equal(okRes.ok, true);
+    assert.equal(fs.existsSync(path.join(rootA, 'reports', '2026')), true);
+
+    // Next plain text message is NOT intercepted as mkdir (auto-disarmed after one-shot)
+    const afterRes = await controller2.handleMessage({
+      message_id: 4,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 50,
+      text: 'hello agent',
+    });
+    assert.notEqual(afterRes?.kind, 'file_nav_mkdir');
+    // Wait a tick? acp2.calls may now have ensureReady/prompt from normal message -> inspect only mkdir step below
+
+    // 3. /cancel while mkdir armed disarms cleanly (fresh zero-LLM controller)
+    const tg3 = makeFakeTgClient();
+    const acp3 = new ZeroLlmSpyAcpClient();
+    const controller3 = createAcpTelegramController({ config: baseConfig, tgClient: tg3, acpClient: acp3 });
+    await controller3.handleMessage({ message_id: 10, chat: baseChat, from: baseUser, message_thread_id: 60, text: '/files' });
+    const nav3 = tg3.sentMessages[tg3.sentMessages.length - 1];
+    await controller3.handleCallbackQuery({
+      id: 'cq-mk-cancel-arm',
+      data: findButton(nav3.replyMarkup, '➕ New folder').callback_data,
+      from: baseUser,
+      message: { message_id: nav3.message_id, chat: baseChat, message_thread_id: 60 },
+    });
+    await controller3.handleMessage({ message_id: 11, chat: baseChat, from: baseUser, message_thread_id: 60, text: '/cancel' });
+    assert.match(tg3.sentMessages[tg3.sentMessages.length - 1].html, /Cancelled new folder mode/);
+    const navStoreCheck = createFileNavigatorStore({ stateDir });
+    assert.equal(navStoreCheck.getArmedMkdir(`${baseChat.id}::60`), null);
+
+    // 4. Delete subfolder via Delete mode -> Cancel keeps folder -> Confirm deletes & posts audit note
+    const dmBtn = findButton(nav3.replyMarkup, '🗑 Delete folder');
+    await controller3.handleCallbackQuery({
+      id: 'cq-dm-on',
+      data: dmBtn.callback_data,
+      from: baseUser,
+      message: { message_id: nav3.message_id, chat: baseChat, message_thread_id: 60 },
+    });
+    const dmEdit = tg3.editedMessages[tg3.editedMessages.length - 1];
+    assert.match(dmEdit.html, /Delete Folder Mode Active/);
+    assert.equal(findButton(dmEdit.replyMarkup, '🗑 Delete this folder'), undefined, 'Root cannot show Delete this folder');
+    assertCallbackBytes(dmEdit.replyMarkup);
+
+    const trashBtn = findButton(dmEdit.replyMarkup, '🗑 trash-me/');
+    assert.ok(trashBtn);
+    await controller3.handleCallbackQuery({
+      id: 'cq-rd-1',
+      data: trashBtn.callback_data,
+      from: baseUser,
+      message: { message_id: nav3.message_id, chat: baseChat, message_thread_id: 60 },
+    });
+    const confirmEdit = tg3.editedMessages[tg3.editedMessages.length - 1];
+    assert.match(confirmEdit.html, /Confirm Delete Non-Empty Folder/);
+    assert.match(confirmEdit.html, /1 file · 1 folder/);
+    assertCallbackBytes(confirmEdit.replyMarkup);
+
+    // Cancel preserves folder
+    await controller3.handleCallbackQuery({
+      id: 'cq-rdx',
+      data: findButton(confirmEdit.replyMarkup, '⬅️ Cancel').callback_data,
+      from: baseUser,
+      message: { message_id: nav3.message_id, chat: baseChat, message_thread_id: 60 },
+    });
+    assert.equal(fs.existsSync(subDel), true);
+
+    // Prompt again, restart controller, confirm deletion -> works across restart!
+    await controller3.handleCallbackQuery({
+      id: 'cq-rd-2',
+      data: trashBtn.callback_data,
+      from: baseUser,
+      message: { message_id: nav3.message_id, chat: baseChat, message_thread_id: 60 },
+    });
+    const confirmEdit2 = tg3.editedMessages[tg3.editedMessages.length - 1];
+    const tg4 = makeFakeTgClient();
+    const acp4 = new ZeroLlmSpyAcpClient();
+    const controller4 = createAcpTelegramController({ config: baseConfig, tgClient: tg4, acpClient: acp4 });
+    await controller4.handleCallbackQuery({
+      id: 'cq-rdk',
+      data: findButton(confirmEdit2.replyMarkup, '🗑 Confirm Delete').callback_data,
+      from: baseUser,
+      message: { message_id: nav3.message_id, chat: baseChat, message_thread_id: 60 },
+    });
+    assert.equal(fs.existsSync(subDel), false);
+    assert.match(tg4.sentMessages[tg4.sentMessages.length - 1].html, /Deleted folder/);
+
+    // 5. Delete current folder via Delete this folder + disarms armed upload inside it + navigates to parent
+    const curDir = path.join(rootA, 'cur-to-del');
+    fs.mkdirSync(curDir, { recursive: true });
+    await controller4.handleMessage({ message_id: 20, chat: baseChat, from: baseUser, message_thread_id: 70, text: `/files ${curDir}` });
+    const curNav = tg4.sentMessages[tg4.sentMessages.length - 1];
+    await controller4.handleCallbackQuery({
+      id: 'cq-up-arm',
+      data: findButton(curNav.replyMarkup, '📤 Upload here').callback_data,
+      from: baseUser,
+      message: { message_id: curNav.message_id, chat: baseChat, message_thread_id: 70 },
+    });
+    assert.ok(navStoreCheck.getArmedUpload(`${baseChat.id}::70`));
+    await controller4.handleCallbackQuery({
+      id: 'cq-cur-dm',
+      data: findButton(curNav.replyMarkup, '🗑 Delete folder').callback_data,
+      from: baseUser,
+      message: { message_id: curNav.message_id, chat: baseChat, message_thread_id: 70 },
+    });
+    const curDmEdit = tg4.editedMessages[tg4.editedMessages.length - 1];
+    const delThisBtn = findButton(curDmEdit.replyMarkup, '🗑 Delete this folder');
+    assert.ok(delThisBtn);
+    await controller4.handleCallbackQuery({
+      id: 'cq-cur-rdc',
+      data: delThisBtn.callback_data,
+      from: baseUser,
+      message: { message_id: curNav.message_id, chat: baseChat, message_thread_id: 70 },
+    });
+    const curConfirm = tg4.editedMessages[tg4.editedMessages.length - 1];
+    await controller4.handleCallbackQuery({
+      id: 'cq-cur-rdk',
+      data: findButton(curConfirm.replyMarkup, '🗑 Confirm Delete').callback_data,
+      from: baseUser,
+      message: { message_id: curNav.message_id, chat: baseChat, message_thread_id: 70 },
+    });
+    assert.equal(fs.existsSync(curDir), false);
+    assert.equal(navStoreCheck.getArmedUpload(`${baseChat.id}::70`), null, 'Armed upload inside deleted folder must disarm');
+    assert.match(tg4.editedMessages[tg4.editedMessages.length - 1].html, /projects/);
+
+    // 6. TOCTOU guard: inject .git after confirmation prompt -> hard-blocked on Confirm Delete
+    const toctouDir = path.join(rootA, 'toctou-dir');
+    fs.mkdirSync(toctouDir, { recursive: true });
+    const rmdirToctou = await controller4.handleMessage({
+      message_id: 21,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 70,
+      text: `/files rmdir toctou-dir`,
+    });
+    assert.equal(rmdirToctou.status, 'confirm_prompt');
+    const toctouCard = tg4.sentMessages[tg4.sentMessages.length - 1];
+    fs.mkdirSync(path.join(toctouDir, '.git'), { recursive: true });
+    const toctouConfirmRes = await controller4.handleCallbackQuery({
+      id: 'cq-toctou-rdk',
+      data: findButton(toctouCard.replyMarkup, '🗑 Confirm Delete').callback_data,
+      from: baseUser,
+      message: { message_id: toctouCard.message_id, chat: baseChat, message_thread_id: 70 },
+    });
+    assert.equal(toctouConfirmRes.ok, false);
+    assert.equal(toctouConfirmRes.reason, 'contains_git_repo');
+    assert.equal(fs.existsSync(toctouDir), true);
+
+    // 7. /files mkdir shortcut + Open folder button + literal 'mkdir' folder browse fallback + /files rmdir file rejection
+    const mkShort = await controller4.handleMessage({
+      message_id: 22,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 70,
+      text: '/files mkdir quick/sub',
+    });
+    assert.equal(mkShort.ok, true);
+    assert.equal(fs.existsSync(path.join(rootA, 'quick', 'sub')), true);
+    assert.ok(findButton(tg4.sentMessages[tg4.sentMessages.length - 1].replyMarkup, '📁 Open folder'));
+
+    const browseLiteral = await controller4.handleMessage({
+      message_id: 23,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 70,
+      text: '/files mkdir',
+    });
+    assert.equal(browseLiteral.view, 'dir');
+    assert.equal(browseLiteral.currentDir, fs.realpathSync(literalMkdir));
+
+    fs.writeFileSync(path.join(rootA, 'not-a-dir.txt'), 'hi');
+    const rmdirFile = await controller4.handleMessage({
+      message_id: 24,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 70,
+      text: '/files rmdir not-a-dir.txt',
+    });
+    assert.equal(rmdirFile.ok, false);
+    assert.equal(rmdirFile.reason, 'not_directory');
+
+    // /files rmdir valid folder -> Confirm -> deleted
+    await controller4.handleMessage({
+      message_id: 25,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 70,
+      text: '/files rmdir quick',
+    });
+    const rmQuickCard = tg4.sentMessages[tg4.sentMessages.length - 1];
+    await controller4.handleCallbackQuery({
+      id: 'cq-rm-quick-ok',
+      data: findButton(rmQuickCard.replyMarkup, '🗑 Confirm Delete').callback_data,
+      from: baseUser,
+      message: { message_id: rmQuickCard.message_id, chat: baseChat, message_thread_id: 70 },
+    });
+    assert.equal(fs.existsSync(path.join(rootA, 'quick')), false);
+    assert.match(tg4.editedMessages[tg4.editedMessages.length - 1].html, /Deleted folder/);
+
+    // 8. Kill-switch hides buttons and rejects /files mkdir & rmdir
+    const disabledCtrl = createAcpTelegramController({
+      config: { ...baseConfig, files: { ...baseConfig.files, allowFolderOps: false } },
+      tgClient: tg4,
+      acpClient: acp4,
+    });
+    await disabledCtrl.handleMessage({ message_id: 30, chat: baseChat, from: baseUser, message_thread_id: 80, text: '/files' });
+    const disNav = tg4.sentMessages[tg4.sentMessages.length - 1];
+    assert.equal(findButton(disNav.replyMarkup, '➕ New folder'), undefined);
+    assert.equal(findButton(disNav.replyMarkup, '🗑 Delete folder'), undefined);
+    const disMk = await disabledCtrl.handleMessage({
+      message_id: 31,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 80,
+      text: '/files mkdir nope',
+    });
+    assert.equal(disMk.reason, 'folder_ops_disabled');
+    const disRm = await disabledCtrl.handleMessage({
+      message_id: 32,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 80,
+      text: '/files rmdir mkdir',
+    });
+    assert.equal(disRm.reason, 'folder_ops_disabled');
+
+    // Pure /files controllers made ZERO ACP/LLM calls
+    assert.equal(acp.calls.length, 0, 'Controller 1 made zero ACP/LLM calls');
+    assert.equal(acp3.calls.length, 0, 'Controller 3 made zero ACP/LLM calls');
+    assert.equal(acp4.calls.length, 0, 'Controller 4 made zero ACP/LLM calls');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

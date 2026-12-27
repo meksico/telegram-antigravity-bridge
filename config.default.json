@@ -98,6 +98,7 @@
   },
   "files": {
     "enabled": true,
+    "allowFolderOps": true,
     "allowedRoots": [],
     "pageSize": 10,
     "largeFileConfirmBytes": 20971520,

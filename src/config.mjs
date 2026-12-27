@@ -51,7 +51,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.28.0';
+export const APP_VERSION = '2.29.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -822,6 +822,7 @@ export function loadConfig(overrides = {}) {
 
   const files = {
     enabled: true,
+    allowFolderOps: true,
     allowedRoots: [],
     pageSize: 10,
     largeFileConfirmBytes: 20 * 1024 * 1024,
@@ -838,6 +839,11 @@ export function loadConfig(overrides = {}) {
   if (envFilesEnabled === 'false' || envFilesEnabled === '0') files.enabled = false;
   else if (envFilesEnabled === 'true' || envFilesEnabled === '1') files.enabled = true;
   else files.enabled = files.enabled !== false;
+
+  const envFilesFolderOps = getEnv('TGSYNC_FILES_ALLOW_FOLDER_OPS').trim().toLowerCase();
+  if (envFilesFolderOps === 'false' || envFilesFolderOps === '0') files.allowFolderOps = false;
+  else if (envFilesFolderOps === 'true' || envFilesFolderOps === '1') files.allowFolderOps = true;
+  else files.allowFolderOps = files.allowFolderOps !== false;
 
   const envFilesRoots = getEnv('TGSYNC_FILES_ALLOWED_ROOTS').trim();
   if (envFilesRoots) {
