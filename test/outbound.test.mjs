@@ -9,9 +9,14 @@ import {
   DEFAULT_OUTBOUND_MAX_BYTES,
   deliverOutboundFiles,
   extractOutboundDirectives,
+  imageHasAlphaChannel,
+  pngBufferHasAlpha,
+  pngFileHasAlpha,
   selectTelegramMediaMethod,
   sendValidatedOutboundFile,
   validateOutboundFile,
+  webpBufferHasAlpha,
+  webpFileHasAlpha,
 } from '../src/outbound.mjs';
 import {
   TELEGRAM_MAX_PHOTO_BYTES,
@@ -131,10 +136,13 @@ test('REQ-ACP-014 (#26): createTelegramClient multipart upload methods support t
     fileName: 'report.pdf',
     mimeType: 'application/pdf',
     caption: '<b>Bad <tag></b>',
+    disableContentTypeDetection: true,
   });
   assert.equal(docRes.message_id, 506);
   assert.equal(requests[4].fields.parse_mode, 'HTML');
+  assert.equal(requests[4].fields.disable_content_type_detection, 'true');
   assert.equal(requests[5].fields.parse_mode, undefined);
+  assert.equal(requests[5].fields.disable_content_type_detection, 'true');
   assert.equal(requests[5].fields.caption, 'Bad ');
 
   // 5. Reject empty (0-byte) files & oversized payloads before network call
@@ -511,5 +519,148 @@ test('REQ-ACP-014 (#26): loadConfig parses TGSYNC_OUTBOUND_* overrides and CLI s
     assert.match(cli.stderr, /Blocked outbound upload/i);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function makeMinimalPng({ colorType = 2, withTrns = false } = {}) {
+  const makeChunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, 'ascii');
+    const crc = Buffer.alloc(4, 0);
+    return Buffer.concat([len, typeBuf, data, crc]);
+  };
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13, 0);
+  ihdr.writeUInt32BE(1, 0); // width
+  ihdr.writeUInt32BE(1, 4); // height
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = colorType;
+  const chunks = [sig, makeChunk('IHDR', ihdr)];
+  if (withTrns) {
+    chunks.push(makeChunk('tRNS', Buffer.from([0x00])));
+  }
+  chunks.push(makeChunk('IDAT', Buffer.from([0x00])));
+  chunks.push(makeChunk('IEND', Buffer.alloc(0)));
+  return Buffer.concat(chunks);
+}
+
+function makeMinimalWebp({ chunkType = 'VP8X', alpha = false } = {}) {
+  const header = Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'binary');
+  if (chunkType === 'VP8X') {
+    const body = Buffer.alloc(10, 0);
+    body[0] = alpha ? 0x10 : 0x00;
+    const len = Buffer.alloc(4);
+    len.writeUInt32LE(body.length, 0);
+    return Buffer.concat([header, Buffer.from('VP8X', 'ascii'), len, body]);
+  }
+  const body = Buffer.alloc(5, 0);
+  body[0] = 0x2f; // VP8L signature byte
+  body[4] = alpha ? 0x10 : 0x00;
+  const len = Buffer.alloc(4);
+  len.writeUInt32LE(body.length, 0);
+  return Buffer.concat([header, Buffer.from('VP8L', 'ascii'), len, body]);
+}
+
+test('REQ-ACP-014 (v2.30.0): alpha-preserving outbound PNG/WebP detection routes transparent images to sendDocument', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'tgsync-outbound-alpha-'));
+  try {
+    const rgbPng = path.join(tmpWs, 'opaque.png');
+    const rgbaPng = path.join(tmpWs, 'rgba.png');
+    const gaPng = path.join(tmpWs, 'gray-alpha.png');
+    const palOpaquePng = path.join(tmpWs, 'pal-opaque.png');
+    const palTrnsPng = path.join(tmpWs, 'pal-trns.png');
+    const webpVp8xAlpha = path.join(tmpWs, 'alpha-vp8x.webp');
+    const webpVp8xOpaque = path.join(tmpWs, 'opaque-vp8x.webp');
+    const webpVp8lAlpha = path.join(tmpWs, 'alpha-vp8l.webp');
+    const webpVp8lOpaque = path.join(tmpWs, 'opaque-vp8l.webp');
+
+    fs.writeFileSync(rgbPng, makeMinimalPng({ colorType: 2 }));
+    fs.writeFileSync(rgbaPng, makeMinimalPng({ colorType: 6 }));
+    fs.writeFileSync(gaPng, makeMinimalPng({ colorType: 4 }));
+    fs.writeFileSync(palOpaquePng, makeMinimalPng({ colorType: 3, withTrns: false }));
+    fs.writeFileSync(palTrnsPng, makeMinimalPng({ colorType: 3, withTrns: true }));
+    fs.writeFileSync(webpVp8xAlpha, makeMinimalWebp({ chunkType: 'VP8X', alpha: true }));
+    fs.writeFileSync(webpVp8xOpaque, makeMinimalWebp({ chunkType: 'VP8X', alpha: false }));
+    fs.writeFileSync(webpVp8lAlpha, makeMinimalWebp({ chunkType: 'VP8L', alpha: true }));
+    fs.writeFileSync(webpVp8lOpaque, makeMinimalWebp({ chunkType: 'VP8L', alpha: false }));
+
+    // Buffer & file inspectors
+    assert.equal(pngBufferHasAlpha(makeMinimalPng({ colorType: 2 })), false);
+    assert.equal(pngBufferHasAlpha(makeMinimalPng({ colorType: 6 })), true);
+    assert.equal(pngBufferHasAlpha(makeMinimalPng({ colorType: 4 })), true);
+    assert.equal(pngBufferHasAlpha(makeMinimalPng({ colorType: 3, withTrns: false })), false);
+    assert.equal(pngBufferHasAlpha(makeMinimalPng({ colorType: 3, withTrns: true })), true);
+    assert.equal(pngBufferHasAlpha(Buffer.from('not-a-png')), false);
+    assert.equal(pngBufferHasAlpha(Buffer.alloc(10)), false);
+
+    assert.equal(pngFileHasAlpha(rgbPng), false);
+    assert.equal(pngFileHasAlpha(rgbaPng), true);
+    assert.equal(pngFileHasAlpha(gaPng), true);
+    assert.equal(pngFileHasAlpha(palOpaquePng), false);
+    assert.equal(pngFileHasAlpha(palTrnsPng), true);
+
+    assert.equal(webpBufferHasAlpha(makeMinimalWebp({ chunkType: 'VP8X', alpha: true })), true);
+    assert.equal(webpBufferHasAlpha(makeMinimalWebp({ chunkType: 'VP8X', alpha: false })), false);
+    assert.equal(webpBufferHasAlpha(makeMinimalWebp({ chunkType: 'VP8L', alpha: true })), true);
+    assert.equal(webpBufferHasAlpha(makeMinimalWebp({ chunkType: 'VP8L', alpha: false })), false);
+    assert.equal(webpFileHasAlpha(webpVp8xAlpha), true);
+    assert.equal(webpFileHasAlpha(webpVp8xOpaque), false);
+    assert.equal(webpFileHasAlpha(webpVp8lAlpha), true);
+    assert.equal(webpFileHasAlpha(webpVp8lOpaque), false);
+
+    assert.equal(imageHasAlphaChannel(rgbaPng), true);
+    assert.equal(imageHasAlphaChannel(rgbPng), false);
+    assert.equal(imageHasAlphaChannel(webpVp8xAlpha), true);
+
+    // Method selection
+    assert.equal(selectTelegramMediaMethod({ filePath: rgbPng, sizeBytes: 128 }).method, 'sendPhoto');
+    assert.equal(selectTelegramMediaMethod({ filePath: rgbaPng, sizeBytes: 128 }).method, 'sendDocument');
+    assert.equal(selectTelegramMediaMethod({ filePath: rgbaPng, sizeBytes: 128 }).preservedTransparency, true);
+    assert.equal(selectTelegramMediaMethod({ filePath: palTrnsPng, sizeBytes: 128 }).method, 'sendDocument');
+    assert.equal(selectTelegramMediaMethod({ filePath: webpVp8xAlpha, sizeBytes: 128 }).method, 'sendDocument');
+    assert.equal(selectTelegramMediaMethod({ filePath: webpVp8xOpaque, sizeBytes: 128 }).method, 'sendPhoto');
+    // Explicit requestedType='photo' stays sendPhoto under 10 MiB
+    assert.equal(
+      selectTelegramMediaMethod({ filePath: rgbaPng, sizeBytes: 128, requestedType: 'photo' }).method,
+      'sendPhoto'
+    );
+
+    // End-to-end sendValidatedOutboundFile passes disableContentTypeDetection for sendDocument
+    const sent = [];
+    const mockTg = {
+      async sendChatAction() {},
+      async sendPhoto(args) {
+        sent.push({ kind: 'photo', args });
+        return { message_id: 1 };
+      },
+      async sendDocument(args) {
+        sent.push({ kind: 'document', args });
+        return { message_id: 2 };
+      },
+    };
+
+    const rOpaque = await sendValidatedOutboundFile({
+      filePath: rgbPng,
+      tgClient: mockTg,
+      chatId: '-1001',
+      workspaceCwd: tmpWs,
+    });
+    assert.equal(rOpaque.method, 'sendPhoto');
+    assert.equal(rOpaque.preservedTransparency, false);
+    assert.equal(sent[0].args.disableContentTypeDetection, undefined);
+
+    const rAlpha = await sendValidatedOutboundFile({
+      filePath: rgbaPng,
+      tgClient: mockTg,
+      chatId: '-1001',
+      workspaceCwd: tmpWs,
+    });
+    assert.equal(rAlpha.method, 'sendDocument');
+    assert.equal(rAlpha.preservedTransparency, true);
+    assert.equal(sent[1].args.disableContentTypeDetection, true);
+    assert.equal(sent[1].args.mimeType, 'image/png');
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });

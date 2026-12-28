@@ -17,6 +17,7 @@ import { formatBytesCompact } from './voice.mjs';
 export const DEFAULT_FILES_PAGE_SIZE = 10;
 export const DEFAULT_FILES_LARGE_CONFIRM_BYTES = 20 * 1024 * 1024; // 20 MiB
 export const DEFAULT_FILES_UPLOAD_TTL_SECONDS = 300; // 5 minutes
+export const DEFAULT_FILES_COMPRESSED_PHOTO_UPLOAD = 'confirm'; // confirm | reject | allow
 export const DEFAULT_FILES_MAX_STATE_ENTRIES = 100;
 export const DEFAULT_FILES_DELETE_SCAN_MAX_ENTRIES = 10_000;
 export const DEFAULT_FILES_DELETE_SCAN_MAX_DEPTH = 64;
@@ -25,7 +26,18 @@ export const PENDING_UPLOAD_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const TELEGRAM_MAX_CALLBACK_BYTES = 64;
 export const TELEGRAM_MAX_COPY_TEXT_CHARS = 256;
 
+const VALID_COMPRESSED_PHOTO_UPLOAD_POLICIES = new Set(['confirm', 'reject', 'allow']);
 const MAX_BUTTON_LABEL_CHARS = 48;
+
+/**
+ * Normalizes the `/files` compressed Telegram photo upload policy (`confirm` default | `reject` | `allow`).
+ */
+export function normalizeCompressedPhotoUploadPolicy(raw) {
+  const normalized = String(raw ?? '').trim().toLowerCase();
+  return VALID_COMPRESSED_PHOTO_UPLOAD_POLICIES.has(normalized)
+    ? normalized
+    : DEFAULT_FILES_COMPRESSED_PHOTO_UPLOAD;
+}
 
 /**
  * Normalizes the per-session file-tap mode (`'download'` default | `'copy'`).
@@ -1494,7 +1506,7 @@ export function buildDirectoryView({
   if (isArmedHere) {
     const minsLeft = Math.max(1, Math.ceil((armedUpload.expiresAt - Date.now()) / 60_000));
     lines.push(
-      `📤 <b>Upload Mode Active</b> — send any file/photo/video here to save into this folder (zero LLM · ~${minsLeft}m left).`
+      `📤 <b>Upload Mode Active</b> — send files via <b>📎 → File</b> (uncompressed) to preserve raw PNG transparency &amp; exact names (zero LLM · ~${minsLeft}m left).`
     );
   }
   if (isMkdirArmedHere) {
@@ -1748,6 +1760,52 @@ export function buildUploadCollisionView({ stageId, fileName, altFileName, bytes
       ],
     },
   };
+}
+
+/**
+ * Renders the confirmation card shown when a user uploads a compressed Telegram photo (`msg.photo`)
+ * in `/files` under `compressedPhotoUpload: "confirm"` (`REQ-ACP-022`).
+ */
+export function buildCompressedPhotoWarningView({ stageId, fileName, bytes, displayDir }) {
+  const sizeStr = formatBytesCompact(bytes);
+  const html = [
+    '⚠️ <b>Compressed Photo Detected</b>',
+    '',
+    'Telegram already converted this image to a compressed JPEG before delivering it to the bot — PNG transparency and the original filename were stripped.',
+    '',
+    `<b>Folder:</b> <code>${escapeHtml(displayDir)}</code>`,
+    `<b>Staged JPG:</b> <code>${escapeHtml(fileName)}</code> (<code>${escapeHtml(sizeStr)}</code>)`,
+    '',
+    'To keep raw PNG bytes &amp; transparency, resend via <b>📎 → File</b> (or uncheck <i>Compress images</i> on Desktop).',
+  ].join('\n');
+
+  return {
+    html,
+    replyMarkup: {
+      inline_keyboard: [
+        [{ text: '💾 Save compressed JPG anyway', callback_data: `ac:fs:sv:${stageId}` }],
+        [{ text: '❌ Discard (resend as File)', callback_data: `ac:fs:ca:${stageId}` }],
+      ],
+    },
+  };
+}
+
+/**
+ * Renders the rejection notice shown when a user uploads a compressed Telegram photo (`msg.photo`)
+ * in `/files` under `compressedPhotoUpload: "reject"` (`REQ-ACP-022`).
+ */
+export function buildCompressedPhotoRejectedView({ displayDir }) {
+  const html = [
+    '⛔ <b>Compressed Photo Upload Rejected</b>',
+    '',
+    'Telegram already converted this image to JPEG and stripped transparency before delivering it to the bot.',
+    '',
+    `<b>Folder:</b> <code>${escapeHtml(displayDir)}</code>`,
+    '',
+    'Resend the image as an uncompressed file: <b>📎 → File</b> (on Desktop, uncheck <i>Compress images</i>).',
+  ].join('\n');
+
+  return { html };
 }
 
 function formatUploadTimestamp(nowMs = Date.now()) {

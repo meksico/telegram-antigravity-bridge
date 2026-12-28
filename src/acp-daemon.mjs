@@ -22,9 +22,12 @@ import {
 import { APP_VERSION, ensureStateDirs } from './config.mjs';
 import {
   DEFAULT_FILES_LARGE_CONFIRM_BYTES,
+  DEFAULT_FILES_COMPRESSED_PHOTO_UPLOAD,
   DEFAULT_FILES_MAX_STATE_ENTRIES,
   DEFAULT_FILES_PAGE_SIZE,
   DEFAULT_FILES_UPLOAD_TTL_SECONDS,
+  buildCompressedPhotoRejectedView,
+  buildCompressedPhotoWarningView,
   buildDeleteFolderConfirmView,
   buildDirectoryView,
   buildExpiredNavigatorView,
@@ -40,6 +43,7 @@ import {
   formatDeleteSummaryCompact,
   formatDisplayBreadcrumb,
   moveStagedFileToDest,
+  normalizeCompressedPhotoUploadPolicy,
   normalizeTapMode,
   parseFilesCommandArgs,
   readDirectoryPage,
@@ -1877,18 +1881,23 @@ function sanitizeStreamDraftText(rawText) {
   }
 
   function getFilesConfig() {
-    return {
+    const merged = {
       enabled: true,
       allowFolderOps: true,
       allowedRoots: [],
       pageSize: DEFAULT_FILES_PAGE_SIZE,
       largeFileConfirmBytes: DEFAULT_FILES_LARGE_CONFIRM_BYTES,
       uploadArmedTtlSeconds: DEFAULT_FILES_UPLOAD_TTL_SECONDS,
+      compressedPhotoUpload: DEFAULT_FILES_COMPRESSED_PHOTO_UPLOAD,
       maxDownloadBytes: DEFAULT_OUTBOUND_MAX_BYTES,
       maxUploadBytes: DEFAULT_DOCUMENT_MAX_BYTES,
       maxStateEntries: DEFAULT_FILES_MAX_STATE_ENTRIES,
       ...(config.files ?? {}),
     };
+    merged.compressedPhotoUpload = normalizeCompressedPhotoUploadPolicy(
+      merged.compressedPhotoUpload
+    );
+    return merged;
   }
 
   function formatFilesStatusSummary() {
@@ -1900,7 +1909,8 @@ function sanitizeStreamDraftText(rawText) {
     const opsTag = filesCfg.allowFolderOps === false ? ' · folderOps: off' : '';
     return (
       `enabled · ${roots.length} root${roots.length === 1 ? '' : 's'}${srcTag}${opsTag} · ` +
-      `dl ${formatBytesCompact(filesCfg.maxDownloadBytes)} / ul ${formatBytesCompact(filesCfg.maxUploadBytes)}`
+      `dl ${formatBytesCompact(filesCfg.maxDownloadBytes)} / ul ${formatBytesCompact(filesCfg.maxUploadBytes)} · ` +
+      `photo: ${filesCfg.compressedPhotoUpload}`
     );
   }
 
@@ -2102,7 +2112,8 @@ function sanitizeStreamDraftText(rawText) {
         messageThreadId,
         filePath: check.canonicalPath,
         fileName: check.fileName,
-        mimeType: check.mimeType,
+        mimeType: 'application/octet-stream',
+        disableContentTypeDetection: true,
         caption: `📄 <code>${escapeHtml(displayPath)}</code> (${escapeHtml(formatBytesCompact(check.sizeBytes))})`,
         parseMode: 'HTML',
         maxBytes: check.maxDownloadBytes,
@@ -2497,8 +2508,8 @@ function sanitizeStreamDraftText(rawText) {
       return { handled: true, kind: 'file_nav_reopen' };
     }
 
-    // Upload collision actions: ac:fs:(ov|rn|ca):<stageId>
-    if (token === 'ov' || token === 'rn' || token === 'ca') {
+    // Upload collision & compressed-photo confirmation actions: ac:fs:(ov|rn|sv|ca):<stageId>
+    if (token === 'ov' || token === 'rn' || token === 'sv' || token === 'ca') {
       const stageId = parts[3] || '';
       const pending = fileNavStore.getPendingUpload(stageId);
       if (!pending || String(pending.chatId) !== chatId) {
@@ -2520,6 +2531,23 @@ function sanitizeStreamDraftText(rawText) {
 
       if (token === 'ca') {
         fileNavStore.deletePendingUpload(stageId, { removeFile: true });
+        if (pending.reason === 'compressed_photo') {
+          await tgClient.answerCallbackQuery({
+            callbackQueryId: cq.id,
+            text: '❌ Discarded compressed JPG',
+          }).catch(() => {});
+          if (messageId != null) {
+            await tgClient.editMessageText({
+              chatId,
+              messageId,
+              html:
+                `❌ <b>Discarded compressed JPG</b> (<code>${escapeHtml(pending.fileName)}</code>). ` +
+                'Send via <b>📎 → File</b> (without compression) to preserve PNG transparency.',
+              replyMarkup: { inline_keyboard: [] },
+            }).catch(() => {});
+          }
+          return { handled: true, kind: 'file_nav_upload_compressed', action: 'discard' };
+        }
         await tgClient.answerCallbackQuery({ callbackQueryId: cq.id, text: '❌ Upload cancelled' }).catch(() => {});
         if (messageId != null) {
           await tgClient.editMessageText({
@@ -2533,16 +2561,26 @@ function sanitizeStreamDraftText(rawText) {
       }
 
       const { roots } = resolveConfiguredFileRoots(config);
-      const finalName = token === 'rn'
+      let finalName = token === 'rn'
         ? computeUniqueFileName(pending.targetDir, pending.fileName)
         : pending.fileName;
-      const recheck = validateUploadTarget({
+      let recheck = validateUploadTarget({
         targetDir: pending.targetDir,
         rawFileName: finalName,
         fileSize: pending.bytes,
         roots,
         config,
       });
+      if (token === 'sv' && recheck.ok && fs.existsSync(recheck.destPath)) {
+        finalName = computeUniqueFileName(pending.targetDir, pending.fileName);
+        recheck = validateUploadTarget({
+          targetDir: pending.targetDir,
+          rawFileName: finalName,
+          fileSize: pending.bytes,
+          roots,
+          config,
+        });
+      }
       if (!recheck.ok) {
         fileNavStore.deletePendingUpload(stageId, { removeFile: true });
         await tgClient.answerCallbackQuery({
@@ -2558,13 +2596,42 @@ function sanitizeStreamDraftText(rawText) {
             replyMarkup: { inline_keyboard: [] },
           }).catch(() => {});
         }
-        return { handled: true, kind: 'file_nav_upload_collision', reason: recheck.reason };
+        return {
+          handled: true,
+          kind: token === 'sv' ? 'file_nav_upload_compressed' : 'file_nav_upload_collision',
+          reason: recheck.reason,
+        };
       }
 
       try {
         moveStagedFileToDest(pending.stagedPath, recheck.destPath);
         fileNavStore.deletePendingUpload(stageId, { removeFile: false });
         const displayDir = formatDisplayBreadcrumb(recheck.targetDir, roots);
+        if (token === 'sv') {
+          await tgClient.answerCallbackQuery({
+            callbackQueryId: cq.id,
+            text: `✅ Saved ${recheck.fileName.slice(0, 36)}`,
+          }).catch(() => {});
+          if (messageId != null) {
+            await tgClient.editMessageText({
+              chatId,
+              messageId,
+              html:
+                `✅ <b>Saved compressed JPG</b> <code>${escapeHtml(recheck.fileName)}</code> ` +
+                `(<code>${escapeHtml(formatBytesCompact(pending.bytes))}</code>) in ` +
+                `<code>${escapeHtml(displayDir)}</code>`,
+              replyMarkup: { inline_keyboard: [] },
+            }).catch(() => {});
+          }
+          await refreshLinkedNavigatorMessage(pending.navId);
+          return {
+            handled: true,
+            kind: 'file_nav_upload_compressed',
+            action: 'save_anyway',
+            destPath: recheck.destPath,
+            fileName: recheck.fileName,
+          };
+        }
         const verb = token === 'ov' ? 'Overwrote' : 'Saved as';
         await tgClient.answerCallbackQuery({
           callbackQueryId: cq.id,
@@ -2596,7 +2663,11 @@ function sanitizeStreamDraftText(rawText) {
           text: `❌ Save failed: ${String(err?.message || err).slice(0, 120)}`,
           showAlert: true,
         }).catch(() => {});
-        return { handled: true, kind: 'file_nav_upload_collision', reason: 'save_error' };
+        return {
+          handled: true,
+          kind: token === 'sv' ? 'file_nav_upload_compressed' : 'file_nav_upload_collision',
+          reason: 'save_error',
+        };
       }
     }
 
@@ -2980,7 +3051,7 @@ function sanitizeStreamDraftText(rawText) {
         });
         await tgClient.answerCallbackQuery({
           callbackQueryId: cq.id,
-          text: '📤 Upload mode ON — send any file/photo/video here',
+          text: '📤 Upload mode ON — send via 📎 File (uncompressed) for raw PNGs',
         }).catch(() => {});
       }
       await renderNavDirectoryMessage({
@@ -3523,6 +3594,26 @@ function sanitizeStreamDraftText(rawText) {
 
     // From this point on, NEVER fall through to ACP/LLM (strict zero-LLM guarantee)
     const { roots } = resolveConfiguredFileRoots(config);
+    const photoPolicy = normalizeCompressedPhotoUploadPolicy(filesCfg.compressedPhotoUpload);
+    if (attachment.kind === 'photo' && photoPolicy === 'reject') {
+      const displayDir = formatDisplayBreadcrumb(uploadTarget.targetDir, roots);
+      const rejectedView = buildCompressedPhotoRejectedView({ displayDir });
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        replyToMessageId: msg.message_id ?? null,
+        html: rejectedView.html,
+        disableNotification: true,
+      }).catch(() => {});
+      return {
+        handled: true,
+        kind: 'file_nav_upload',
+        ok: false,
+        reason: 'compressed_photo_rejected',
+        source: uploadTarget.source,
+      };
+    }
+
     const validation = validateUploadTarget({
       targetDir: uploadTarget.targetDir,
       rawFileName: attachment.fileName,
@@ -3607,6 +3698,45 @@ function sanitizeStreamDraftText(rawText) {
     }
 
     const displayDir = formatDisplayBreadcrumb(validation.targetDir, roots);
+
+    // Guard compressed Telegram photos (`msg.photo`) before saving so raw PNG transparency isn't silently lost
+    if (attachment.kind === 'photo' && photoPolicy === 'confirm') {
+      fileNavStore.savePendingUpload({
+        stageId,
+        stagedPath,
+        targetDir: validation.targetDir,
+        fileName: validation.fileName,
+        bytes: downloadedBytes,
+        navId: uploadTarget.navId,
+        chatId,
+        messageThreadId,
+        reason: 'compressed_photo',
+      });
+      const warnView = buildCompressedPhotoWarningView({
+        stageId,
+        fileName: validation.fileName,
+        bytes: downloadedBytes,
+        displayDir,
+      });
+      await tgClient.sendMessage({
+        chatId,
+        messageThreadId,
+        replyToMessageId: msg.message_id ?? null,
+        html: warnView.html,
+        replyMarkup: warnView.replyMarkup,
+        disableNotification: true,
+      });
+      return {
+        handled: true,
+        kind: 'file_nav_upload',
+        ok: true,
+        status: 'compressed_photo_confirm',
+        stageId,
+        fileName: validation.fileName,
+        bytes: downloadedBytes,
+        source: uploadTarget.source,
+      };
+    }
 
     // Check if file already exists at destination -> Overwrite / Rename / Cancel prompt
     if (fs.existsSync(validation.destPath)) {

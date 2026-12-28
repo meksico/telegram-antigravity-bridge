@@ -51,7 +51,7 @@ import {
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(SRC_DIR, '..');
-export const APP_VERSION = '2.29.0';
+export const APP_VERSION = '2.30.0';
 export const STATE_DIR = path.join(ROOT_DIR, '.state');
 export const PENDING_DIR = path.join(STATE_DIR, 'pending');
 export const RESPONSES_DIR = path.join(STATE_DIR, 'responses');
@@ -118,6 +118,7 @@ const VALID_ACP_EDIT_SCOPES = new Set(['workspace', 'projects-root']);
 const VALID_ACP_VERBOSITY = new Set(['compact', 'quiet', 'verbose']);
 const VALID_DAEMON_ENGINES = new Set(['acp', 'legacy']);
 const VALID_VOICE_PROVIDERS = new Set(['auto', 'acp', 'stt', 'whisper']);
+const VALID_COMPRESSED_PHOTO_UPLOAD_POLICIES = new Set(['confirm', 'reject', 'allow']);
 
 export function loadConfig(overrides = {}) {
   const fileEnv = parseEnvFile(overrides.envFile ?? ENV_FILE);
@@ -827,6 +828,7 @@ export function loadConfig(overrides = {}) {
     pageSize: 10,
     largeFileConfirmBytes: 20 * 1024 * 1024,
     uploadArmedTtlSeconds: 300,
+    compressedPhotoUpload: 'confirm',
     maxDownloadBytes: DEFAULT_OUTBOUND_MAX_BYTES,
     maxUploadBytes: DEFAULT_DOCUMENT_MAX_BYTES,
     maxStateEntries: 100,
@@ -877,6 +879,13 @@ export function loadConfig(overrides = {}) {
   files.uploadArmedTtlSeconds = Number.isInteger(parsedFilesUploadTtl) && parsedFilesUploadTtl >= 30
     ? Math.min(3600, parsedFilesUploadTtl)
     : 300;
+
+  const rawCompressedPhotoUpload = String(
+    getEnv('TGSYNC_FILES_COMPRESSED_PHOTO_UPLOAD') || files.compressedPhotoUpload || 'confirm'
+  ).trim().toLowerCase();
+  files.compressedPhotoUpload = VALID_COMPRESSED_PHOTO_UPLOAD_POLICIES.has(rawCompressedPhotoUpload)
+    ? rawCompressedPhotoUpload
+    : 'confirm';
 
   const defaultFilesMaxDownload = isCustomApiBase
     ? TELEGRAM_LOCAL_MAX_UPLOAD_BYTES

@@ -2,6 +2,16 @@
 
 All notable changes to **telegram-antigravity-bridge** (formerly **TgSync**) are documented in this file following [Semantic Versioning](https://semver.org/).
 
+## [2.30.0] — 2026-12-28
+
+### Added
+- **Raw-Only Lossless `/files` Transfers & Alpha-Preserving Outbound PNG/WebP Delivery (`REQ-ACP-022`, `REQ-ACP-014`):**
+  - Added `disableContentTypeDetection` option (`disable_content_type_detection: true` in both multipart FormData and `--local` JSON bodies) to `tgClient.sendDocument()` (`src/telegram.mjs`).
+  - Updated `/files` file downloads (`executeNavFileDownload` in `src/acp-daemon.mjs`) to send `mimeType: 'application/octet-stream'` and `disableContentTypeDetection: true` while preserving original filenames.
+  - Added `files.compressedPhotoUpload` / `TGSYNC_FILES_COMPRESSED_PHOTO_UPLOAD` (`confirm` default | `reject` | `allow`) in `config.default.json`, `.env.example`, and `src/config.mjs`, guarding compressed Telegram `msg.photo` uploads in `/files` with `buildCompressedPhotoWarningView` (`ac:fs:sv:*` non-clobbering save / `ac:fs:ca:*` discard) and `buildCompressedPhotoRejectedView` (zero download/staging/LLM calls), plus `📎 → File` guidance in Upload Mode banner/toast.
+  - Added zero-dependency header-only alpha detectors (`pngBufferHasAlpha`, `pngFileHasAlpha`, `webpBufferHasAlpha`, `webpFileHasAlpha`, `imageHasAlphaChannel`) in `src/outbound.mjs` so alpha-transparent `.png` (`IHDR` colorType 4/6 or `tRNS`) and `.webp` (`VP8X`/`VP8L`) outbound files automatically route to `sendDocument` with `disableContentTypeDetection: true` (including dimension-error fallbacks).
+  - Surfaced `compressedPhoto=` in CLI `status` and `photo:` in Telegram `/status`; added unit & E2E coverage in `test/file-navigator.test.mjs`, `test/outbound.test.mjs`, and `test/local-bot-api.test.mjs`.
+
 ## [2.29.0] — 2026-12-27
 
 ### Added

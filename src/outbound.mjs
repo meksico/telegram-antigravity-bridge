@@ -27,6 +27,142 @@ const PHOTO_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.m4v']);
 const AUDIO_EXTENSIONS = new Set(['.mp3', '.m4a', '.aac', '.ogg', '.opus', '.wav', '.flac']);
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_PNG_HEADER_CHUNKS = 128;
+
+/**
+ * Inspects a PNG byte buffer for alpha transparency (`IHDR` colorType 4/6 or `tRNS` chunk)
+ * without external dependencies (`REQ-ACP-014`).
+ */
+export function pngBufferHasAlpha(buf) {
+  if (!buf || buf.length < 33) return false;
+  if (!buf.subarray(0, 8).equals(PNG_SIGNATURE)) return false;
+  const ihdrLen = buf.readUInt32BE(8);
+  const ihdrType = buf.toString('ascii', 12, 16);
+  if (ihdrLen !== 13 || ihdrType !== 'IHDR') return false;
+  const colorType = buf[25];
+  if (colorType === 4 || colorType === 6) return true;
+  if (colorType !== 0 && colorType !== 2 && colorType !== 3) return false;
+
+  let offset = 33;
+  for (let i = 0; i < MAX_PNG_HEADER_CHUNKS; i += 1) {
+    if (offset + 8 > buf.length) return false;
+    const chunkLen = buf.readUInt32BE(offset);
+    const chunkType = buf.toString('ascii', offset + 4, offset + 8);
+    if (chunkType === 'tRNS') return true;
+    if (chunkType === 'IDAT' || chunkType === 'IEND') return false;
+    const nextOffset = offset + 12 + chunkLen;
+    if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset || nextOffset > buf.length) {
+      return false;
+    }
+    offset = nextOffset;
+  }
+  return false;
+}
+
+/**
+ * Fail-soft header-only alpha inspection for a PNG file on disk (never reads full image into RAM).
+ */
+export function pngFileHasAlpha(filePath) {
+  if (!filePath) return false;
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const fileSize = fs.fstatSync(fd).size;
+    if (fileSize < 33) return false;
+
+    const header = Buffer.alloc(33);
+    if (fs.readSync(fd, header, 0, 33, 0) < 33) return false;
+    if (!header.subarray(0, 8).equals(PNG_SIGNATURE)) return false;
+    const ihdrLen = header.readUInt32BE(8);
+    const ihdrType = header.toString('ascii', 12, 16);
+    if (ihdrLen !== 13 || ihdrType !== 'IHDR') return false;
+    const colorType = header[25];
+    if (colorType === 4 || colorType === 6) return true;
+    if (colorType !== 0 && colorType !== 2 && colorType !== 3) return false;
+
+    const chunkHeader = Buffer.alloc(8);
+    let offset = 33;
+    for (let i = 0; i < MAX_PNG_HEADER_CHUNKS; i += 1) {
+      if (offset + 8 > fileSize) return false;
+      if (fs.readSync(fd, chunkHeader, 0, 8, offset) < 8) return false;
+      const chunkLen = chunkHeader.readUInt32BE(0);
+      const chunkType = chunkHeader.toString('ascii', 4, 8);
+      if (chunkType === 'tRNS') return true;
+      if (chunkType === 'IDAT' || chunkType === 'IEND') return false;
+      const nextOffset = offset + 12 + chunkLen;
+      if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset || nextOffset > fileSize) {
+        return false;
+      }
+      offset = nextOffset;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd != null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best-effort close
+      }
+    }
+  }
+}
+
+/**
+ * Inspects a WebP byte buffer for alpha transparency (`VP8X` alpha flag or `VP8L` alpha bit)
+ * without external dependencies (`REQ-ACP-014`).
+ */
+export function webpBufferHasAlpha(buf) {
+  if (!buf || buf.length < 16) return false;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WEBP') {
+    return false;
+  }
+  const chunkType = buf.toString('ascii', 12, 16);
+  if (chunkType === 'VP8X') {
+    return buf.length >= 21 && (buf[20] & 0x10) !== 0;
+  }
+  if (chunkType === 'VP8L') {
+    return buf.length >= 25 && buf[20] === 0x2f && (buf[24] & 0x10) !== 0;
+  }
+  return false;
+}
+
+/**
+ * Fail-soft header-only alpha inspection for a WebP file on disk.
+ */
+export function webpFileHasAlpha(filePath) {
+  if (!filePath) return false;
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const header = Buffer.alloc(32);
+    const bytesRead = fs.readSync(fd, header, 0, 32, 0);
+    return webpBufferHasAlpha(header.subarray(0, bytesRead));
+  } catch {
+    return false;
+  } finally {
+    if (fd != null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best-effort close
+      }
+    }
+  }
+}
+
+/**
+ * Detects whether a local `.png` or `.webp` image contains an alpha channel (fail-soft).
+ */
+export function imageHasAlphaChannel(filePath = '') {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  if (ext === '.png') return pngFileHasAlpha(filePath);
+  if (ext === '.webp') return webpFileHasAlpha(filePath);
+  return false;
+}
+
 const OUTBOUND_EXT_TO_MIME = {
   // Images
   '.jpg': 'image/jpeg',
@@ -106,7 +242,8 @@ export function normalizeOutboundType(rawType = 'auto') {
 /**
  * Picks the optimal Telegram Bot API upload method for an outbound file (`REQ-ACP-014`):
  * - `sendVideo` for `.mp4`/`.mov`/`.webm`/`.m4v`
- * - `sendPhoto` for standard images (`.jpg`/`.jpeg`/`.png`/`.webp`) under 10 MiB
+ * - `sendDocument` for alpha-transparent `.png`/`.webp` (preserving transparency)
+ * - `sendPhoto` for opaque standard images (`.jpg`/`.jpeg`/`.png`/`.webp`) under 10 MiB
  * - `sendAudio` for audio files
  * - `sendDocument` fallback or when uncompressed delivery (`as=document`) is requested
  */
@@ -115,6 +252,7 @@ export function selectTelegramMediaMethod({
   mimeType = '',
   sizeBytes = 0,
   requestedType = 'auto',
+  hasAlpha = null,
 } = {}) {
   const ext = path.extname(String(filePath || '')).toLowerCase();
   const effectiveMime = String(mimeType || detectOutboundMimeType(filePath)).toLowerCase();
@@ -193,6 +331,23 @@ export function selectTelegramMediaMethod({
         mimeType: effectiveMime,
         downgradedFromPhoto: true,
       };
+    }
+    if (
+      ext === '.png' ||
+      ext === '.webp' ||
+      effectiveMime === 'image/png' ||
+      effectiveMime === 'image/webp'
+    ) {
+      const alphaDetected = typeof hasAlpha === 'boolean' ? hasAlpha : imageHasAlphaChannel(filePath);
+      if (alphaDetected) {
+        return {
+          method: 'sendDocument',
+          chatAction: 'upload_document',
+          mimeType: effectiveMime,
+          downgradedFromPhoto: true,
+          preservedTransparency: true,
+        };
+      }
     }
     return {
       method: 'sendPhoto',
@@ -776,6 +931,7 @@ export async function sendValidatedOutboundFile({
     caption: captionHtml,
     parseMode: 'HTML',
     disableNotification,
+    ...(selection.method === 'sendDocument' ? { disableContentTypeDetection: true } : {}),
     ...(selection.method === 'sendPhoto' ? {} : { maxBytes: validation.maxBytes }),
   };
 
@@ -804,6 +960,7 @@ export async function sendValidatedOutboundFile({
       sizeBytes: validation.sizeBytes,
       mimeType: selection.mimeType,
       downgradedFromPhoto: selection.downgradedFromPhoto,
+      preservedTransparency: Boolean(selection.preservedTransparency),
       messageId: result?.message_id ?? null,
     };
   } catch (err) {
@@ -814,7 +971,10 @@ export async function sendValidatedOutboundFile({
       typeof tgClient.sendDocument === 'function'
     ) {
       try {
-        const fallbackRes = await tgClient.sendDocument(uploadArgs);
+        const fallbackRes = await tgClient.sendDocument({
+          ...uploadArgs,
+          disableContentTypeDetection: true,
+        });
         return {
           ok: true,
           method: 'sendDocument',
@@ -823,6 +983,7 @@ export async function sendValidatedOutboundFile({
           sizeBytes: validation.sizeBytes,
           mimeType: selection.mimeType,
           downgradedFromPhoto: true,
+          preservedTransparency: Boolean(selection.preservedTransparency),
           messageId: fallbackRes?.message_id ?? null,
         };
       } catch (fallbackErr) {

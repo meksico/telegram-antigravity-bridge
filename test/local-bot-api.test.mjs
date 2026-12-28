@@ -325,6 +325,7 @@ test('REQ-ACP-015 (#30): --local uploads use zero-copy file:// URI with automati
       messageThreadId: 7,
       filePath: sampleFile,
       caption: 'Big PDF',
+      disableContentTypeDetection: true,
     });
     assert.equal(res.message_id, 901);
     assert.equal(requests.length, 1);
@@ -332,6 +333,7 @@ test('REQ-ACP-015 (#30): --local uploads use zero-copy file:// URI with automati
     const jsonBody = JSON.parse(requests[0].init.body);
     assert.ok(jsonBody.document.startsWith('file://'));
     assert.equal(jsonBody.message_thread_id, 7);
+    assert.equal(jsonBody.disable_content_type_detection, true);
 
     // 2. Fallback to streaming multipart FormData when local server cannot see host path
     const fallbackCalls = [];
