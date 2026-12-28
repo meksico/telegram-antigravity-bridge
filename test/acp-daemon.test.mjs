@@ -3504,7 +3504,7 @@ test('REQ-ACP-031: universal Telegram media_group_id album coalescing (photos, u
         allowedExtensions: [],
         blockedExtensions: ['.exe'],
       },
-      files: { enabled: true, allowedRoots: [tmpWs] },
+      files: { enabled: true, allowedRoots: [tmpWs], compressedPhotoUpload: 'allow' },
     };
 
     const ctrl = createAcpTelegramController({

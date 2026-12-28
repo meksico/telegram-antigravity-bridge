@@ -9,6 +9,8 @@ import { loadConfig } from '../src/config.mjs';
 import {
   TELEGRAM_MAX_CALLBACK_BYTES,
   TELEGRAM_MAX_COPY_TEXT_CHARS,
+  buildCompressedPhotoRejectedView,
+  buildCompressedPhotoWarningView,
   buildCopyTextOrFallbackButton,
   buildDeleteFolderConfirmView,
   buildDirectoryView,
@@ -23,6 +25,7 @@ import {
   formatDeleteSummaryCompact,
   hasGitPathSegment,
   inspectDirectoryForDelete,
+  normalizeCompressedPhotoUploadPolicy,
   parseFilesCommandArgs,
   readDirectoryPage,
   resolveConfiguredFileRoots,
@@ -1678,6 +1681,297 @@ test('REQ-ACP-022 (v2.29.0): end-to-end /files folder add/delete UI, /cancel, re
     assert.equal(acp.calls.length, 0, 'Controller 1 made zero ACP/LLM calls');
     assert.equal(acp3.calls.length, 0, 'Controller 3 made zero ACP/LLM calls');
     assert.equal(acp4.calls.length, 0, 'Controller 4 made zero ACP/LLM calls');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REQ-ACP-022 (v2.30.0): raw-only lossless /files downloads and compressed photo upload guard (confirm/reject/allow, ZERO LLM)', async () => {
+  const tmpDir = makeTempDir('tgsync-files-raw-');
+  try {
+    const missingEnv = path.join(tmpDir, 'missing.env');
+    const missingLocal = path.join(tmpDir, 'missing.json');
+
+    // 1. Config parsing: confirm default, reject, allow, invalid fallback
+    assert.equal(
+      loadConfig({ envFile: missingEnv, localConfigFile: missingLocal, env: {} }).files.compressedPhotoUpload,
+      'confirm'
+    );
+    assert.equal(
+      loadConfig({
+        envFile: missingEnv,
+        localConfigFile: missingLocal,
+        env: { TGSYNC_FILES_COMPRESSED_PHOTO_UPLOAD: 'reject' },
+      }).files.compressedPhotoUpload,
+      'reject'
+    );
+    assert.equal(
+      loadConfig({
+        envFile: missingEnv,
+        localConfigFile: missingLocal,
+        env: { TGSYNC_FILES_COMPRESSED_PHOTO_UPLOAD: 'ALLOW' },
+      }).files.compressedPhotoUpload,
+      'allow'
+    );
+    assert.equal(
+      loadConfig({
+        envFile: missingEnv,
+        localConfigFile: missingLocal,
+        env: { TGSYNC_FILES_COMPRESSED_PHOTO_UPLOAD: 'bogus' },
+      }).files.compressedPhotoUpload,
+      'confirm'
+    );
+    assert.equal(normalizeCompressedPhotoUploadPolicy('reject'), 'reject');
+    assert.equal(normalizeCompressedPhotoUploadPolicy('invalid'), 'confirm');
+
+    const rootA = path.join(tmpDir, 'assets');
+    const stateConfirm = path.join(tmpDir, 'state-confirm');
+    const stateReject = path.join(tmpDir, 'state-reject');
+    const stateAllow = path.join(tmpDir, 'state-allow');
+    fs.mkdirSync(rootA, { recursive: true });
+    fs.mkdirSync(stateConfirm, { recursive: true });
+    fs.mkdirSync(stateReject, { recursive: true });
+    fs.mkdirSync(stateAllow, { recursive: true });
+
+    const spriteBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02]);
+    fs.writeFileSync(path.join(rootA, 'sprite.png'), spriteBytes);
+
+    const payloads = new Map([
+      ['raw-png-doc', spriteBytes],
+      ['comp-photo-1', Buffer.from('JPEG_COMPRESSED_1')],
+      ['comp-photo-2', Buffer.from('JPEG_COMPRESSED_2')],
+      ['comp-photo-allow', Buffer.from('JPEG_ALLOWED')],
+    ]);
+
+    const baseChat = { id: -100991, type: 'supergroup' };
+    const baseUser = { id: 42, is_bot: false };
+
+    // 2. Default 'confirm' mode: raw download uses octet-stream + disableContentTypeDetection,
+    //    raw document PNG saves immediately, compressed msg.photo prompts Discard / Save anyway
+    const tgConfirm = makeFakeTgClient({ filePayloads: payloads });
+    const acpConfirm = new ZeroLlmSpyAcpClient();
+    const ctrlConfirm = createAcpTelegramController({
+      config: {
+        rootDir: tmpDir,
+        stateDir: stateConfirm,
+        chatId: String(baseChat.id),
+        allowedUserIds: [String(baseUser.id)],
+        files: {
+          enabled: true,
+          allowedRoots: [rootA],
+          compressedPhotoUpload: 'confirm',
+        },
+        sensitiveFilePatterns: [],
+      },
+      tgClient: tgConfirm,
+      acpClient: acpConfirm,
+    });
+
+    await ctrlConfirm.handleMessage({
+      message_id: 1,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 10,
+      text: '/files',
+    });
+    const navMsg = tgConfirm.sentMessages[tgConfirm.sentMessages.length - 1];
+
+    // Download sprite.png -> raw octet-stream + disableContentTypeDetection: true, filename preserved
+    const spriteBtn = findButton(navMsg.replyMarkup, 'sprite.png');
+    assert.ok(spriteBtn);
+    await ctrlConfirm.handleCallbackQuery({
+      id: 'cq-dl-png',
+      data: spriteBtn.callback_data,
+      from: baseUser,
+      message: { message_id: navMsg.message_id, chat: baseChat, message_thread_id: 10 },
+    });
+    assert.equal(tgConfirm.sentDocuments.length, 1);
+    assert.equal(tgConfirm.sentDocuments[0].fileName, 'sprite.png');
+    assert.equal(tgConfirm.sentDocuments[0].mimeType, 'application/octet-stream');
+    assert.equal(tgConfirm.sentDocuments[0].disableContentTypeDetection, true);
+
+    // Arm upload mode -> banner warns to use 📎 → File
+    const uploadBtn = findButton(navMsg.replyMarkup, '📤 Upload here');
+    await ctrlConfirm.handleCallbackQuery({
+      id: 'cq-arm-raw',
+      data: uploadBtn.callback_data,
+      from: baseUser,
+      message: { message_id: navMsg.message_id, chat: baseChat, message_thread_id: 10 },
+    });
+    const armedEdit = tgConfirm.editedMessages[tgConfirm.editedMessages.length - 1];
+    assert.match(armedEdit.html, /Upload Mode Active/);
+    assert.match(armedEdit.html, /📎 → File/);
+
+    // Raw PNG document upload saves bit-for-bit immediately with zero warning
+    const rawUploadRes = await ctrlConfirm.handleMessage({
+      message_id: 2,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 10,
+      document: {
+        file_id: 'raw-png-doc',
+        file_name: 'uploaded_raw.png',
+        mime_type: 'image/png',
+        file_size: spriteBytes.length,
+      },
+    });
+    assert.equal(rawUploadRes.status, 'saved');
+    assert.deepEqual(fs.readFileSync(path.join(rootA, 'uploaded_raw.png')), spriteBytes);
+
+    // Compressed msg.photo -> triggers confirm card with ac:fs:sv: and ac:fs:ca:
+    const comp1 = await ctrlConfirm.handleMessage({
+      message_id: 3,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 10,
+      photo: [{ file_id: 'comp-photo-1', file_size: 17 }],
+    });
+    assert.equal(comp1.status, 'compressed_photo_confirm');
+    const warnCard1 = tgConfirm.sentMessages[tgConfirm.sentMessages.length - 1];
+    const saveBtn1 = findButton(warnCard1.replyMarkup, '💾 Save compressed JPG anyway');
+    const discardBtn1 = findButton(warnCard1.replyMarkup, '❌ Discard (resend as File)');
+    assert.ok(saveBtn1?.callback_data.startsWith('ac:fs:sv:'));
+    assert.ok(discardBtn1?.callback_data.startsWith('ac:fs:ca:'));
+    assert.ok(Buffer.byteLength(saveBtn1.callback_data, 'utf8') <= TELEGRAM_MAX_CALLBACK_BYTES);
+    assert.ok(Buffer.byteLength(discardBtn1.callback_data, 'utf8') <= TELEGRAM_MAX_CALLBACK_BYTES);
+
+    // Discard removes staged .part file and leaves target dir untouched
+    const stagingDir = path.join(stateConfirm, 'file_nav_staging');
+    assert.equal(fs.readdirSync(stagingDir).length, 1);
+    const discardRes = await ctrlConfirm.handleCallbackQuery({
+      id: 'cq-discard-photo',
+      data: discardBtn1.callback_data,
+      from: baseUser,
+      message: { message_id: warnCard1.message_id, chat: baseChat, message_thread_id: 10 },
+    });
+    assert.equal(discardRes.kind, 'file_nav_upload_compressed');
+    assert.equal(discardRes.action, 'discard');
+    assert.equal(fs.readdirSync(stagingDir).length, 0);
+    assert.equal(fs.readdirSync(rootA).filter((n) => n.endsWith('.jpg')).length, 0);
+    assert.match(tgConfirm.editedMessages[tgConfirm.editedMessages.length - 1].html, /Discarded compressed JPG/);
+
+    // Save anyway moves staged file safely and never clobbers an existing file
+    const comp2 = await ctrlConfirm.handleMessage({
+      message_id: 4,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 10,
+      photo: [{ file_id: 'comp-photo-2', file_size: 17 }],
+    });
+    assert.equal(comp2.status, 'compressed_photo_confirm');
+    fs.writeFileSync(path.join(rootA, comp2.fileName), 'EXISTING_FILE_KEEP');
+    const warnCard2 = tgConfirm.sentMessages[tgConfirm.sentMessages.length - 1];
+    const saveBtn2 = findButton(warnCard2.replyMarkup, '💾 Save compressed JPG anyway');
+    const saveRes = await ctrlConfirm.handleCallbackQuery({
+      id: 'cq-save-photo',
+      data: saveBtn2.callback_data,
+      from: baseUser,
+      message: { message_id: warnCard2.message_id, chat: baseChat, message_thread_id: 10 },
+    });
+    assert.equal(saveRes.kind, 'file_nav_upload_compressed');
+    assert.equal(saveRes.action, 'save_anyway');
+    assert.notEqual(saveRes.fileName, comp2.fileName, 'Must auto-rename instead of clobbering existing file');
+    assert.equal(fs.readFileSync(path.join(rootA, comp2.fileName), 'utf8'), 'EXISTING_FILE_KEEP');
+    assert.equal(fs.readFileSync(saveRes.destPath, 'utf8'), 'JPEG_COMPRESSED_2');
+
+    // View builders smoke check
+    const viewCheck = buildCompressedPhotoWarningView({
+      stageId: 'deadbeef',
+      fileName: 'photo_1.jpg',
+      bytes: 1234,
+      displayDir: 'assets',
+    });
+    assert.match(viewCheck.html, /Compressed Photo Detected/);
+    const rejView = buildCompressedPhotoRejectedView({ displayDir: 'assets' });
+    assert.match(rejView.html, /📎 → File/);
+
+    // 3. 'reject' mode: rejects msg.photo with zero getFile/downloadFile calls & empty staging dir
+    let downloadCalls = 0;
+    const tgReject = makeFakeTgClient({ filePayloads: payloads });
+    tgReject.getFile = async () => {
+      downloadCalls += 1;
+      throw new Error('Should not call getFile in reject mode');
+    };
+    const acpReject = new ZeroLlmSpyAcpClient();
+    const ctrlReject = createAcpTelegramController({
+      config: {
+        rootDir: tmpDir,
+        stateDir: stateReject,
+        chatId: String(baseChat.id),
+        allowedUserIds: [String(baseUser.id)],
+        files: {
+          enabled: true,
+          allowedRoots: [rootA],
+          compressedPhotoUpload: 'reject',
+        },
+        sensitiveFilePatterns: [],
+      },
+      tgClient: tgReject,
+      acpClient: acpReject,
+    });
+    await ctrlReject.handleMessage({
+      message_id: 20,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 11,
+      text: '/files',
+    });
+    const rejNav = tgReject.sentMessages[tgReject.sentMessages.length - 1];
+    const rejRes = await ctrlReject.handleMessage({
+      message_id: 21,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 11,
+      reply_to_message: { message_id: rejNav.message_id },
+      photo: [{ file_id: 'comp-photo-1', file_size: 17 }],
+    });
+    assert.equal(rejRes.ok, false);
+    assert.equal(rejRes.reason, 'compressed_photo_rejected');
+    assert.equal(downloadCalls, 0);
+    assert.equal(fs.existsSync(path.join(stateReject, 'file_nav_staging')), false);
+
+    // 4. 'allow' mode: saves compressed photo directly as photo_*.jpg
+    const tgAllow = makeFakeTgClient({ filePayloads: payloads });
+    const acpAllow = new ZeroLlmSpyAcpClient();
+    const ctrlAllow = createAcpTelegramController({
+      config: {
+        rootDir: tmpDir,
+        stateDir: stateAllow,
+        chatId: String(baseChat.id),
+        allowedUserIds: [String(baseUser.id)],
+        files: {
+          enabled: true,
+          allowedRoots: [rootA],
+          compressedPhotoUpload: 'allow',
+        },
+        sensitiveFilePatterns: [],
+      },
+      tgClient: tgAllow,
+      acpClient: acpAllow,
+    });
+    await ctrlAllow.handleMessage({
+      message_id: 30,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 12,
+      text: '/files',
+    });
+    const allowNav = tgAllow.sentMessages[tgAllow.sentMessages.length - 1];
+    const allowRes = await ctrlAllow.handleMessage({
+      message_id: 31,
+      chat: baseChat,
+      from: baseUser,
+      message_thread_id: 12,
+      reply_to_message: { message_id: allowNav.message_id },
+      photo: [{ file_id: 'comp-photo-allow', file_size: 12 }],
+    });
+    assert.equal(allowRes.status, 'saved');
+    assert.match(allowRes.fileName, /^photo_.*_31\.jpg$/);
+    assert.equal(fs.readFileSync(allowRes.destPath, 'utf8'), 'JPEG_ALLOWED');
+
+    assert.equal(acpConfirm.calls.length, 0);
+    assert.equal(acpReject.calls.length, 0);
+    assert.equal(acpAllow.calls.length, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

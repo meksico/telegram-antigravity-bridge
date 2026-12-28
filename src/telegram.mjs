@@ -934,6 +934,9 @@ export function createTelegramClient(
     if (body.supports_streaming === 'true') {
       body.supports_streaming = true;
     }
+    if (body.disable_content_type_detection === 'true') {
+      body.disable_content_type_detection = true;
+    }
     return callApi(method, body, timeoutMs);
   }
 
@@ -1201,6 +1204,7 @@ export function createTelegramClient(
       caption = '',
       parseMode = 'HTML',
       disableNotification = false,
+      disableContentTypeDetection = false,
       timeoutMs = null,
       maxBytes = clientMaxUploadBytes,
     }) {
@@ -1214,6 +1218,9 @@ export function createTelegramClient(
         caption,
         parseMode,
         disableNotification,
+        extraFields: disableContentTypeDetection
+          ? { disable_content_type_detection: 'true' }
+          : {},
         timeoutMs,
         maxBytes,
       });

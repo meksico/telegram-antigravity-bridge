@@ -103,6 +103,7 @@
     "pageSize": 10,
     "largeFileConfirmBytes": 20971520,
     "uploadArmedTtlSeconds": 300,
+    "compressedPhotoUpload": "confirm",
     "maxDownloadBytes": 52428800,
     "maxUploadBytes": 20971520,
     "maxStateEntries": 100

@@ -51,7 +51,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `/status` | Live ACP engine health, Node/`agy` info, active workspace, session ID, model, mode, verbosity, context window & compact quota summary |
 | `/limits` | Live Antigravity model quota informer (Gemini & Claude/GPT 5h + weekly limits, progress bars, reset timers & inline **🔄 Refresh** button; zero LLM tokens spent) |
 | `/project [name\|path]` | Interactive workspace picker (scans `TGSYNC_PROJECTS_ROOT`) or direct path switch |
-| `/files [subpath\|mkdir <path>\|rmdir <path>]` | Programmatic zero-LLM VPS file navigator: browse configured allowed roots with inline buttons, toggle between 1-tap uncompressed file downloads (`>20 MiB` confirm) and 1-tap full absolute path copying (`📋 Tap: Copy` + `📋 Copy folder`), upload files directly into the browsed folder (armed `📤 Upload here` mode or reply-to-navigator with Overwrite/Rename/Cancel), and add/delete folders (`➕ New folder` / `🗑 Delete folder` + `/files mkdir` & `/files rmdir` with 2-step BFS count/size confirm and root/symlink/`.git`/secret hard blocks) |
+| `/files [subpath\|mkdir <path>\|rmdir <path>]` | Programmatic zero-LLM VPS file navigator: browse configured allowed roots with inline buttons, toggle between 1-tap raw uncompressed file downloads (`application/octet-stream`, `disable_content_type_detection: true`, `>20 MiB` confirm) and 1-tap full absolute path copying (`📋 Tap: Copy` + `📋 Copy folder`), upload files directly into the browsed folder (armed `📤 Upload here` mode or reply-to-navigator with compressed `msg.photo` guard and Overwrite/Rename/Cancel; send PNGs via **📎 → File** to preserve transparency), and add/delete folders (`➕ New folder` / `🗑 Delete folder` + `/files mkdir` & `/files rmdir` with 2-step BFS count/size confirm and root/symlink/`.git`/secret hard blocks) |
 | `/remind [time text\|list\|cancel\|status]` | Zero-LLM Telegram voice call reminder scheduler (`REQ-CALL-004`): schedule calls via EN/UK/RU relative durations (`5m`, `10хв`, `1h30m`) or wall-clock times (`18:30`), cancel via inline buttons, and inspect `tgsync-caller.service` health (fail-soft when stopped) |
 | `/sessions` | List recent `agy` sessions with inline buttons to resume any session in the current chat/topic |
 | `/new` | Start a fresh Antigravity session in the current workspace |
@@ -107,7 +107,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_DOCUMENT_MAX_BYTES` | `20971520` (`2000 MiB` local) | Max document payload size in bytes (`20 MiB` cap on cloud API; up to `4000 MiB` on Local Bot API) |
 | `TGSYNC_DOCUMENT_ALLOWED_EXTENSIONS` | — | Optional comma-separated extension allowlist (empty = allow all non-blocked extensions, e.g. `.pdf,.md,.json,.png`) |
 | `TGSYNC_DOCUMENT_BLOCKED_EXTENSIONS` | executables | Optional comma-separated extension blocklist override (defaults to `.exe`, `.dll`, `.bat`, `.msi`, `.dmg`, etc.) |
-| `TGSYNC_OUTBOUND_ENABLED` | `true` | Enable outbound file, image, audio & video delivery from Antigravity back to Telegram |
+| `TGSYNC_OUTBOUND_ENABLED` | `true` | Enable outbound file, image, audio & video delivery from Antigravity back to Telegram (alpha-transparent `.png`/`.webp` auto-send via `sendDocument` with `disable_content_type_detection: true`) |
 | `TGSYNC_OUTBOUND_MAX_BYTES` | `52428800` (`2000 MiB` local) | Max outbound upload size in bytes (`50 MiB` cap on cloud API; up to `2000 MiB` on Local Bot API) |
 | `TGSYNC_OUTBOUND_MAX_FILES_PER_TURN` | `5` | Max outbound files delivered in a single agent turn (prevents accidental spam) |
 | `TGSYNC_OUTBOUND_MD_MODE` | `auto` | Smart `.md` reply file delivery (`auto`: long/table/structured replies as `.md`, short replies inline; `always`; `off`) (`REQ-ACP-024`) |
@@ -120,6 +120,7 @@ Telegram auto-populates `/` command autocomplete when the daemon starts:
 | `TGSYNC_FILES_PAGE_SIZE` | `10` | Items per directory page (`4..25`) |
 | `TGSYNC_FILES_CONFIRM_BYTES` | `20971520` | Large-file download confirmation threshold in bytes (`20 MiB`) |
 | `TGSYNC_FILES_UPLOAD_TTL_SECONDS` | `300` | Armed zero-LLM upload dropzone timeout in seconds (`30..3600`) |
+| `TGSYNC_FILES_COMPRESSED_PHOTO_UPLOAD` | `confirm` | Policy for compressed Telegram `msg.photo` uploads in `/files` (`confirm`: warn with Save/Discard buttons; `reject`: block without downloading; `allow`: save `photo_*.jpg` directly) |
 | `TGSYNC_FILES_MAX_DOWNLOAD_BYTES` | `50 MiB` (`2000 MiB` local) | Max VPS → Telegram file download size via `/files` |
 | `TGSYNC_FILES_MAX_UPLOAD_BYTES` | `20 MiB` (`2000 MiB` local) | Max Telegram → VPS file upload size via `/files` |
 
